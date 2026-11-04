@@ -4,9 +4,10 @@ import {
   type AssessmentReviewAuditRecord, type MemberAssessmentCandidateV3, type MemberEvidenceRef
 } from '@contracts';
 import { stableHash } from '@core';
+import { focusedReviewPatchBinding } from './assessment-review-edits.js';
 
 type Receipt = AssessmentReviewAuditRecord['receipt'];
-type Entry = Pick<AssessmentReviewAuditRecord, 'targetId' | 'phase' | 'original' | 'replacement' | 'modelDecision' | 'receipt'>;
+type Entry = Pick<AssessmentReviewAuditRecord, 'targetId' | 'phase' | 'original' | 'replacement' | 'modelDecision' | 'receipt' | 'replacementBinding'>;
 
 export function assessmentAuditNode(candidate: MemberAssessmentCandidateV3, id: string): AssessmentRepairReplacement | null {
   if (id === 'overview') return { nodeType: 'overview', value: candidate.overview };
@@ -47,6 +48,19 @@ export class AssessmentReviewAuditCollector {
     return { stage: receipt.stage, threadId: receipt.threadId, turnId: receipt.turnId, outputHash: stableHash(receipt.output) };
   }
 
+  /** 补写节点的初始来源是独立模型回包，不能把合并后的候选伪装成最初 P02。 */
+  registerGenerated(candidate: MemberAssessmentCandidateV3, ids: readonly string[],
+    receipt: Omit<Receipt, 'outputHash'> & { output: unknown }): void {
+    const binding = this.receipt(receipt);
+    for (const id of ids) {
+      if (this.initial.has(id)) throw new Error('ASSESSMENT_GENERATED_NODE_ALREADY_EXISTS');
+      const node = assessmentAuditNode(candidate, id);
+      if (!node) throw new Error('ASSESSMENT_GENERATED_NODE_MISSING');
+      this.initial.set(id, structuredClone(node));
+      this.targetReceipts.set(id, binding);
+    }
+  }
+
   record(candidate: MemberAssessmentCandidateV3, phase: Entry['phase'],
     receipt: Omit<Receipt, 'outputHash'> & { output: unknown },
     results: Array<{ targetId: string; verdict: 'pass' | 'replace' | 'hold' | 'unchanged';
@@ -57,7 +71,9 @@ export class AssessmentReviewAuditCollector {
       const original = assessmentAuditNode(candidate, result.targetId);
       if (!original) continue;
       const entry = structuredClone({ targetId: result.targetId, phase, original,
-        replacement: result.replacement, modelDecision: { verdict: result.verdict, reason: result.reason }, receipt: binding });
+        replacement: result.replacement, modelDecision: { verdict: result.verdict, reason: result.reason }, receipt: binding,
+        ...(focusedReviewPatchBinding(receipt.output, result.targetId)
+          ? { replacementBinding: focusedReviewPatchBinding(receipt.output, result.targetId) } : {}) });
       this.entries.push(entry);
       this.latestEntries.set(result.targetId, entry);
     }

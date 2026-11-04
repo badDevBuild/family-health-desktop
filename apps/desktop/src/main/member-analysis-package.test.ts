@@ -172,4 +172,30 @@ describe('完整事实优先的成员分析输入', () => {
     expect(restored.text).toBe(factId);
     expect(transport.aliasCandidate(restored).claims[0]!.evidenceIds).toEqual([factId]);
   });
+
+  it('大资料采用共享表示后仍恢复每个事实的全部来源与比较两侧，保留跨系统归属', () => {
+    const source = fixture();
+    const originals = [...source.facts];
+    source.facts = Array.from({ length: 1400 }, (_, index) => ({
+      ...originals[index % originals.length]!, observationId: `synthetic-large-fact-${String(index).padStart(10, '0')}`,
+      method: '合成检查条件：未散瞳；本标签仅用于验证完整传输，不能代替检查结果。'.repeat(30),
+      systemIds: ['cardiovascular', 'endocrine_metabolic'],
+      evidenceIds: [`synthetic-source-${index}-00000000000`, `synthetic-another-source-${index}-00000000000`]
+    }));
+    const transport = createMemberAnalysisTransport(source);
+    const analysis = buildMemberAnalysisPackage(source);
+    expect(transport.packet.format).toBe('member-evidence-table-v2');
+    expect(expandMemberEvidence(transport.packet, transport.referenceIds)).toEqual(analysis);
+    const sent = expandMemberEvidence<typeof analysis>(transport.packet);
+    expect(sent.systemGroups).toEqual([{ systemIds: ['cardiovascular', 'endocrine_metabolic'],
+      observationIds: sent.facts.map((fact) => fact.observationId) }]);
+    const output = { evidenceIds: sent.facts.map((fact) => fact.observationId),
+      changeAssessment: { currentEvidenceIds: [sent.facts.at(-1)!.observationId],
+        previousEvidenceIds: [sent.facts[0]!.observationId] } };
+    const restored = transport.restoreOutput(output);
+    expect(restored.evidenceIds).toEqual(source.facts.flatMap((fact) => fact.evidenceIds));
+    expect(restored.changeAssessment).toEqual({ currentEvidenceIds: source.facts.at(-1)!.evidenceIds,
+      previousEvidenceIds: source.facts[0]!.evidenceIds });
+    expect(transport.aliasCandidate(restored)).toEqual(output);
+  });
 });

@@ -79,6 +79,18 @@ export function healthClaimTitle(claim: HealthClaim): string {
   return `${name}检查结果`;
 }
 
+/** 可回顾的生活提升路线；目标是建议，不是新增检查事实或已经完成的计划。 */
+export const healthImprovementSchema = z.object({
+  goal: text,
+  startingPoint: text,
+  focusRank: z.number().int().min(1).max(3).nullable(),
+  priorityReason: text,
+  progression: z.object({ when: text, change: text }).strict().nullable(),
+  adjustment: text,
+  reviewSignals: z.array(text).min(1).max(4)
+}).strict();
+export type HealthImprovement = z.infer<typeof healthImprovementSchema>;
+
 export const healthActionSchema = z.object({
   id,
   dedupeKey: id,
@@ -90,6 +102,8 @@ export const healthActionSchema = z.object({
   // 新生成的日常建议明确主题与依据；旧快照保持兼容，不从缺失字段反推个性化。
   lifestyleDomain: lifestyleDomainSchema.optional(),
   lifestyleBasis: lifestyleBasisSchema.optional(),
+  // 旧快照没有路线时直接展示原建议，不推造目标或自动补进度。
+  healthImprovement: healthImprovementSchema.optional(),
   title: text,
   why: text,
   firstStep: text,
@@ -102,6 +116,24 @@ export const healthActionSchema = z.object({
   knowledgeSourceIds: z.array(id)
 }).strict();
 export type HealthAction = z.infer<typeof healthActionSchema>;
+
+/** 生成、校验、复核及显示共用完整文本清单，新增字段不能绕过原有保护。 */
+export function healthActionTextFields(action: HealthAction): Array<{ field: string; text: string }> {
+  const fields: Array<[string, string | null]> = [
+    ['title', action.title], ['why', action.why], ['firstStep', action.firstStep],
+    ['timing', action.timing], ['reviewPlan', action.reviewPlan], ['caution', action.caution]
+  ];
+  const plan = action.healthImprovement;
+  if (plan) fields.push(
+    ['healthImprovement.goal', plan.goal], ['healthImprovement.startingPoint', plan.startingPoint],
+    ['healthImprovement.priorityReason', plan.priorityReason],
+    ['healthImprovement.progression.when', plan.progression?.when ?? null],
+    ['healthImprovement.progression.change', plan.progression?.change ?? null],
+    ['healthImprovement.adjustment', plan.adjustment],
+    ...plan.reviewSignals.map((value, index): [string, string] => [`healthImprovement.reviewSignals[${index}]`, value])
+  );
+  return fields.flatMap(([field, value]) => value === null ? [] : [{ field, text: value }]);
+}
 
 export const overviewNodeSchema = z.object({
   id: z.literal('overview'),
@@ -179,6 +211,31 @@ export const assessmentRequestV3Schema = z.object({
 }).strict();
 export type AssessmentRequestV3 = z.infer<typeof assessmentRequestV3Schema>;
 
+export const assessmentComparisonRequestSchema = z.object({
+  topicKey: id,
+  systemIds: z.array(bodySystemIdSchema),
+  currentObservationIds: z.array(id).min(1),
+  previousObservationIds: z.array(id).min(1)
+}).strict();
+export type AssessmentComparisonRequest = z.infer<typeof assessmentComparisonRequestSchema>;
+
+/** 历史复核只确认应逐项核查的来源；本次仍须生成、绑定并重新复核。 */
+export const sourceInstructionRequestSchema = z.object({
+  observationId: id, documentId: id, firstStep: text,
+  timing: text.nullable(), timingBasis: z.enum(['documented', 'none']),
+  evidenceIds: z.array(id).min(1)
+}).strict();
+export type SourceInstructionRequest = z.infer<typeof sourceInstructionRequestSchema>;
+export const sourceInstructionCoverageSchema = z.object({
+  version: z.literal(1),
+  requests: z.array(sourceInstructionRequestSchema),
+  results: z.array(z.object({
+    observationId: id, actionId: id, outcome: z.enum(['represented', 'held']),
+    reason: text.nullable()
+  }).strict())
+}).strict();
+export type SourceInstructionCoverage = z.infer<typeof sourceInstructionCoverageSchema>;
+
 export const memberEvidencePackageV3Schema = z.object({
   identity: z.object({
     personId: id,
@@ -186,6 +243,27 @@ export const memberEvidencePackageV3Schema = z.object({
     genderContext: z.string().nullable(),
     source: z.literal('user_profile')
   }).strict(),
+  // 只保留历史比较的主题和仍获授权的事实编号，不把旧分析结论当作事实重新发送。
+  comparisonRequests: z.array(assessmentComparisonRequestSchema).optional(),
+  sourceInstructionRequests: z.array(sourceInstructionRequestSchema).optional(),
+  // 已由原件模型读取的背景原句；不推算并写回出生年份，也不作为检查结果。
+  reportBackground: z.array(z.object({
+    documentId: id,
+    sourceSpanId: id,
+    sourceRole: z.enum(['identity', 'context', 'heading']),
+    quote: z.string().min(1),
+    evidenceIds: z.array(id).min(1),
+    sourceTime: z.object({
+      value: clinicalTimeSchema.shape.value.unwrap(),
+      precision: z.enum(['day', 'month', 'year']),
+      basis: z.enum(['clinical', 'report']),
+      role: z.enum(['sampled', 'examined', 'encounter', 'report_issued']),
+      evidence: z.array(z.object({ sourceSpanId: id, quote: z.string().nullable() }).strict()).min(1)
+    }).strict().refine(time => (time.basis === 'report') === (time.role === 'report_issued'),
+      'Background time basis must match its date role')
+      .refine(time => time.value.split('-').length === ({ year: 1, month: 2, day: 3 } as const)[time.precision],
+        'Background time precision must match its value').nullable()
+  }).strict()).optional(),
   facts: z.array(z.object({
     observationId: id,
     originalName: text,
@@ -381,7 +459,7 @@ export const clinicalFocusedReviewV1Schema = z.object({
 }).strict();
 export type ClinicalFocusedReviewV1 = z.infer<typeof clinicalFocusedReviewV1Schema>;
 
-/** 只供本机问题核查；不是健康正文、接纳凭据或可再次发送给模型的上下文。 */
+/** 只供本机核查，正文和判定不作为新模型证据；仅主题及仍获授权的事实编号可投影为完整性请求。 */
 export const assessmentReviewAuditRecordSchema = z.object({
   targetId: id,
   phase: z.enum(['p03_before_review', 'p04', 'p03_after_review', 'local_validation', 'local_dependency_guard']),
@@ -394,6 +472,10 @@ export const assessmentReviewAuditRecordSchema = z.object({
   receipt: z.object({
     stage: z.enum(['p02', 'p03', 'p04']), threadId: id, turnId: id, outputHash: signature
   }).strict(),
+  replacementBinding: z.object({
+    format: z.literal('field_edits_v1'), originalNodeHash: signature,
+    fields: z.array(id), patchHash: signature
+  }).strict().optional(),
   origin: z.enum(['model', 'local_boundary_guard', 'local_dependency_guard', 'local_validation']),
   outcome: z.enum(['held', 'rebuilt']),
   localReasonCodes: z.array(z.string().min(1).max(240)).max(100),
@@ -436,6 +518,8 @@ export const memberAssessmentSnapshotV3Schema = memberAssessmentCandidateV3Schem
   heldTargetIds: z.array(id),
   /** 应用生成的私有核查记录。旧快照缺失表示不可追溯，不能补造模型判定。 */
   reviewAuditRecords: assessmentReviewAuditSchema.optional(),
+  /** 只记录需要重新判断的主题和事实位置，不继承旧解释或复核判定。 */
+  comparisonRequests: z.array(assessmentComparisonRequestSchema).optional(),
   /** 结构完整性记录，不代表医学判断已获证明；缺项不撤下其他可靠结论。 */
   comparisonCoverage: z.object({
     version: z.literal(1),
@@ -443,6 +527,8 @@ export const memberAssessmentSnapshotV3Schema = memberAssessmentCandidateV3Schem
     coveredTopicKeys: z.array(id),
     missingTopicKeys: z.array(id)
   }).strict().optional(),
+  /** 每条已确认原安排的正文去向；目录含来源不等于正文已覆盖。 */
+  sourceInstructionCoverage: sourceInstructionCoverageSchema.optional(),
   /** 主进程的只读展示投影；不是模型结果或新的校验凭据，不回写持久化快照。 */
   presentation: z.object({
     version: id,

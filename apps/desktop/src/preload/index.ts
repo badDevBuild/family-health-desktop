@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
-import type { UpdateActionScheduleInput } from '@contracts';
+import type { UpdateActionScheduleInput, JobRetryInput } from '@contracts';
 import type { AccountState, ActionItem, ActionStatus, AdoptedActionReceipt, AdoptLifestyleProposalInput, AiPreferences, AiSettings, ArchivePersonInput, BodySystemDetailV2, BodySystemId, BodySystemSummaryV2, CleanupReceipt, ConceptMappingReceipt, ConceptReviewBundle, ConfirmInboxBindingInput, CreateActionItemInput, CreateManualNoteInput, CreatePersonInput, CreateWorkspaceInput, DashboardSnapshot, DeleteDocumentInput, DeleteDocumentReceipt, DeletedDocumentSummary, DiagnosticBundle, DiagnosticExportReceipt, DisplayPreferences, EvidencePreview, EvidencePreviewRequest, ExportMemberSummaryInput, ExportMemberSummaryReceipt, HealthEventDetailV2, HealthEventRelationReceipt, HealthEventV2, ImportFilesReceipt, InboxBindingSummary, LifestylePlanV2, LifestyleProposalDecisionReceipt, ManualNote, MemberAssessmentSnapshotV3, MemberEvidenceBundle, MemberOverviewV2, MergeHealthEventsInput, MetricSeriesDetailV2, Person, ProcessNowInput, ReportMetadataCorrectionReceipt, ResolveReviewInput, RestorePersonInput, Result, SetConceptMappingInput, SetDocumentInclusionInput, SetLifestyleProposalDecisionInput, SplitHealthEventInput, UndoConceptMappingInput, UndoHealthEventRelationInput, UndoReportMetadataInput, UpdatePersonDisplayInput, UpdateReportMetadataInput, UpdateScheduleInput } from '@contracts';
 import type { AdoptMemberAssessmentActionInput } from '@contracts';
 import type { ProcessingRebuildReceipt, RebuildProcessingInput } from '@contracts';
@@ -59,7 +59,7 @@ export interface HealthDesktopBridge {
   processNow(input: ProcessNowInput): Promise<Result<{ batchId: string }>>;
   rebuildProcessing(input: RebuildProcessingInput): Promise<Result<ProcessingRebuildReceipt>>;
   cancelJob(jobId: string): Promise<Result<{ running: boolean; alreadyTerminal: boolean }>>;
-  retryJob(jobId: string): Promise<Result<{ jobId: string }>>;
+  retryJob(jobId: string, unknownRequestRecovery?: JobRetryInput['unknownRequestRecovery']): Promise<Result<{ jobId: string }>>;
   setQueuePaused(paused: boolean): Promise<Result<{ paused: boolean }>>;
   createBackup(passphrase: string): Promise<Result<{ objectCount: number; createdAt: string; displayName: string } | null>>;
   pickRestoreBackup(): Promise<Result<{ selectionId: string; displayName: string } | null>>;
@@ -139,7 +139,8 @@ const bridge: HealthDesktopBridge = {
   processNow: (input) => ipcRenderer.invoke('jobs:process-now', input),
   rebuildProcessing: (input) => ipcRenderer.invoke('jobs:rebuild-from-sources', input),
   cancelJob: (jobId) => ipcRenderer.invoke('jobs:cancel', { jobId }),
-  retryJob: (jobId) => ipcRenderer.invoke('jobs:retry', { jobId }),
+  retryJob: (jobId, unknownRequestRecovery) => ipcRenderer.invoke('jobs:retry', { jobId,
+    ...(unknownRequestRecovery ? { unknownRequestRecovery } : {}) }),
   setQueuePaused: (paused) => ipcRenderer.invoke('jobs:set-queue-paused', { paused }),
   createBackup: (passphrase) => ipcRenderer.invoke('backup:create', { passphrase }),
   pickRestoreBackup: () => ipcRenderer.invoke('backup:pick-restore'),

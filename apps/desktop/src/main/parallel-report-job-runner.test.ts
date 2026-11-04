@@ -11,6 +11,7 @@ import { CodexTurnFailure } from './codex-turn-failure.js';
 import Database from 'better-sqlite3';
 import { expandMemberEvidence } from './member-evidence-transport.js';
 import { encodeDirectOriginalReading } from './direct-original-wire.js';
+import { unchangedOriginalReview } from './model-review.fixture.js';
 
 const directories: string[] = [];
 const services: PersonalWorkspaceService[] = [];
@@ -29,7 +30,7 @@ function deferred() {
 }
 function promptValue<T>(prompt: string, key: string, nextKey?: string): T {
   const value = prompt.split(`${key}=`)[1]!;
-  return JSON.parse(nextKey ? value.split(`\n${nextKey}=`)[0]! : value) as T;
+  return JSON.parse(nextKey ? value.split('\n')[0]! : value) as T;
 }
 function originalReading(prompt: string): DirectOriginalReadingResult {
   const source = promptValue<{ documentId: string; nativeText: string; units: Array<{ sourceSpanId: string }> }>(prompt, 'ORIGINAL_SOURCE_PACKAGE');
@@ -74,7 +75,7 @@ function review(prompt: string) {
     prompt, 'REVIEW_REQUEST', 'SOURCE_CONTEXT');
   // 缺失断言需来源核对；把 P04 与只生成一次候选的 P02 分开计数。
   expect(request.targets).toContain('claim_result');
-  expect(request.reasons).toContain('limitation_source_consistency:claim_result');
+  expect(request.reasons).toContain('complete_model_review');
   return { schemaVersion: 1, personId: request.personId, inputSignature: request.inputSignature,
     results: request.targets.map((targetId) => ({ targetId, verdict: 'pass',
       reason: '合成来源中的缺失断言核对通过。', replacement: null })) };
@@ -97,6 +98,7 @@ describe('正式报告任务的两路读取', () => {
     vi.spyOn(service.store, 'getJobSourceRefinementResumeDocumentIds').mockReturnValue([ids[1]!]);
     const priority = deferred(); const priorityStarted = deferred(); const started: string[] = [];
     const runtime = { getState: () => account, runStructuredTurn: async (input: { prompt: string }) => {
+      if (input.prompt.startsWith('# DIRECT_ORIGINAL_P03\n')) return unchangedOriginalReview(input.prompt);
       if (input.prompt.includes('\nREVIEW_REQUEST=')) return {
         threadId: 'synthetic-review', turnId: 'synthetic-review', output: review(input.prompt) };
       if (!input.prompt.startsWith('# DIRECT_ORIGINAL_P01\n')) return {
@@ -120,6 +122,7 @@ describe('正式报告任务的两路读取', () => {
     const secondStarted = deferred(); const thirdStarted = deferred();
     const started: string[] = []; let assessmentCalls = 0; let reviewCalls = 0;
     const runtime = { getState: () => account, runStructuredTurn: async (input: { prompt: string }) => {
+      if (input.prompt.startsWith('# DIRECT_ORIGINAL_P03\n')) return unchangedOriginalReview(input.prompt);
       if (input.prompt.startsWith('# DIRECT_ORIGINAL_P01\n')) {
         const index = started.length; const reading = originalReading(input.prompt); started.push(reading.documentId);
         if (index === 1) secondStarted.resolve(); if (index === 2) thirdStarted.resolve();
@@ -155,13 +158,14 @@ describe('正式报告任务的两路读取', () => {
     expect(service.store.listMemberAssessmentSnapshots(personId, true)[0]?.factRevision).toBe(service.store.getFactRevision(personId));
   });
 
-  it('繁忙后不启动第三份，等待另一份落定保留结果，有限续跑以受限读取配置跳过已完成资料', async () => {
+  it('繁忙后不启动第三份或新复核，保留另一份已读断点，有限续跑不重复读取', async () => {
     const { service, personId, advance } = await fixture();
     const fail = deferred(); const peer = deferred(); const bothStarted = deferred();
     const retryFirst = deferred(); const retryStarted = deferred();
     const initialDocuments: string[] = []; const resumedDocuments: string[] = [];
     let retrying = false; let finished = false;
     const runtime = { getState: () => account, runStructuredTurn: async (input: { prompt: string }) => {
+      if (input.prompt.startsWith('# DIRECT_ORIGINAL_P03\n')) return unchangedOriginalReview(input.prompt);
       if (input.prompt.includes('\nREVIEW_REQUEST=')) return {
         threadId: 'synthetic-review', turnId: 'synthetic-review', output: review(input.prompt) };
       if (!input.prompt.startsWith('# DIRECT_ORIGINAL_P01\n')) return {
@@ -185,8 +189,9 @@ describe('正式报告任务的两路读取', () => {
     expect(finished).toBe(false); expect(initialDocuments).toHaveLength(2);
     peer.resolve(); await running;
     expect(initialDocuments).toHaveLength(2);
-    expect(service.store.listStoredJobs()[0]).toMatchObject({ status: 'retry_wait', completedUnits: 1 });
-    expect(service.store.listAcceptedObservations(personId)).toHaveLength(1);
+    // P01回包仍落盘，但账户派发已暂停，不能绕过暂停启动P03或提前接纳未复核结果。
+    expect(service.store.listStoredJobs()[0]).toMatchObject({ status: 'retry_wait', completedUnits: 0 });
+    expect(service.store.listAcceptedObservations(personId)).toHaveLength(0);
     retrying = true; advance();
     // 换进程保留重试断点；此例显式限制读取为单路，实际自动升降由 runtime 池单独验证。
     const resumed = new ProcessingJobRunner(runtime, undefined, { reportReads: 1 }).runAvailableJobs(service.store);

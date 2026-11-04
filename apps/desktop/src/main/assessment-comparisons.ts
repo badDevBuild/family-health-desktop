@@ -53,7 +53,8 @@ export function findInvalidAssessmentComparisons(candidate: MemberAssessmentCand
         // 主引用已由统一存在性校验覆盖，只补比较字段独有的外来引用。
         if (!personal.has(id)) issues.push(`unknown_evidence:${claim.id}:${id}`);
       }
-      else if (!personal.has(id) || !['observation', 'user_note', 'clinical_finding', 'source_span'].includes(known.get(id)!.kind)) {
+      else if (!personal.has(id) || id.startsWith('report-background:')
+        || !['observation', 'user_note', 'clinical_finding', 'source_span'].includes(known.get(id)!.kind)) {
         issues.push(`comparison_evidence_scope:${claim.id}`);
       }
     }

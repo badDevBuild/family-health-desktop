@@ -69,6 +69,7 @@ describe('原件完整模型输入的纯技术准备', () => {
     const outputDirectory = outputRoot();
     const prepared = await prepareDirectOriginalReport({ ...base(pdfFixture(10), '全部十页.pdf'), outputDirectory });
     expect(prepared.imagePaths).toHaveLength(10);
+    expect(prepared.imageMappings.every(image => image.width === 480 && image.height === 640)).toBe(true);
     expect(prepared.unitMappings.map((unit) => unit.page)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     expect(prepared.imageMappings.every((image, index) => image.sourceSpanId === prepared.manifest.spans[index]!.id
       && existsSync(image.path) && digest(readFileSync(image.path)) === image.sha256)).toBe(true);

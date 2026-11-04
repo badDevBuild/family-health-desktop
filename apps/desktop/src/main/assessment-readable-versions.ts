@@ -53,7 +53,23 @@ export const READABLE_ASSESSMENT_VERSIONS = [
   ['member-assessment-v48', 'lean-health-v3.58+assessment-validation-v40'],
   ['member-assessment-v49', 'lean-health-v3.59+assessment-validation-v41'],
   ['member-assessment-v50', 'lean-health-v3.60+assessment-validation-v42'],
-  ['member-assessment-v51', 'lean-health-v3.61+assessment-validation-v43']
+  ['member-assessment-v51', 'lean-health-v3.61+assessment-validation-v43'],
+  ['member-assessment-v52', 'lean-health-v3.62+assessment-validation-v43'],
+  ['member-assessment-v53', 'lean-health-v3.63+assessment-validation-v44'],
+  ['member-assessment-v54', 'lean-health-v3.64+assessment-validation-v44'],
+  ['member-assessment-v55', 'lean-health-v3.65+assessment-validation-v45'],
+  ['member-assessment-v56', 'lean-health-v3.66+assessment-validation-v45'],
+  ['member-assessment-v57', 'lean-health-v3.67+assessment-validation-v45'],
+  ['member-assessment-v58', 'lean-health-v3.68+assessment-validation-v45'],
+  ['member-assessment-v59', 'lean-health-v3.69+assessment-validation-v46'],
+  ['member-assessment-v60', 'lean-health-v3.70+assessment-validation-v46'],
+  ['member-assessment-v61', 'lean-health-v3.71+assessment-validation-v47'],
+  ['member-assessment-v61', 'lean-health-v3.71+assessment-validation-v48'],
+  ['member-assessment-v62', 'lean-health-v3.72+assessment-validation-v49'],
+  ['member-assessment-v62', 'lean-health-v3.72+assessment-validation-v50'],
+  ['member-assessment-v63', 'lean-health-v3.73+assessment-validation-v51'],
+  ['member-assessment-v64', 'lean-health-v3.74+assessment-validation-v52'],
+  ['member-assessment-v65', 'lean-health-v3.75+assessment-validation-v53']
 ] as const;
 
 const readableVersionKeys = new Set<string>(READABLE_ASSESSMENT_VERSIONS.map((pair) => JSON.stringify(pair)));

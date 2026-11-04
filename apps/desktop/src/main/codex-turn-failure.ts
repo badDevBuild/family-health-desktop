@@ -13,7 +13,7 @@ type TurnFailureReceipt = Pick<CodexTurnFailureDetails, 'code'> &
 
 const safeServiceCodes = new Set([
   'server_overloaded', 'serverOverloaded', 'model_at_capacity', 'model_capacity_exceeded',
-  'invalid_json_schema', 'context_window_exceeded', 'insufficient_quota', 'quota_exceeded',
+  'invalid_json_schema', 'context_window_exceeded', 'max_output_tokens', 'insufficient_quota', 'quota_exceeded',
   'usage_limit_exceeded', 'usage_limit_reached', 'credit_balance_exhausted',
   'organization_spend_limit_exceeded', 'project_spend_limit_exceeded', 'organization_usage_limit_exceeded',
   'rate_limit_exceeded', 'slow_down', 'invalid_api_key', 'authentication_error', 'permission_denied',
@@ -56,6 +56,9 @@ function safeReasonForCode(code: string): string {
   if (code === 'CODEX_REQUEST_LIMITED_UNKNOWN') return '服务限制了本次请求，但未说明是额度还是短期限流；已完成的报告和结果不受影响。';
   if (code === 'CODEX_CONTEXT_WINDOW_EXCEEDED') return '本次输入超过模型可处理的范围。';
   if (code === 'CODEX_OUTPUT_SCHEMA_INVALID') return '本次结构化输出要求暂时无法被服务接受。';
+  if (code === 'CODEX_OUTPUT_LIMIT_EXCEEDED') return '本次复核结果超过服务输出上限，完整结果尚未返回。已完成结果保留，需要缩小未完成步骤的输出范围后继续。';
+  if (code === 'CODEX_STRUCTURED_OUTPUT_LIMIT_EXCEEDED') return '本次模型输出异常增长或持续输出大量空白，已停止当前步骤并保留断点。已有报告和结果保留。';
+  if (['CODEX_RUNTIME_EXITED', 'CODEX_STDOUT_CLOSED', 'CODEX_RUNTIME_TRANSPORT_CLOSED', 'CODEX_RPC_FRAME_TOO_LARGE'].includes(code)) return '本地 Codex 运行连接已停止。已保留断点，恢复时会先核实原请求；这不代表账号失效。';
   if (code === 'CODEX_CONNECTION_FAILED') return '模型连接中断，自动恢复未成功。已完成的报告和结果保留；可从未完成的步骤继续。';
   if (code === 'CODEX_START_STATE_UNKNOWN' || code === 'RUNTIME_RECOVERY_INPUT_CHANGED') return '模型请求可能已经启动，但暂时无法核实回应。应用已保留断点并停止重复发送；已有结果保留。';
   if (code === 'CODEX_START_RECOVERY_EXHAUSTED') return '模型会话启动多次未取得回应，已停止自动尝试。已有报告和结果保留。';
@@ -117,6 +120,7 @@ export function createCodexTurnFailure(input: {
   const detail = recordValue(outer?.error) ?? outer;
   const serviceCode = typeof detail?.code === 'string' ? detail.code : '';
   const message = typeof detail?.message === 'string' ? detail.message : '';
+  const additionalDetails = typeof detail?.additionalDetails === 'string' ? detail.additionalDetails : '';
   const infoObject = recordValue(detail?.codexErrorInfo);
   const infoKeys = Object.keys(infoObject ?? {});
   const infoTag = typeof detail?.codexErrorInfo === 'string'
@@ -145,6 +149,11 @@ export function createCodexTurnFailure(input: {
   } else if (input.status === 'failed' && httpStatus === 429) {
     // 429 同时可能代表额度或短期限流；没有结构化原因时不能猜成繁忙或自动重试。
     code = 'CODEX_REQUEST_LIMITED_UNKNOWN';
+  } else if (tags.includes('maxoutputtokens')
+    || /\bIncomplete response returned,\s*reason:\s*max_output_tokens\b/i.test(message)
+    || /\bIncomplete response returned,\s*reason:\s*max_output_tokens\b/i.test(additionalDetails)) {
+    // 运行时会把输出上限包在断流通知内，不能因此反复重连同一超大输出请求。
+    code = 'CODEX_OUTPUT_LIMIT_EXCEEDED';
   } else if (tags.some((tag) => quotaTags.has(tag) || rateLimitTags.has(tag))
     || /(?:invalid api key|authentication required|unauthorized|insufficient quota|quota exceeded|exceeded your current quota|usage limit|rate.?limit)/i.test(message)) {
     // 非失败终态或只有自由文本线索时保留原状态；自由文本不构成新的额度/限流证据。
@@ -157,7 +166,8 @@ export function createCodexTurnFailure(input: {
   }
   return new CodexTurnFailure({
     code, threadId: input.threadId, turnId: input.turnId,
-    ...(serviceCode ? { serviceCode } : safeServiceCodes.has(infoTag) ? { serviceCode: infoTag } : {}),
+    ...(code === 'CODEX_OUTPUT_LIMIT_EXCEEDED' ? { serviceCode: 'max_output_tokens' }
+      : serviceCode ? { serviceCode } : safeServiceCodes.has(infoTag) ? { serviceCode: infoTag } : {}),
     ...(httpStatus === undefined ? {} : { httpStatus })
   });
 }

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { cleanup, render, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { MetricSeriesSummary, TrendPointV2 } from '@contracts';
 import { MemberTrendChart } from './MemberTrendChart.js';
 
@@ -73,9 +73,38 @@ function series(points: TrendPointV2[]): MetricSeriesSummary {
   };
 }
 
-afterEach(cleanup);
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe('MemberTrendChart', () => {
+  it('数据加载后按窄容器绘制完整走势，保留所有点和首尾日期', () => {
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private callback: ResizeObserverCallback) {}
+      observe(target: Element) {
+        this.callback([{ target, contentRect: { width: 320 } } as ResizeObserverEntry], this as unknown as ResizeObserver);
+      }
+      disconnect() {}
+    });
+    const { container, rerender } = render(<MemberTrendChart series={series([])} />);
+    rerender(<MemberTrendChart series={series([
+      point('first', '2025-01-01', 3), point('middle', '2025-06-01', 3.2), point('last', '2025-12-31', 3.8)
+    ])} />);
+    expect(container.querySelector('svg')?.getAttribute('viewBox')).toBe('0 0 320 250');
+    const positions = [...container.querySelectorAll('circle')].map((circle) => Number(circle.getAttribute('cx')));
+    expect(positions).toHaveLength(3);
+    expect(Math.max(...positions)).toBeLessThan(320);
+    expect([...container.querySelectorAll('svg g[role="img"] text')].map((text) => text.textContent)).toEqual(['2025-01-01', '2025-12-31']);
+  });
+  it('密集日期不挤成重叠文字，所有精确点与可访问日期仍保留', () => {
+    const { container } = render(<MemberTrendChart series={series([
+      point('first', '2025-01-01', 3), point('near-first', '2025-01-02', 3.1),
+      point('near-last', '2025-12-30', 3.5), point('last', '2025-12-31', 3.8)
+    ])} />);
+    expect(container.querySelectorAll('circle')).toHaveLength(4);
+    const dateLabels = [...container.querySelectorAll('svg g[role="img"] text')].map((text) => text.textContent);
+    expect(dateLabels).toEqual(['2025-01-01', '2025-12-31']);
+    expect(screen.getByLabelText(/2025-01-02，3.1 mmol\/L/)).toBeTruthy();
+    expect(screen.getByLabelText(/2025-12-30，3.5 mmol\/L/)).toBeTruthy();
+  });
   it('不可比记录即使有数值也不绘点，并打断前后折线', () => {
     const before = point('before', '2026-01-01', 3);
     const uncertain = { ...point('unknown-unit', '2026-01-02', 3.5), comparable: false };

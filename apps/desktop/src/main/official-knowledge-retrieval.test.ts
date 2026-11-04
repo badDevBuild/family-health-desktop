@@ -131,7 +131,7 @@ describe('官方公共知识正文的受控读取', () => {
     expect(result.retrieved[0]).toMatchObject({ sourceId: source.sourceId, url: source.url, finalUrl: source.url, content: readableContent,
       contentFormat: 'static_text', contentScope: 'body', contentHash: createHash('sha256').update(readableContent).digest('hex'),
       bodyHash: createHash('sha256').update(body).digest('hex'), checkedAt: '2026-09-22T00:00:00.000Z' });
-    expect(result.retrieved[0]?.toolReceiptId).toMatch(/^official-https-content-v2:[a-f0-9]{64}$/);
+    expect(result.retrieved[0]?.toolReceiptId).toMatch(/^official-https-content-v3:[a-f0-9]{64}$/);
     expect(result.retrieved[0]).not.toHaveProperty('supports');
   });
 
@@ -205,6 +205,18 @@ describe('官方公共知识正文的受控读取', () => {
     expect(result.failures).toEqual([{ sourceId: source.sourceId, code: 'network_unavailable' },
       { sourceId: 'alias', code: 'network_unavailable' }]);
     expect(result.retrieved).toHaveLength(1); expect(f.request).toHaveBeenCalledTimes(2);
+  });
+
+  it('网页样式脚本超过旧128KB时仍读完整正文，正文和总响应分别有上限', async () => {
+    const f = fixture();
+    f.request.mockResolvedValue({ status: 200, headers: { 'content-type': 'text/html' },
+      body: Buffer.from(`<html><script>${' '.repeat(180 * 1024)}</script><main><p>完整合成知识正文。</p></main></html>`) });
+    const result = await retrieveOfficialKnowledgeSources([source], f.options);
+    expect(result.failures).toEqual([]);
+    expect(result.retrieved[0]?.content).toBe('完整合成知识正文。');
+    const over = fixture();
+    over.request.mockResolvedValue({ status: 200, headers: { 'content-type': 'text/html' }, body: Buffer.alloc(2 * 1024 * 1024 + 1) });
+    expect((await retrieveOfficialKnowledgeSources([source], over.options)).failures[0]?.code).toBe('content_too_large');
   });
 
   it.each([

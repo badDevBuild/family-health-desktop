@@ -52,11 +52,18 @@ export class FairModelTurnScheduler {
   /** 先降档再冷却；冷却期间单路探测，之后凭稳定成功窗口逐步恢复，不盲目回到满速。 */
   noteSaturation(cooldownMs = 30_000): void {
     if (!Number.isFinite(cooldownMs) || cooldownMs < 0) throw new Error('MODEL_TURN_COOLDOWN_INVALID');
-    this.capacity = Math.max(Math.min(2, this.maximum), 2 * Math.floor(this.capacity / 4));
+    this.capacity = Math.min(this.capacity, Math.max(Math.min(2, this.maximum), 2 * Math.floor(this.capacity / 4)));
     this.stableSuccesses = 0;
     this.recoveryGeneration += 1;
     this.saturatedUntil = Math.max(this.saturatedUntil, this.now() + cooldownMs);
     this.scheduleCooldownWake();
+  }
+
+  /** 已受限任务从单路开始；只看稳定成功数，不按等待时间自动升档。 */
+  beginRecovery(): void {
+    this.capacity = 1;
+    this.stableSuccesses = 0;
+    this.recoveryGeneration += 1;
   }
 
   /** 连接关闭且等待者已取消后清理计时器，不在退出回调中派发新请求。 */
@@ -79,7 +86,7 @@ export class FairModelTurnScheduler {
     if (generation !== this.recoveryGeneration || this.now() < this.saturatedUntil) return;
     this.stableSuccesses += 1;
     if (this.capacity < this.maximum && this.stableSuccesses >= Math.max(8, this.capacity * 2)) {
-      this.capacity = Math.min(this.maximum, this.capacity + 2);
+      this.capacity = Math.min(this.maximum, this.capacity === 1 ? 2 : this.capacity + 2);
       this.stableSuccesses = 0;
     }
   }

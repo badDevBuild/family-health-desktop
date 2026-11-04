@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
 import type { MemberEvidencePackageV3, MemberEvidenceRef } from '@contracts';
 import {
   assertAssessmentPromptFits, createMemberEvidenceTransport, expandMemberEvidence,
   isAssessmentContextLimit, MAX_ASSESSMENT_PROMPT_CHARS,
-  restoreMemberEvidenceReferences, aliasMemberEvidenceReferences
+  restoreMemberEvidenceReferences, aliasMemberEvidenceReferences, type CompactMemberEvidenceV2
 } from './member-evidence-transport.js';
+import { buildP02Prompt, buildP03Prompt, buildComparisonCompletionPrompt } from './prompts/lean.js';
 
 function fixture(): MemberEvidencePackageV3 {
   const quote = '合成报告原文：左眼矫正视力 ≤5.0；右眼矫正视力 4.8。检查日期仅标明 2025-06，不能补成六月一日。';
@@ -40,6 +42,8 @@ describe('成员综合资料无损传输', () => {
     const transport = createMemberEvidenceTransport(source);
     expect(expandMemberEvidence(transport.packet, transport.referenceIds)).toEqual(source);
     expect(source).toEqual(before);
+    expect(transport.packet.format).toBe('member-evidence-table-v1');
+    if (transport.packet.format !== 'member-evidence-table-v1') throw new Error('EXPECTED_LEGACY_PACKET');
     expect(transport.packet.quotes).toHaveLength(1);
     expect(JSON.stringify(transport.packet)).toContain('"$evidence":0');
     expect(JSON.stringify(transport.packet)).toContain('"$object"');
@@ -101,5 +105,72 @@ describe('成员综合资料无损传输', () => {
     expect(isAssessmentContextLimit(new Error('CODEX_RPC_ERROR:-32602:Input exceeds the maximum length of 1048576 characters.'))).toBe(true);
     expect(isAssessmentContextLimit(new Error('NETWORK_ERROR'))).toBe(false);
     expect(isAssessmentContextLimit(new Error('CODEX_RPC_ERROR:-32602:invalid schema'))).toBe(false);
+  });
+
+  it('小包传输保持无损，生成与修复提示词登记结论条件对账后的签名', () => {
+    const source = { evidenceCatalog: [], identity: { personId: 'synthetic-member' }, facts: [{
+      observationId: 'synthetic-observation-0000000000001', rawValue: '≤5.0', bodySite: '左眼',
+      clinicalDate: '2025-06', method: '未散瞳', conditions: ['既往结果；未见其他变化']
+    }], personalContext: [{ id: 'synthetic-note-0000000000000000001', text: '合成补充，空腹情况未知' }] };
+    const transport = createMemberEvidenceTransport(source);
+    const hash = (text: string) => createHash('sha256').update(text).digest('hex');
+    expect(hash(JSON.stringify(transport))).toBe('69cebc749cc3b3e8370b44f125a8e99b7534e952f75d7149931e1778a637f39e');
+    expect(hash(buildP02Prompt({}, transport.packet))).toBe('09c62faea5f274ba5d2632d9b080d048132ab898015389121cb0ff98c2995452');
+    expect(hash(buildP03Prompt({ stage: 'assessment' }, transport.packet, {})))
+      .toBe('daabbbb9ea2a757734215fba569d5c3c4fb2811c6a03604add48837c7b6073c7');
+    expect(hash(buildComparisonCompletionPrompt({}, transport.packet)))
+      .toBe('7eb828a1fa8f0abfe32ad8739d1146cbd01065ef3549335dcaceb57535d0f0bc');
+  });
+
+  it('大包共享完整重复背景，所有历史事实、同值两侧、跨系统关系和个人补充仍可逐字段还原', () => {
+    const base = fixture();
+    const context = '合成背景：原报告日期只用于资料所属时期；未散瞳，空腹情况未知，未见新增异常；不能替代单项检查日期。'.repeat(12);
+    const facts = Array.from({ length: 1500 }, (_, i) => ({ ...base.facts[0]!,
+      observationId: `synthetic-large-observation-${i.toString().padStart(6, '0')}`,
+      documentId: `synthetic-large-document-${Math.floor(i / 50).toString().padStart(6, '0')}`,
+      bodySite: i % 2 ? '右眼' : '左眼', rawValue: '≤5.0',
+      clinicalDate: i < 750 ? '2024-06' : '2025-06',
+      reportedAbnormalFlag: i % 2 ? 'normal' : 'unknown',
+      conditions: [context], effectiveTime: { value: '2025-06', precision: 'month', basis: 'report', context },
+      literal: { $s: 0, $v: 1, $r: [2, null], $object: '原数据字段' }
+    }));
+    const source = { ...base, analysisFormat: 'member-analysis-v2', facts,
+      systemGroups: [{ observationIds: facts.map((f) => f.observationId), systemIds: ['metabolic', 'cardiovascular'] }],
+      sourceContext: [{ observationIds: facts.map((f) => f.observationId), text: context }],
+      personalContext: [{ evidenceId: 'synthetic-personal-context-00000001', text: '本人补充：近期睡眠不足，具体天数未知' }],
+      existingActions: [{ id: 'synthetic-action-00000000000001', title: '已有事项', detail: '仅在原条件满足后回顾', status: 'open' }]
+    };
+    const original = JSON.stringify(source);
+    const transport = createMemberEvidenceTransport(source);
+    expect(transport.packet.format).toBe('member-evidence-table-v2');
+    expect(original.length).toBeGreaterThan(MAX_ASSESSMENT_PROMPT_CHARS);
+    expect(JSON.stringify(transport.packet).length).toBeLessThan(750_000);
+    expect(expandMemberEvidence(transport.packet, transport.referenceIds)).toEqual(source);
+    expect(JSON.stringify(source)).toBe(original);
+    const aliased = expandMemberEvidence<typeof source>(transport.packet);
+    expect(aliased.facts).toHaveLength(1500);
+    expect(new Set(aliased.facts.map((fact) => fact.observationId)).size).toBe(1500);
+    expect(aliased.systemGroups[0]!.observationIds).toEqual(aliased.facts.map((fact) => fact.observationId));
+    for (const prompt of [buildP02Prompt({}, transport.packet), buildP03Prompt({ stage: 'assessment' }, transport.packet, {}),
+      buildComparisonCompletionPrompt({}, transport.packet)]) {
+      expect(() => assertAssessmentPromptFits(prompt)).not.toThrow();
+      expect(prompt).toContain('format=member-evidence-table-v2');
+      expect(prompt).toContain('先递归展开 data');
+      expect(prompt).toContain('一次完成跨系统综合');
+      expect(prompt).toContain('facts.effectiveTime');
+      expect(prompt).toContain('不能把 document 级时间套到历史列');
+      expect(prompt).not.toContain('format=member-evidence-table-v1');
+    }
+  });
+
+  it('共享包拒绝越界、循环、未知标记和缺列，不把损坏内容当作医疗值', () => {
+    const packet: CompactMemberEvidenceV2 = {
+      format: 'member-evidence-table-v2', strings: [], values: [], columns: [['evidenceCatalog']], data: { $r: [0, [[]]] }
+    };
+    expect(expandMemberEvidence(packet)).toEqual({ evidenceCatalog: [] });
+    expect(() => expandMemberEvidence({ ...packet, data: { $s: 0 } })).toThrow('REFERENCE_INVALID');
+    expect(() => expandMemberEvidence({ ...packet, values: [{ $v: 0 }], data: { $v: 0 } })).toThrow('CYCLE');
+    expect(() => expandMemberEvidence({ ...packet, data: { $unknown: 0 } })).toThrow('TRANSPORT_INVALID');
+    expect(() => expandMemberEvidence({ ...packet, data: { $r: [0, []] } })).toThrow('ROW_INVALID');
   });
 });

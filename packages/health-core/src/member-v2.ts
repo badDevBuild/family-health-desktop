@@ -268,12 +268,18 @@ function parseTimestamp(date: string | null): number | null {
 }
 
 function buildTrendFacts(points: TrendPointV2[]): TrendFacts {
-  const numeric = points.filter((point) => point.comparable && point.numericValue !== null && point.timestamp !== null);
+  const eligible = points.filter((point) => point.comparable && point.numericValue !== null && point.timestamp !== null);
+  const dateCounts = new Map<number, number>();
+  for (const point of eligible) dateCounts.set(point.timestamp!, (dateCounts.get(point.timestamp!) ?? 0) + 1);
+  // 同日多次测量没有先后或代表值证明，保留全部记录，但不能按入库顺序制造时间趋势。
+  const repeatedDates = [...dateCounts.values()].some(count => count > 1);
+  const numeric = eligible.filter(point => dateCounts.get(point.timestamp!) === 1);
+  const repeatedDateReason = '同日多条测量均保留，未指定代表值，因此不参与跨日期趋势计算。';
   const hasUnknownContext = points.some((point) => point.comparabilityReasons.includes('comparison_context_unknown'));
   const hasReportDate = points.some((point) => point.comparabilityReasons.includes('report_date_used'));
   const status: TrendFacts['status'] = numeric.length < 2
     ? 'not_comparable'
-    : hasUnknownContext || hasReportDate ? 'conditional' : 'comparable';
+    : hasUnknownContext || hasReportDate || repeatedDates ? 'conditional' : 'comparable';
   if (numeric.length < 2) {
     return {
       status,
@@ -289,8 +295,9 @@ function buildTrendFacts(points: TrendPointV2[]): TrendFacts {
       segmentDirections: [],
       reportedFlagChanges: 0,
       referenceBoundaryCrossings: 0,
-      reasons: ['至少需要两次可比较的带日期数值记录。'],
-      statement: numeric.length === 1 ? '目前只有 1 次可比较记录，暂不能判断变化。' : '现有记录不能形成可比较的时间序列。'
+      reasons: [...(repeatedDates ? [repeatedDateReason] : []), '至少需要两个不同日期、每个日期可唯一对应的数值记录。'],
+      statement: repeatedDates ? '存在同日多条测量，现有不同日期的独立记录不足，暂不能判断时间趋势。'
+        : numeric.length === 1 ? '目前只有 1 次可比较记录，暂不能判断变化。' : '现有记录不能形成可比较的时间序列。'
     };
   }
   const first = numeric[0]!;
@@ -352,11 +359,12 @@ function buildTrendFacts(points: TrendPointV2[]): TrendFacts {
     reportedFlagChanges,
     referenceBoundaryCrossings: boundaryCrossings,
     reasons: [
+      ...(repeatedDates ? [repeatedDateReason] : []),
       ...(hasUnknownContext ? ['部分标本、方法或部位未记录，因此比较结果需保留条件。'] : []),
       ...(hasReportDate ? ['部分结果按报告日期记录，可比较报告期变化，不推定精确检查间隔。'] : []),
       ...(numeric.length === 2 ? ['两点只能说明前后差异，不能证明长期趋势。'] : [])
     ],
-    statement: directionText[direction]
+    statement: `${directionText[direction]}${repeatedDates ? ' 同日多条测量单独保留，上述趋势仅使用其余不同日期记录。' : ''}`
   };
 }
 

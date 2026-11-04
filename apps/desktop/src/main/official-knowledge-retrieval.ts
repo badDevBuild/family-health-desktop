@@ -7,11 +7,13 @@ import type { MemberAssessmentCandidateV3 } from '@contracts';
 import type { AssessmentKnowledgeRetrievalDiagnostic } from '@storage';
 import { officialKnowledgeText, type OfficialContentScope } from './official-knowledge-content.js';
 
-export const OFFICIAL_KNOWLEDGE_RETRIEVAL_VERSION = 'official-https-content-v2';
+export const OFFICIAL_KNOWLEDGE_RETRIEVAL_VERSION = 'official-https-content-v3';
 const MAX_SOURCES = 3;
 const MAX_REDIRECTS = 3;
 const SOURCE_TIMEOUT_MS = 8_000;
 const MAX_BYTES = 128 * 1024;
+// 原始 HTML 包含导航、样式和脚本；传输上限与真正交给模型的正文上限分别约束。
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const CACHE_MAX_AGE_MS = 24 * 60 * 60_000;
 
 // 只读取明确的官方公共知识页，不把任意模型网址变成网络访问权限。
@@ -150,13 +152,13 @@ function requestContent(url: URL, signal: AbortSignal, address?: PinnedAddress, 
         response.destroy(); resolve({ status, headers, body: new Uint8Array() }); return;
       }
       const length = Number(header(headers, 'content-length'));
-      if (Number.isFinite(length) && length > MAX_BYTES) {
+      if (Number.isFinite(length) && length > MAX_RESPONSE_BYTES) {
         response.destroy(); reject(new RetrievalFailure('content_too_large')); return;
       }
       const chunks: Buffer[] = []; let total = 0;
       response.on('data', (chunk: Buffer) => {
         total += chunk.length;
-        if (total > MAX_BYTES) { response.destroy(); reject(new RetrievalFailure('content_too_large')); return; }
+        if (total > MAX_RESPONSE_BYTES) { response.destroy(); reject(new RetrievalFailure('content_too_large')); return; }
         chunks.push(chunk);
       });
       response.on('end', () => resolve({ status, headers, body: Buffer.concat(chunks) }));
@@ -250,7 +252,7 @@ async function readSource(sourceId: string, requested: URL, options: OfficialKno
         continue;
       }
       if (response.status < 200 || response.status >= 300) throw new RetrievalFailure('http_unavailable');
-      if (response.body.byteLength > MAX_BYTES) throw new RetrievalFailure('content_too_large');
+      if (response.body.byteLength > MAX_RESPONSE_BYTES) throw new RetrievalFailure('content_too_large');
       const contentType = header(response.headers, 'content-type') ?? '';
       if (!/^(?:text\/(?:html|plain)|application\/xhtml\+xml)(?:\s*;|$)/i.test(contentType)
         || !['', 'identity'].includes((header(response.headers, 'content-encoding') ?? '').toLowerCase())) {
@@ -261,7 +263,7 @@ async function readSource(sourceId: string, requested: URL, options: OfficialKno
       try { decoded = new TextDecoder(charset, { fatal: true }).decode(response.body); }
       catch { throw new RetrievalFailure('content_unsupported'); }
       // 解码后的文本也受硬限，避免多字节转换放大传入模型的上下文。
-      if (Buffer.byteLength(decoded) > MAX_BYTES) throw new RetrievalFailure('content_too_large');
+      if (Buffer.byteLength(decoded) > MAX_RESPONSE_BYTES) throw new RetrievalFailure('content_too_large');
       const { content, contentScope } = officialKnowledgeText(decoded, contentType);
       if (!content.trim()) throw new RetrievalFailure('content_empty');
       if (Buffer.byteLength(content) > MAX_BYTES) throw new RetrievalFailure('content_too_large');
@@ -339,4 +341,13 @@ export function resolveAssessmentKnowledgeContent(candidate: Pick<MemberAssessme
   return retrieveOfficialKnowledgeSources(candidate.knowledgeSources.filter((source) => used.has(source.id) && source.url)
     .sort((a, b) => Number(priority.has(b.id)) - Number(priority.has(a.id)))
     .map((source) => ({ sourceId: source.id, url: source.url! })), options);
+}
+
+/** 读取失败先交给既有有界内容补核；只路由原有日常行动，不因此获得删依据或通过复核的权限。 */
+export function knowledgeAvailabilityPreparationIssues(candidate: Pick<MemberAssessmentCandidateV3, 'actions'>,
+  failures: readonly { sourceId: string }[]): string[] {
+  const unavailable = new Set(failures.map(failure => failure.sourceId));
+  return candidate.actions.filter(action => action.kind === 'habit' && action.urgency === 'routine'
+    && action.sourceInstructionObservationId === undefined && action.knowledgeSourceIds.some(id => unavailable.has(id)))
+    .map(action => `knowledge_reading_unavailable:${action.id}`);
 }

@@ -7,7 +7,8 @@ type OriginalQuoteReader = Pick<WorkspaceStore, 'getTrustedDirectOriginalExcerpt
 
 /**
  * null 引文表示引用整段原件摘录，只在本机成员综合目录中实体化。
- * 不改观测、趋势或非空引文；查找失败不从结果、标题或其他片段拼答案。
+ * 非空短引文保留原样，并可附同摘录的只读上下文，避免截去左右侧/表头。
+ * 不改观测或趋势；查找失败不从结果、标题或其他片段拼答案。
  */
 export function materializeWholeExcerptMemberCatalog(
   store: OriginalQuoteReader,
@@ -18,7 +19,8 @@ export function materializeWholeExcerptMemberCatalog(
   const owners = new Map(observations.filter((item) => item.personId === personId).map((item) => [item.id, item]));
   const quotes = new Map<string, string | null>();
   return references.map((reference) => {
-    if (reference.quote !== null || !['observation', 'clinical_finding', 'source_span'].includes(reference.kind)
+    if (reference.quote !== null && !reference.quote.trim()
+      || !['observation', 'clinical_finding', 'source_span'].includes(reference.kind)
       || reference.observationId === null || reference.documentId === null || reference.sourceSpanId === null) return reference;
     const owner = owners.get(reference.observationId);
     if (!owner || owner.documentId !== reference.documentId
@@ -28,6 +30,10 @@ export function materializeWholeExcerptMemberCatalog(
     if (!quotes.has(key)) quotes.set(key, store.getTrustedDirectOriginalExcerptQuote(
       personId, reference.documentId, reference.sourceSpanId));
     const quote = quotes.get(key)!;
-    return quote === null ? reference : { ...reference, quote };
+    if (quote === null) return reference;
+    if (reference.quote === null) return { ...reference, quote };
+    // 不修正不匹配的显式引文，不用另一段内容给它背书。
+    return quote !== reference.quote && quote.includes(reference.quote)
+      ? { ...reference, excerptContext: { scope: 'same_source_excerpt', quote } } : reference;
   });
 }

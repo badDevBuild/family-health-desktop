@@ -5,7 +5,7 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { directOriginalReadingRepairSchema, directOriginalReadingResultSchema, observationStructuredSlotEvidence,
   type ObservationCandidate, type SourceManifest, type SourceSpan } from '@contracts';
-import { conceptDictionary, stableHash } from '@core';
+import { conceptDictionary, stableHash, resolveDirectOriginalSourceBinding, directOriginalLegacyFieldCanUpgradeToGroundedSlot } from '@core';
 import { WorkspaceStore, type PublishFactsInput } from './index.js';
 import { DIRECT_ORIGINAL_SOURCE_REFINEMENT_VERSION, directOriginalSourceRefinementReviewSignature,
   type DirectOriginalSourceRefinementReview } from './direct-original-source-refinement.js';
@@ -18,7 +18,8 @@ afterEach(() => {
 });
 
 function fixture(options: { equalValues?: boolean; locked?: boolean; changedMedical?: boolean; ambiguousOld?: boolean;
-  narrowHistory?: boolean; secondOld?: boolean; mapSecond?: boolean; forceSameColumn?: boolean;
+  modelPolicy?: boolean;
+  repeatedRows?: boolean; narrowHistory?: boolean; secondOld?: boolean; mapSecond?: boolean; forceSameColumn?: boolean;
   conditionMode?: 'rebound' | 'wrong_page' | 'different_frame' | 'condition_only' | 'drop_negation' | 'laterality'
     | 'duplicate' | 'duplicate_overlapping_frames' | 'missing' | 'status' } = {}) {
   const rootDirectory = mkdtempSync(join(tmpdir(), 'synthetic-grounded-legacy-')); roots.push(rootDirectory);
@@ -28,7 +29,8 @@ function fixture(options: { equalValues?: boolean; locked?: boolean; changedMedi
   const source = store.putSourceObject({ bytes: Buffer.from('合成旧整行升级原件'), mediaType: 'image/png', displayName: 'synthetic.png' });
   const { documentId } = store.registerImportedDocument({ personId: person.id, sourceObjectId: source.id });
   const history = options.equalValues ? '5.0' : '8.0';
-  const row = `甲项 5.0 ${history}`;
+  const row = options.repeatedRows ? '5.0 4.0\n5.0 8.0' : `甲项 5.0 ${history}`;
+  const whole = options.repeatedRows ? `合成表\n项目 本次 上次\n甲项\n${row}\n附注 未见异常` : `合成表\n项目 本次 上次\n${row}`;
   const page: SourceSpan = { id: 'legacy-page', documentId, spanKind: 'image', page: 1, blockId: 'direct-original-page:1',
     lineStart: null, lineEnd: null, quote: null, readability: 'clear' };
   const oldSpan: SourceSpan = { ...page, id: 'legacy-row', spanKind: 'block', quote: options.ambiguousOld ? '5.0' : row,
@@ -47,6 +49,9 @@ function fixture(options: { equalValues?: boolean; locked?: boolean; changedMedi
     spans: [...pages, oldSpan, ...(options.conditionMode ? [oldCondition] : []),
       ...(options.conditionMode === 'duplicate_overlapping_frames' ? [oldConditionWide] : [])], normalizerVersion: 'direct-original-v1',
     conversionWarnings: [], createdAt: '2026-01-01T00:00:00Z' };
+  const oldContext: SourceSpan = { ...structuredClone(oldSpan), id: 'legacy-table-context', quote: whole,
+    modelEvidence: { ...oldSpan.modelEvidence!, role: 'context' } };
+  if (options.repeatedRows) manifest.spans.push(oldContext);
   store.saveSourceManifest({ ...manifest, spans: pages });
   const accountFingerprint = 'synthetic-grounded-account';
   const consentId = store.createManualProcessingConsent({ documentIds: [documentId], personIds: [person.id], accountFingerprint, version: 1 });
@@ -63,6 +68,11 @@ function fixture(options: { equalValues?: boolean; locked?: boolean; changedMedi
     value: { kind: 'numeric', rawText: '5.0', decimal: '5', comparator: 'eq' }, unitRaw: null, referenceRangeRaw: null,
     reportedAbnormalFlag: null, specimen: null, method: null, bodySite: null, clinicalDate: null,
     evidence: [oldRef], sourceBinding: { headingEvidence: [], findingEvidence: [oldRef] }, issues: [] };
+  if (options.repeatedRows) {
+    const ref = (quote: string | null) => ({ sourceSpanId: oldContext.id, quote });
+    old.sourceBinding!.structuredSlot = { version: 1, kind: 'table_cell', contextEvidence: [ref(null)],
+      rowEvidence: [ref('甲项')], columnEvidence: [ref('本次')], axes: [], component: null };
+  }
   if (options.conditionMode) old.clinicalContext = { version: 1, status: 'complete', conditions: Array.from({
     length: ['duplicate', 'duplicate_overlapping_frames'].includes(options.conditionMode) ? 2 : 1 }, (_, index) =>
       ({ sourceSpanId: index === 1 && options.conditionMode === 'duplicate_overlapping_frames' ? oldConditionWide.id : oldCondition.id,
@@ -103,9 +113,20 @@ function fixture(options: { equalValues?: boolean; locked?: boolean; changedMedi
       headingEvidence: [], findingEvidence: [localRef(column === '上次' && options.narrowHistory ? history : row)], structuredSlot: {
       version: 1, kind: 'table_cell', contextEvidence: [localRef(null)], rowEvidence: [localRef('甲项')],
       columnEvidence: [localRef(options.forceSameColumn ? '本次' : column)], axes: [], component: null } } });
+  const firstCandidates = [localCandidate('本次', options.changedMedical ? '6.0' : '5.0'), localCandidate('上次', history)];
+  if (options.repeatedRows) for (const [index, candidate] of firstCandidates.entries()) {
+    const line = index === 0 ? '5.0 4.0' : '5.0 8.0';
+    const before = index === 0 ? '合成表\n项目 本次 上次\n甲项\n' : '合成表\n项目 本次 上次\n甲项\n5.0 4.0\n';
+    candidate.originalName = index === 0 ? old.originalName : '合成第二行';
+    candidate.value = { kind: 'numeric', rawText: index === 0 && options.changedMedical ? '6.0' : '5.0',
+      decimal: index === 0 && options.changedMedical ? '6' : '5', comparator: 'eq' };
+    candidate.evidence = [localRef(line)]; candidate.sourceBinding!.findingEvidence = candidate.evidence;
+    candidate.sourceBinding!.structuredSlot!.columnEvidence = [localRef('本次')];
+    candidate.sourceBinding!.structuredSlot!.rowPosition = { before, row: line, after: whole.slice(before.length + line.length) };
+  }
   const firstReading = directOriginalReadingResultSchema.parse({ schemaVersion: 1, documentId,
     pageReadings: pages.map((item) => ({ sourceSpanId: item.id, status: 'read' })),
-    sourceExcerpts: [{ localKey: 'e-context', pageSourceSpanId: page.id, quote: `合成表\n项目 本次 上次\n${row}`,
+    sourceExcerpts: [{ localKey: 'e-context', pageSourceSpanId: page.id, quote: whole,
       role: 'finding', clarity: 'clear' }, ...(options.conditionMode ? [{ localKey: 'e-condition',
       pageSourceSpanId: pages.at(-1)!.id, quote: options.conditionMode === 'different_frame'
         ? `另一事项：${nextConditionQuote}` : options.conditionMode === 'condition_only' ? nextConditionQuote
@@ -115,7 +136,7 @@ function fixture(options: { equalValues?: boolean; locked?: boolean; changedMedi
         quote: `另一合成背景\n合成说明\n检查条件：${nextConditionQuote}\n其余信息未知\n附注`, role: 'context', clarity: 'clear'
       }] : [])], extraction: { schemaVersion: 1, documentId,
       subject: { reportedName: null, confidence: 'absent', evidence: [] }, reportMetadata: null,
-      coveredSourceSpanIds: pages.map((item) => item.id), candidates: [localCandidate('本次', options.changedMedical ? '6.0' : '5.0'), localCandidate('上次', history)] } });
+      coveredSourceSpanIds: pages.map((item) => item.id), candidates: firstCandidates } });
   const sourceIds = new Map<string, string>();
   for (const excerpt of firstReading.sourceExcerpts) {
     const materializedId = `model-original-${stableHash({ documentId, originalSha256: source.sha256, parentId: excerpt.pageSourceSpanId,
@@ -140,6 +161,7 @@ function fixture(options: { equalValues?: boolean; locked?: boolean; changedMedi
     ...(options.mapSecond ? [{ candidateKey: 'c-上次', comparisonRecordKey: 'ro_record_2', recordId: oldHistoryId! }] : [])];
   const comparisons = preliminary.held.flatMap((item) => item.diagnostic?.comparisons ?? []);
   const review: DirectOriginalSourceRefinementReview = { sourceObjectId: source.id, originalSha256: source.sha256,
+    ...(options.modelPolicy ? { reviewPolicy: 'model_semantics_v1' as const } : {}),
     factRevision: store.getFactRevision(person.id), firstReading,
     repair: { schemaVersion: 1, documentId, originalReadingHash: stableHash(firstReading),
       results: mappingKeys.map((mapping) => ({ targetId: mapping.candidateKey, action: 'unchanged', replacement: null })),
@@ -171,7 +193,65 @@ function fixture(options: { equalValues?: boolean; locked?: boolean; changedMedi
   return { store, db, person, documentId, oldId, old, guard, manifest, candidates, review, append, observation, closeRead };
 }
 
+describe('旧重复行通过正式来源补强恢复', () => {
+  it.each(['locked', 'changedMedical', 'ambiguousOld'] as const)('旧行位置升级遇到%s仍保留旧结果，不借来源补强改值或猜行', mode => {
+    const f = fixture({ repeatedRows: true, [mode]: true });
+    try {
+      const before = f.store.listAcceptedObservations(f.person.id);
+      expect(f.append()).toMatchObject({ updatedCount: 0, appendedCount: 0, heldCount: 2 });
+      expect(f.store.listAcceptedObservations(f.person.id)).toEqual(before);
+    } finally { f.closeRead(); }
+  });
+
+  it.each([false, true])('只在真实P03映射时补旧行位置并保留另一同值行，正式回执=%s', withReview => {
+    const f = fixture({ repeatedRows: true });
+    const oldBinding = resolveDirectOriginalSourceBinding(f.old, f.manifest);
+    const newBinding = resolveDirectOriginalSourceBinding(f.candidates[0]!, f.manifest);
+    expect(oldBinding.status).toBe('resolved'); expect(newBinding.status).toBe('resolved');
+    if (oldBinding.status === 'resolved' && newBinding.status === 'resolved') expect(directOriginalLegacyFieldCanUpgradeToGroundedSlot(newBinding.binding, oldBinding.binding)).toBe(true);
+    try {
+      const oldRevision = f.db.prepare('SELECT * FROM observation_revisions WHERE observation_id=? AND revision=1').get(f.oldId);
+      const result = f.append(f.candidates, withReview);
+      if (withReview) {
+        expect(result).toMatchObject({ updatedCount: 1, appendedCount: 1, heldCount: 0 });
+        expect(f.store.listAcceptedObservations(f.person.id)).toHaveLength(2);
+        expect(f.append(f.candidates, false)).toMatchObject({ duplicateCount: 2, appendedCount: 0, heldCount: 0 });
+      } else expect(result).toMatchObject({ updatedCount: 0, appendedCount: 0, heldCount: 2 });
+      expect(f.db.prepare('SELECT * FROM observation_revisions WHERE observation_id=? AND revision=1').get(f.oldId)).toEqual(oldRevision);
+    } finally { f.closeRead(); }
+  });
+});
+
 describe('正式两轮来源映射：旧整行升级为真实槽位', () => {
+  it('完整模型复核策略的真实映射可重绑条件引用，仍保留全部旧医疗字段和历史修订', () => {
+    const f = fixture({ conditionMode: 'condition_only', modelPolicy: true });
+    try {
+      const before = f.db.prepare('SELECT * FROM observation_revisions WHERE observation_id=? AND revision=1').get(f.oldId);
+      expect(f.append()).toMatchObject({ updatedCount: 1, appendedCount: 1, heldCount: 0 });
+      expect(f.db.prepare('SELECT * FROM observation_revisions WHERE observation_id=? AND revision=1').get(f.oldId)).toEqual(before);
+      expect(f.store.listAcceptedObservations(f.person.id).find(fact => fact.id === f.oldId))
+        .toMatchObject({ rawText: '5.0', decimalValue: '5', clinicalContext: f.old.clinicalContext });
+    } finally { f.closeRead(); }
+  });
+
+  it('不能把旧局部回执加上新策略标签后获得重绑权限', () => {
+    const f = fixture({ conditionMode: 'condition_only' });
+    try {
+      const before = f.store.listAcceptedObservations(f.person.id);
+      f.review.reviewPolicy = 'model_semantics_v1';
+      expect(() => f.append()).toThrow('DIRECT_ORIGINAL_SOURCE_REFINEMENT_REVIEW_INVALID');
+      expect(f.store.listAcceptedObservations(f.person.id)).toEqual(before);
+    } finally { f.closeRead(); }
+  });
+
+  it.each(['drop_negation', 'laterality', 'missing', 'status'] as const)('完整模型映射仍不能改动旧条件原句：%s', conditionMode => {
+    const f = fixture({ conditionMode, modelPolicy: true });
+    try {
+      const before = f.store.listAcceptedObservations(f.person.id);
+      expect(f.append()).toMatchObject({ updatedCount: 0, heldCount: 2 });
+      expect(f.store.listAcceptedObservations(f.person.id)).toEqual(before);
+    } finally { f.closeRead(); }
+  });
   it.each([false, true].flatMap((equalValues) => [false, true].map((reverse) => ({ equalValues, reverse }))))(
     '医疗字段不变且真实一对一映射时补入另一列，不依赖输入顺序 $equalValues/$reverse', ({ equalValues, reverse }) => {
       const f = fixture({ equalValues });

@@ -342,6 +342,7 @@ export interface DirectOriginalSourceRefinementProof {
 }
 
 const verifiedSourceRefinementProofs = new WeakSet<DirectOriginalSourceRefinementProof>();
+const modelIdentityRefinementProofs = new WeakSet<DirectOriginalSourceRefinementProof>();
 const sourceRefinementFingerprints = new WeakMap<DirectOriginalSourceRefinementProof, { incoming: string; existing: string }>();
 const sourceRefinementMedicalFields = ['originalName', 'valueKind', 'rawText', 'decimalValue', 'qualifier', 'unit',
   'referenceRange', 'abnormalFlag', 'specimen', 'method', 'bodySite', 'clinicalDate'] as const;
@@ -356,12 +357,33 @@ function sourceRefinementMedicalFieldsUnchanged(incoming: BoundReportFact, exist
     && directOriginalClinicalContextReferencesProvenEquivalent(incoming.binding, existing.binding, nextContext, oldContext));
 }
 
+/** 已有真实一对一模型映射后，程序只冻结医疗字段和条件原句，不再猜两段定位文字是否语义相同。 */
+function modelRefinementFieldsPreserved(incoming: BoundReportFact, existing: BoundReportFact): boolean {
+  const left = incoming.binding, right = existing.binding;
+  if (!left || !right || !isVerifiedDirectOriginalSourceBinding(left) || !isVerifiedDirectOriginalSourceBinding(right)
+    || left.documentId !== right.documentId || left.sourceObjectId !== right.sourceObjectId || left.sourceSha256 !== right.sourceSha256
+    || !left.units.some(unit => unit.page !== null && right.units.some(old => old.page === unit.page))
+    || !sourceRefinementMedicalFields.every(field => (incoming.fact[field] ?? null) === (existing.fact[field] ?? null))) return false;
+  const context = (value: ReportReconciliationFact['clinicalContext']) => value ? {
+    version: value.version, status: value.status, conditions: value.conditions.map(item => item.quote)
+  } : null;
+  return JSON.stringify(context(incoming.fact.clinicalContext)) === JSON.stringify(context(existing.fact.clinicalContext));
+}
+
 /**
  * 只能在应用核验同原件、旧行CAS和真实P03回执后调用；JSON或模型自述不能恢复这个证明。
  * 核心仍核对可信原句/栏目及所有原始医疗字段，不能以同名同值构造映射。
  */
 export function createDirectOriginalSourceRefinementProof(incoming: BoundReportFact,
-  existing: BoundReportFact): DirectOriginalSourceRefinementProof | null {
+  existing: BoundReportFact, identityReview: 'local' | 'verified_model_mapping' = 'local'): DirectOriginalSourceRefinementProof | null {
+  if (identityReview === 'verified_model_mapping') {
+    if (!incoming.recordId.trim() || !existing.recordId.trim() || incoming.recordId === existing.recordId
+      || !modelRefinementFieldsPreserved(incoming, existing)) return null;
+    const proof = Object.freeze({ incomingRecordId: incoming.recordId, existingRecordId: existing.recordId });
+    verifiedSourceRefinementProofs.add(proof); modelIdentityRefinementProofs.add(proof);
+    sourceRefinementFingerprints.set(proof, { incoming: boundFactFingerprint(incoming), existing: boundFactFingerprint(existing) });
+    return proof;
+  }
   if (!incoming.recordId.trim() || !existing.recordId.trim() || incoming.recordId === existing.recordId
     || !incoming.binding || !existing.binding || !sourceRefinementMedicalFieldsUnchanged(incoming, existing)
     || !(directOriginalExpandedFindingProvesSourceRefinement(incoming.binding, existing.binding)
@@ -377,6 +399,8 @@ function sourceRefinementProofMatches(proof: DirectOriginalSourceRefinementProof
   if (!verifiedSourceRefinementProofs.has(proof) || proof.incomingRecordId !== incoming.recordId
     || proof.existingRecordId !== existing.recordId || !incoming.binding || !existing.binding) return false;
   const fingerprints = sourceRefinementFingerprints.get(proof);
+  if (modelIdentityRefinementProofs.has(proof)) return fingerprints?.incoming === boundFactFingerprint(incoming)
+    && fingerprints.existing === boundFactFingerprint(existing) && modelRefinementFieldsPreserved(incoming, existing);
   return fingerprints?.incoming === boundFactFingerprint(incoming) && fingerprints.existing === boundFactFingerprint(existing)
     && sourceRefinementMedicalFieldsUnchanged(incoming, existing)
     && (directOriginalExpandedFindingProvesSourceRefinement(incoming.binding, existing.binding)
@@ -506,7 +530,9 @@ export function reconcileReportFact(incoming: BoundReportFact, existing: Readonl
       .every((field) => incoming.fact[field] === record.fact[field])
     && JSON.stringify(incoming.fact.clinicalContext) === JSON.stringify(record.fact.clinicalContext));
   const matches = existing.filter((record) => record.binding && sameOrigin(binding, record.binding)
-    && (binding.key === record.binding.key || sameDirectOriginalField(binding, record.binding) || identicalHeadingAddition(record)
+    && (binding.key === record.binding.key
+        && !(binding.directOriginalField?.structuredSlot && record.binding.directOriginalField?.structuredSlot)
+      || sameDirectOriginalField(binding, record.binding) || identicalHeadingAddition(record)
       || identicalContainedSource(record)
       || explicitSourceRefinement(record)
       || !directOriginalFieldsProvenDistinct(binding, record.binding)

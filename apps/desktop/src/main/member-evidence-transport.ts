@@ -1,7 +1,12 @@
 import type { MemberEvidencePackageV3 } from '@contracts';
+import { compactReviewMaterial, expandReviewMaterial, REVIEW_TRANSPORT_VERSION,
+  type ReviewTransport } from './assessment-review-transport.js';
 
 /** 只改变发送表示，不改本地事实、引用 ID 或任何医学字段。 */
 export const MEMBER_EVIDENCE_TRANSPORT_VERSION = 'member-evidence-table-v1';
+export const SHARED_MEMBER_EVIDENCE_TRANSPORT_VERSION = 'member-evidence-table-v2';
+/** 为规则、请求和有限修正正文预留空间；小包沿用原表示以兼容已完成断点。 */
+const SHARED_EVIDENCE_THRESHOLD_CHARS = 900_000;
 /** 接口文本上限为 1,048,576 字符；留出协议与规则余量，不截断医学资料。 */
 export const MAX_ASSESSMENT_PROMPT_CHARS = 1_000_000;
 
@@ -16,12 +21,16 @@ export function isAssessmentContextLimit(error: unknown): boolean {
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type RecordJson = { [key: string]: Json };
-export interface CompactMemberEvidence {
+export interface CompactMemberEvidenceV1 {
   format: typeof MEMBER_EVIDENCE_TRANSPORT_VERSION;
   columns: Record<string, string[]>;
   quotes: string[];
   data: RecordJson;
 }
+export interface CompactMemberEvidenceV2 extends Omit<ReviewTransport, 'format'> {
+  format: typeof SHARED_MEMBER_EVIDENCE_TRANSPORT_VERSION;
+}
+export type CompactMemberEvidence = CompactMemberEvidenceV1 | CompactMemberEvidenceV2;
 
 export interface MemberEvidenceTransport {
   packet: CompactMemberEvidence;
@@ -55,8 +64,19 @@ export function createMemberEvidenceTransport<T extends { evidenceCatalog: unkno
   let prefix = 'ref:';
   for (let suffix = 2; [...ids].some((id) => id.startsWith(prefix)); suffix += 1) prefix = `ref${suffix}:`;
   const aliases = new Map([...ids].filter((id) => id.length >= 24).map((id, index) => [id, `${prefix}${index + 1}`]));
+  const aliased = mapReferences(input, aliases);
+  const legacy = compactMemberEvidence(aliased);
+  let packet: CompactMemberEvidence = legacy;
+  const legacyChars = JSON.stringify(legacy).length;
+  if (legacyChars >= SHARED_EVIDENCE_THRESHOLD_CHARS) {
+    // 仅完全相同的字符串/对象共享，记录顺序、字段、空值和引用出现次数全部保留。
+    const shared: CompactMemberEvidenceV2 = {
+      ...compactReviewMaterial(aliased), format: SHARED_MEMBER_EVIDENCE_TRANSPORT_VERSION
+    };
+    if (JSON.stringify(shared).length < legacyChars) packet = shared;
+  }
   return {
-    packet: compactMemberEvidence(mapReferences(input, aliases)),
+    packet,
     referenceIds: Object.fromEntries([...aliases].map(([id, alias]) => [alias, id]))
   };
 }
@@ -74,7 +94,7 @@ const markers = new Set(['$table', '$rows', '$row', '$quote', '$evidence', '$obj
 const record = (value: Json): value is RecordJson => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 /** 原文只按完整字符串相等去重；不做摘要、截断、名称归并或日期继承。 */
-function compactMemberEvidence(input: { evidenceCatalog: unknown[] }): CompactMemberEvidence {
+function compactMemberEvidence(input: { evidenceCatalog: unknown[] }): CompactMemberEvidenceV1 {
   const source = JSON.parse(JSON.stringify(input)) as RecordJson;
   const evidence = source.evidenceCatalog as RecordJson[];
   const evidenceKey = (value: RecordJson) => JSON.stringify(Object.fromEntries(
@@ -144,6 +164,9 @@ function compactMemberEvidence(input: { evidenceCatalog: unknown[] }): CompactMe
 
 /** 本机对账及测试使用；传入本地映射后恢复原始引用 ID。 */
 export function expandMemberEvidence<T = MemberEvidencePackageV3>(input: CompactMemberEvidence, referenceIds: Record<string, string> = {}): T {
+  if (input.format === SHARED_MEMBER_EVIDENCE_TRANSPORT_VERSION) {
+    return restoreMemberEvidenceReferences(expandReviewMaterial<T>({ ...input, format: REVIEW_TRANSPORT_VERSION }), referenceIds);
+  }
   if (input.format !== MEMBER_EVIDENCE_TRANSPORT_VERSION) throw new Error('MEMBER_EVIDENCE_FORMAT_INVALID');
   const catalog: { rows?: Json[] } = {};
   const at = (rows: Json[], index: Json | undefined): Json => {

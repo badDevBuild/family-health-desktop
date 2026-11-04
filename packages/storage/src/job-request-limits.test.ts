@@ -83,6 +83,57 @@ function persistedJob(store: WorkspaceStore, jobId: string) {
 }
 
 describe('明确额度回执与通用自动恢复分离', () => {
+  it.each(['CODEX_RUNTIME_EXITED','CODEX_STDOUT_CLOSED','CODEX_RUNTIME_TRANSPORT_CLOSED','CODEX_RPC_FRAME_TOO_LARGE'])(
+    '旧版误记为waiting_auth的%s只恢复可重试状态，不因账户刷新自动派发', code => {
+      const f = fixture(); f.finish(f.firstAttempt.guard.attemptId, code, 'waiting_auth');
+      const before = persistedJob(f.store, f.jobId);
+      const facts = f.store.listAcceptedObservations(f.personId);
+      expect(f.store.requeueWaitingJobs('waiting_auth', f.accountFingerprint)).toBe(1);
+      expect(persistedJob(f.store, f.jobId)).toEqual({ ...before, status: 'failed' });
+      expect(f.claim()).toBeNull();
+      expect(f.store.listAcceptedObservations(f.personId)).toEqual(facts);
+      f.store.retryFailedJob(f.jobId);
+      expect(f.claim()?.job.id).toBe(f.jobId);
+    });
+  it('派发暂停跨重启和账户刷新保留，当前账户显式恢复后仍复用原事实与断点', () => {
+    const f = fixture();
+    const originalFacts = f.store.listAcceptedObservations(f.personId);
+    f.store.pauseRequestDispatch(f.firstAttempt.guard, 'CODEX_REQUEST_LIMITED_UNKNOWN');
+    const pause = f.store.getRequestDispatchPause(f.accountFingerprint)!;
+    expect(pause).toMatchObject({ jobId: f.jobId, attemptId: f.firstAttempt.guard.attemptId });
+    f.store.pauseRequestDispatch(f.firstAttempt.guard, 'CODEX_REQUEST_LIMITED_UNKNOWN');
+    expect(f.store.getRequestDispatchPause(f.accountFingerprint)).toEqual(pause);
+    expect(f.store.getRequestDispatchPause('other-account')).toBeNull();
+    f.finish(f.firstAttempt.guard.attemptId, 'CODEX_REQUEST_LIMITED_UNKNOWN');
+    f.store.requeueWaitingJobs('waiting_quota');
+    expect(f.claim()).toBeNull();
+    f.reopen();
+    expect(f.store.getRequestDispatchPause(f.accountFingerprint)).toEqual(pause);
+    expect(f.claim()).toBeNull();
+    expect(() => f.store.assertRequestDispatchAllowed(f.accountFingerprint)).toThrow('CODEX_REQUEST_DISPATCH_PAUSED');
+    expect(() => f.store.retryFailedJob(f.jobId, undefined, 'other-account')).toThrow('JOB_AUTH_ACCOUNT_CHANGED');
+    expect(f.store.getRequestDispatchPause(f.accountFingerprint)).toEqual(pause);
+    f.store.retryFailedJob(f.jobId, undefined, f.accountFingerprint);
+    expect(f.store.getRequestDispatchPause(f.accountFingerprint)).toBeNull();
+    const resumed = f.claim()!;
+    expect(resumed.job).toMatchObject({ id: f.jobId, requestLimitRecovery: true });
+    expect(f.store.getExtractionChunkCheckpoint(resumed.guard, f.documentIds[1]!, 'synthetic-P01-signature'))
+      .toMatchObject({ output: { synthetic: 'cached-P01', repairAttempted: true } });
+    expect(f.store.listAcceptedObservations(f.personId)).toEqual(originalFacts);
+    // 显式恢复后的新服务限制形成新暂停，不被旧恢复回执抵消。
+    f.store.pauseRequestDispatch(resumed.guard, 'CODEX_REQUEST_LIMITED_UNKNOWN');
+    expect(f.store.getRequestDispatchPause(f.accountFingerprint)?.id).not.toBe(pause.id);
+  });
+
+  it('撤销授权或取消后的恢复不能解除账户派发暂停', () => {
+    const f = fixture();
+    f.store.pauseRequestDispatch(f.firstAttempt.guard, 'CODEX_REQUEST_LIMITED_UNKNOWN');
+    f.finish(f.firstAttempt.guard.attemptId, 'CODEX_REQUEST_LIMITED_UNKNOWN');
+    f.store.requestJobCancellation(f.jobId);
+    expect(() => f.store.retryFailedJob(f.jobId, undefined, f.accountFingerprint)).toThrow('JOB_NOT_RETRYABLE');
+    expect(f.store.getRequestDispatchPause(f.accountFingerprint)).not.toBeNull();
+  });
+
   it('明确用量上限不被重复通用可用通知复活，跨重启仍保留进度、缓存和事实', () => {
     const f = fixture();
     f.finish(f.firstAttempt.guard.attemptId);

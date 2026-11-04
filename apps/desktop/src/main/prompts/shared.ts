@@ -13,13 +13,13 @@ import { ASSESSMENT_VALIDATION_RULES_VERSION } from '../assessment-validation.js
  */
 
 /** 事实提取/复核提示词版本；明确原件行列/字段身份及互补结果来源，进入任务 inputSignature。 */
-export const EXTRACTION_PROMPT_VERSION = 'extract-direct-original-v23';
+export const EXTRACTION_PROMPT_VERSION = 'extract-direct-original-v29';
 
 /** 派生分析/安全复核提示词版本，写入 derived_snapshots.prompt_version。 */
 export const DERIVED_PROMPT_VERSION = 'derived-v4';
 
 /** 原件直读的技术接纳与来源对账规则版本，进入任务与读取缓存签名。 */
-export const ACCEPTANCE_RULES_VERSION = 'direct-original-acceptance-v22';
+export const ACCEPTANCE_RULES_VERSION = 'direct-original-acceptance-v28';
 
 /** 派生安全规则版本，与 derived-pipeline 本地拦截对齐。 */
 export const DERIVED_SAFETY_RULES_VERSION = 'derived-safety-v2';
@@ -27,9 +27,9 @@ export const DERIVED_SAFETY_RULES_VERSION = 'derived-safety-v2';
 /** 成员档案 v2 的系统级综合与独立复核版本。 */
 export const SYSTEM_ANALYSIS_PROMPT_VERSION = 'system-analysis-v2';
 export const SYSTEM_ANALYSIS_RULES_VERSION = 'system-analysis-safety-v2';
-export const MEMBER_ASSESSMENT_PROMPT_VERSION = 'member-assessment-v51';
+export const MEMBER_ASSESSMENT_PROMPT_VERSION = 'member-assessment-v65';
 /** 本地校验变化使生成缓存失效；已登记的旧结果仍可只读查看，不冒充新版产物。 */
-export const MEMBER_ASSESSMENT_RULES_VERSION = `lean-health-v3.61+${ASSESSMENT_VALIDATION_RULES_VERSION}`;
+export const MEMBER_ASSESSMENT_RULES_VERSION = `lean-health-v3.75+${ASSESSMENT_VALIDATION_RULES_VERSION}`;
 export const HEALTH_PIPELINE_VERSION = 'lean-health-v3';
 export const RUNTIME_PROMPT_VERSION = 'health-runtime-v4';
 

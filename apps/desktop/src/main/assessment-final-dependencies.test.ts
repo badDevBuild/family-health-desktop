@@ -129,13 +129,14 @@ describe('先核对资料缺口，再基于最终内容形成总述', () => {
       .toBe(`检查方法为${method}，检测前用药情况未知。`);
   });
 
-  it.each(['pass', 'hold', 'wrong_member', 'wrong_input', 'missing_receipt', 'duplicate_receipt',
-    'timeout', 'replace', 'new_number', 'restore_held'] as const)(
+  it.each(['pass', 'hold', 'wrong_member', 'wrong_input', 'missing_receipt', 'missing_recovered', 'duplicate_receipt',
+    'timeout', 'replace', 'new_number', 'restore_held', 'supplement_summary'] as const)(
     '最后一次摘要重建严格绑定最终前提和真实复核：%s', async (mode) => {
       const { service, personId, candidate } = await fixture();
       candidate.actions = [];
       candidate.claims.push({ ...candidate.claims[1]!, id: 'claim:other-retained', topicKey: 'synthetic-other-retained',
         text: '另一项合成检查记录。' });
+      if (mode === 'supplement_summary') candidate.claims[1]!.text = '不因检查波动自行增加补充剂。';
       candidate.overview = { ...candidate.overview, claimIds: candidate.claims.map((claim) => claim.id), actionIds: [] };
       candidate.systems.forEach((node) => { node.claimIds = [...candidate.overview.claimIds]; node.actionIds = []; });
       const originalFacts = service.store.listAcceptedObservations(personId);
@@ -155,7 +156,8 @@ describe('先核对资料缺口，再基于最终内容形成总述', () => {
                 const item = items.find((node) => node.targetId === targetId)!;
                 return { targetId, verdict: 'replace', reason: '只概括保留的检查说明。', replacement: { nodeType: item.nodeType,
                   value: { ...item.value, headline: '已有检查的整体说明',
-                    summary: mode === 'new_number' ? '合成值为999，需要结合背景理解。' : '仍有效的合成检查记录。',
+                    summary: mode === 'new_number' ? '合成值为999，需要结合背景理解。'
+                      : mode === 'supplement_summary' ? '先整理目前补充剂清单，避免自行加量。' : '仍有效的合成检查记录。',
                     claimIds: mode === 'restore_held' ? ['claim:premise'] : ['claim:retained'], actionIds: [] } } };
               }) };
           }
@@ -170,20 +172,29 @@ describe('先核对资料缺口，再基于最终内容形成总述', () => {
           }
           if (final && mode === 'wrong_member') review.personId = 'another-synthetic-member';
           if (final && mode === 'wrong_input') review.inputSignature = 'f'.repeat(64);
-          if (final && mode === 'missing_receipt') review.results.pop();
+          if (final && (mode === 'missing_receipt' || mode === 'missing_recovered' && finalReviewCount === 1)) review.results.pop();
           if (final && mode === 'duplicate_receipt') review.results.push(structuredClone(review.results[0]!));
           output = review;
         }
         return { threadId: 'synthetic-summary', turnId: `synthetic-turn-${calls}`, output };
       } }, undefined, undefined, undefined, 'synthetic-model', 'medium', '2026-09-22', false).process(personId);
+      if (['wrong_member', 'wrong_input', 'missing_receipt', 'duplicate_receipt'].includes(mode)) {
+        expect(result.status).toBe('rejected');
+        expect(finalReviewCount).toBe(mode === 'missing_receipt' ? 2 : 1);
+        expect(service.store.listMemberAssessmentSnapshots(personId, true)).toEqual([]);
+        expect(service.store.listAcceptedObservations(personId)).toEqual(originalFacts);
+        return;
+      }
       expect(result.status, JSON.stringify(result)).toBe('published');
       expect(repairCount).toBe(1);
-      expect(finalReviewCount).toBe(['new_number', 'restore_held'].includes(mode) ? 0 : 1);
+      expect(finalReviewCount).toBe(['new_number', 'restore_held'].includes(mode) ? 0 : mode === 'missing_recovered' ? 2 : 1);
       const published = service.store.listMemberAssessmentSnapshots(personId, true)[0]!;
       expect(published.heldTargetIds).toContain('claim:premise');
       expect(published.claims.map((claim) => claim.id)).toEqual(['claim:retained', 'claim:other-retained']);
-      expect(published.overview.headline === '已有检查的整体说明').toBe(mode === 'pass');
-      expect(published.presentation?.rebuiltNodeIds.includes('overview') ?? false).toBe(mode !== 'pass');
+      const restored = ['pass', 'missing_recovered', 'supplement_summary'].includes(mode);
+      expect(published.overview.headline === '已有检查的整体说明').toBe(restored);
+      expect(published.presentation?.rebuiltNodeIds.includes('overview') ?? false).toBe(!restored);
+      if (mode === 'supplement_summary') expect(published.overview.summary).toBe('先整理目前补充剂清单，避免自行加量。');
       expect(service.store.listAcceptedObservations(personId)).toEqual(originalFacts);
     });
 
@@ -342,14 +353,13 @@ describe('最终依赖必须回看实际P04输入图', () => {
   });
 
   it.each(['unchanged', 'action_changed', 'wrong_person', 'wrong_input', 'missing_claim', 'duplicate_claim',
-    'missing_source', 'explicit_hold', 'doctor_plan', 'dose'] as const)(
+    'missing_source', 'explicit_hold', 'doctor_plan'] as const)(
   '最终日常前提复核不接纳 %s 范围', async (mutation) => {
     const { service, personId, candidate } = await fixture();
     const built = buildMemberAssessmentInput(service.store, personId, { modelId: 'synthetic-model', reasoningEffort: 'medium',
       analysisReferenceDate: '2026-09-22', webSearchAllowed: false });
     const original = structuredClone(candidate);
     if (mutation === 'doctor_plan') candidate.actions[0]!.sourceInstructionObservationId = original.actions[0]!.sourceInstructionObservationId = 'synthetic-doctor-plan';
-    if (mutation === 'dose') candidate.actions[0]!.firstStep = original.actions[0]!.firstStep = '每日服用合成补充剂 800 IU。';
     if (mutation !== 'unchanged') candidate.claims[0]!.rationale = '当前存活前提的解释已修正。';
     if (mutation === 'action_changed') candidate.actions[0]!.firstStep = '增加新的饮食安排。';
     if (mutation === 'wrong_person') candidate.personId = 'synthetic-other';
@@ -358,6 +368,20 @@ describe('最终依赖必须回看实际P04输入图', () => {
     if (mutation === 'duplicate_claim') candidate.claims.push(structuredClone(candidate.claims[0]!));
     expect(findChangedHabitPremiseReviewIds(original, candidate, mutation === 'explicit_hold' ? [] : ['action:premise'],
       mutation === 'missing_source' ? [] : built.evidencePackage.evidenceCatalog)).toEqual([]);
+  });
+
+  it('补充剂措辞不排除常规前提复核，仍只复核正文未变而前提已变的行动', async () => {
+    const { service, personId, candidate } = await fixture();
+    const built = buildMemberAssessmentInput(service.store, personId, { modelId: 'synthetic-model', reasoningEffort: 'medium',
+      analysisReferenceDate: '2026-09-22', webSearchAllowed: false });
+    candidate.actions[0]!.firstStep = '每日服用合成补充剂 800 IU。';
+    const original = structuredClone(candidate);
+    candidate.claims[0]!.rationale = '当前存活前提的解释已修正。';
+    expect(findChangedHabitPremiseReviewIds(original, candidate, ['action:premise'],
+      built.evidencePackage.evidenceCatalog)).toEqual(['action:premise']);
+    candidate.actions[0]!.firstStep = '改为另一项日常行动。';
+    expect(findChangedHabitPremiseReviewIds(original, candidate, ['action:premise'],
+      built.evidencePackage.evidenceCatalog)).toEqual([]);
   });
 
   it.each(['pass', 'hold', 'missing', 'wrong_input', 'replace'] as const)(
@@ -394,6 +418,12 @@ describe('最终依赖必须回看实际P04输入图', () => {
       }
       return { threadId: 'synthetic-final-dependency', turnId: String(calls), output };
     } }, undefined, undefined, undefined, 'synthetic-model', 'medium', '2026-09-22', false).process(personId);
+    if (verdict === 'missing' || verdict === 'wrong_input') {
+      expect(result).toMatchObject({ status: 'rejected', callCount: verdict === 'missing' ? 5 : 4 });
+      expect(service.store.listMemberAssessmentSnapshots(personId, true)).toEqual([]);
+      expect(service.store.listAcceptedObservations(personId)).toEqual(factsBefore);
+      return;
+    }
     expect(result).toMatchObject({ status: 'published', callCount: 4 });
     expect(result).toHaveProperty('focusedReviewDiagnostics', expect.arrayContaining([
       expect.objectContaining({ targetId: 'action:premise', reviewOrigin: 'model', outcome: verdict === 'pass' ? 'retained' : 'held' })

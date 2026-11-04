@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { healthActionSchema, memberAssessmentCandidateV3Schema,
-  type HealthAction, type MemberAssessmentCandidateV3, type MemberEvidencePackageV3,
+  buildSourceInstructionRequests, reconcileSourceInstructions, type MemberAssessmentSnapshotV3, type HealthAction, type MemberAssessmentCandidateV3, type MemberEvidencePackageV3,
   type MemberEvidenceRef } from '@contracts';
 import { bindAssessmentSourceInstructions } from './assessment-source-instructions.js';
+import { appendSourceInstructions, sourceInstructionAdditionId, sourceInstructionCompletionGroups } from './assessment-source-instruction-completion.js';
+import { AssessmentReviewAuditCollector } from './assessment-review-audit.js';
 import { createMemberAnalysisTransport } from './member-analysis-package.js';
 
 const observationId = 'synthetic-instruction-observation-0001';
@@ -202,5 +204,102 @@ describe('原医生安排直接绑定已接纳文本事实', () => {
     expect(result.issues).toEqual([]);
     expect(result.candidate.actions[0]!.firstStep).toBe(rawValue);
     expect(result.boundActionIds).toEqual(['synthetic:action']);
+  });
+});
+
+
+describe('已复核原医生安排逐项覆盖', () => {
+  function snapshot(): MemberAssessmentSnapshotV3 {
+    return { ...candidate({ firstStep: rawValue }), id: 'synthetic-snapshot', status: 'current',
+      generatedAt: '2026-01-03T00:00:00Z', factRevision: 1, contextRevision: 0,
+      reviewScopeSignature: 'b'.repeat(64), promptVersion: 'old', rulesVersion: 'old',
+      modelId: 'test', reasoningEffort: 'medium', validationMode: 'local_and_focused_review',
+      reviewedTargetIds: ['synthetic:action'], heldTargetIds: [], limitations: [], evidenceCatalog: [evidence()],
+      processingPlan: { strategy: 'full', trigger: 'none', partitionCount: 0 }, knowledgeVerifications: [] };
+  }
+  const requests = () => buildSourceInstructionRequests('synthetic-person', [fact()], [evidence()], [snapshot()]);
+
+  it('当前正文漏项时追溯更早有效安排，不读取其他人或关键词猜医嘱', () => {
+    const old = snapshot(); old.status = 'stale';
+    const current = snapshot(); current.actions = [];
+    const list = buildSourceInstructionRequests('synthetic-person', [fact(), fact({ observationId: 'new-prose' })],
+      [evidence()], [{ ...old, personId: 'someone-else' }, current, old]);
+    expect(list).toEqual([{ observationId, documentId, firstStep: rawValue, timing: '2周内',
+      timingBasis: 'documented', evidenceIds: [evidenceId] }]);
+  });
+
+  it('逐来源追溯16条旧安排中的4处遗漏，同文不同原件不会被去重', () => {
+    const facts = Array.from({ length: 16 }, (_, n) => fact({ observationId: `instruction-${n}`, documentId: `document-${n}` }));
+    const refs = facts.map((f, n) => evidence({ id: `evidence-${n}`, observationId: f.observationId, documentId: f.documentId }));
+    const old = snapshot(); old.actions = facts.map((f, n) => action({ id: `action-${n}`, firstStep: rawValue,
+      sourceInstructionObservationId: f.observationId, evidenceIds: [refs[n]!.id] }));
+    old.reviewedTargetIds = old.actions.map(a => a.id); old.evidenceCatalog = refs; old.status = 'stale';
+    const current = { ...old, status: 'current' as const, actions: old.actions.slice(0, 12) };
+    const requests = buildSourceInstructionRequests(old.personId, facts, refs, [current, old]);
+    expect(requests).toHaveLength(16);
+    expect(requests.filter(r => !current.actions.some(a => a.sourceInstructionObservationId === r.observationId))).toHaveLength(4);
+    expect(new Set(requests.map(r => r.documentId)).size).toBe(16);
+  });
+
+  it.each(['changed-text', 'changed-document', 'missing-source', 'unreviewed', 'held', 'ambiguous'])(
+    '%s来源不能借历史复活为本轮已确认清单', (mode) => {
+      const old = snapshot(); const facts = [fact()]; const refs = [evidence()];
+      if (mode === 'changed-text') facts[0]!.rawValue = '已更正的原始文本';
+      if (mode === 'changed-document') facts[0]!.documentId = 'other-document';
+      if (mode === 'missing-source') refs.length = 0;
+      if (mode === 'unreviewed') old.reviewedTargetIds = [];
+      if (mode === 'held') old.heldTargetIds = ['synthetic:action'];
+      if (mode === 'ambiguous') facts.push(fact());
+      expect(buildSourceInstructionRequests('synthetic-person', facts, refs, [old])).toEqual([]);
+    });
+
+  it('跨页完整原句由两处引用共同覆盖，缺掉任一页不能认作完整', () => {
+    const split = Math.floor(rawValue.length / 2);
+    const refs = [evidence({ id: 'page-one', sourceSpanId: 'span-one', quote: rawValue.slice(0, split) }),
+      evidence({ id: 'page-two', sourceSpanId: 'span-two', quote: rawValue.slice(split) })];
+    const old = snapshot(); old.actions[0]!.evidenceIds = refs.map(ref => ref.id); old.evidenceCatalog = refs;
+    const full = buildSourceInstructionRequests(old.personId, [fact()], refs, [old]);
+    expect(full).toHaveLength(1); expect(full[0]!.evidenceIds).toEqual(['page-one', 'page-two']);
+    expect(buildSourceInstructionRequests(old.personId, [fact()], refs.slice(0, 1), [old])).toEqual([]);
+    const movedSecondPage = [refs[0]!, { ...refs[1]!, sourceSpanId: 'different-page' }];
+    expect(buildSourceInstructionRequests(old.personId, [fact()], movedSecondPage, [old])).toEqual([]);
+    const incomplete = { ...old, actions: [{ ...old.actions[0]!, evidenceIds: ['page-one'] }] };
+    expect(reconcileSourceInstructions(incomplete, full)).toBeNull();
+  });
+
+  it('只认完整正文与本次复核，来源仅在目录、期限改变或重复安排都不能通过', () => {
+    const source = requests(); const good = snapshot();
+    expect(reconcileSourceInstructions(good, source)?.results[0]?.outcome).toBe('represented');
+    expect(reconcileSourceInstructions({ ...good, actions: [] }, source)).toBeNull();
+    expect(reconcileSourceInstructions({ ...good, reviewedTargetIds: [] }, source)).toBeNull();
+    expect(reconcileSourceInstructions({ ...good, actions: [action({ firstStep: rawValue, timing: null })] }, source)).toBeNull();
+    expect(reconcileSourceInstructions({ ...good, actions: [good.actions[0]!, { ...good.actions[0]!, id: 'duplicate' }] }, source)).toBeNull();
+  });
+
+  it('真实hold留审计去向，不能为缺项伪造已覆盖', () => {
+    const original = candidate({ firstStep: rawValue });
+    const receipt = { stage: 'p02' as const, threadId: 't', turnId: 'p02', output: original };
+    const audit = new AssessmentReviewAuditCollector(original.personId, original.inputSignature, original, receipt);
+    audit.record(original, 'p04', { ...receipt, stage: 'p04', turnId: 'p04' },
+      [{ targetId: 'synthetic:action', verdict: 'hold', reason: '合成复核：来源适用条件仍需核实。', replacement: null }]);
+    const records = audit.finalize({ heldTargetIds: ['synthetic:action'], rebuiltNodeIds: [], evidenceCatalog: [evidence()] });
+    expect(reconcileSourceInstructions({ actions: [], reviewedTargetIds: ['synthetic:action'],
+      heldTargetIds: ['synthetic:action'], reviewAuditRecords: records }, requests())?.results[0])
+      .toMatchObject({ outcome: 'held', observationId, reason: '合成复核：来源适用条件仍需核实。' });
+  });
+
+  it('有限小组不拆句，同文不同来源独立保留；错误/重复/越范围补写不能改原候选', () => {
+    const list = Array.from({ length: 17 }, (_, index) => ({ ...requests()[0]!, observationId: `obs-${index}` }));
+    expect(sourceInstructionCompletionGroups(list).map(group => group.length)).toEqual([8, 8, 1]);
+    expect(sourceInstructionCompletionGroups(list).flat()).toEqual(list);
+    expect(() => sourceInstructionCompletionGroups(Array.from({ length: 257 }, () => list[0]!))).toThrow('TOO_LARGE');
+    const source = requests(); const input = candidate(); input.actions = []; input.overview.actionIds = [];
+    const addition = action({ id: sourceInstructionAdditionId(source[0]!), firstStep: rawValue });
+    const before = structuredClone(input);
+    const merged = appendSourceInstructions(input, [addition], source, evidencePackage());
+    expect(merged?.actions).toEqual([addition]); expect(input).toEqual(before);
+    expect(appendSourceInstructions(input, [{ ...addition, sourceInstructionObservationId: 'other' }], source, evidencePackage())).toBeNull();
+    expect(appendSourceInstructions(input, [{ ...addition, timing: '14天内' }], source, evidencePackage())).toBeNull();
+    expect(appendSourceInstructions(input, [addition, addition], source, evidencePackage())).toBeNull();
   });
 });

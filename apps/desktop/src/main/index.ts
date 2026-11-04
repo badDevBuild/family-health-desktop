@@ -6,6 +6,7 @@ import { basename, dirname, join } from 'node:path';
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, session, shell, Tray } from 'electron';
 import { createOfficialKnowledgeTransport } from './official-knowledge-retrieval.js';
 import { is } from '@electron-toolkit/utils';
+import { createJobRetryHandler } from './job-retry-ipc.js';
 import {
   accountStateSchema,
   adoptMemberAssessmentActionInputSchema,
@@ -1536,24 +1537,17 @@ function registerIpc(): void {
     }
   });
 
-  ipcMain.handle('jobs:retry', async (event, rawInput: unknown) => {
-    validateSender(event);
-    if (activeWorkspaceMode !== 'personal' || !personalWorkspace) {
-      return { ok: false, error: { code: 'PERSONAL_WORKSPACE_REQUIRED', messageKey: 'workspace.personal_required', retryable: false, correlationId: randomUUID() } };
-    }
-    try {
-      if (processingRebuildRunning) throw new Error('PROCESSING_REBUILD_BUSY');
-      await ensureRecoveryPointBeforeWrite();
-      const input = jobActionInputSchema.parse(rawInput);
-      personalWorkspace.store.retryFailedJob(input.jobId);
+  ipcMain.handle('jobs:retry', createJobRetryHandler({
+    validateSender,
+    getWorkspace: () => activeWorkspaceMode === 'personal' ? personalWorkspace : null,
+    currentAccountState,
+    isRebuildRunning: () => processingRebuildRunning,
+    ensureRecoveryPointBeforeWrite,
+    runAvailableJobs: (workspace) => {
       emitSnapshotChanged();
-      void jobRunner?.runAvailableJobs(personalWorkspace.store);
-      return { ok: true, data: { jobId: input.jobId } };
-    } catch (error) {
-      const code = error instanceof Error ? error.message : 'JOB_RETRY_FAILED';
-      return { ok: false, error: { code, messageKey: 'jobs.retry_failed', retryable: false, correlationId: randomUUID() } };
+      void jobRunner?.runAvailableJobs(workspace.store);
     }
-  });
+  }));
 
   ipcMain.handle('jobs:set-queue-paused', async (event, rawInput: unknown) => {
     validateSender(event);

@@ -1,8 +1,8 @@
 import type { HealthAction, HealthClaim, MemberAssessmentCandidateV3, MemberEvidenceRef,
   OverviewNode, QuestionNode, SystemNode } from '@contracts';
 import { stableHash } from '@core';
-import { hasDirectMedicationChange, hasHighConsequenceNodeAssertion,
-  hasNumericSupplementDose, isLocatedPersonalHabitEvidence,
+import { hasHighConsequenceNodeAssertion,
+  isLocatedPersonalHabitEvidence,
   isReviewablePersonalizedHabit, visibleAssessmentTextFields } from './assessment-validation.js';
 
 type ReviewNode = { kind: 'claim'; value: HealthClaim } | { kind: 'action'; value: HealthAction }
@@ -80,7 +80,6 @@ function isGeneralReviewIntent(action: HealthAction): boolean {
     && action.lifestyleDomain !== undefined && action.sourceInstructionObservationId === undefined
     && action.claimIds.length === 0 && action.evidenceIds.length === 0 && action.knowledgeSourceIds.length === 0
     && ['none', 'practical_trial'].includes(action.timingBasis)
-    && !hasDirectMedicationChange(action) && !hasNumericSupplementDose(action)
     && !hasHighConsequenceNodeAssertion(action);
 }
 

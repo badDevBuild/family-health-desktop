@@ -26,11 +26,14 @@ describe('来源证明断点的恢复调度提示', () => {
         extractionTurnId: 'synthetic-extraction', output: { checkpointKind: 'direct_original_reading',
           ...(index === 1 ? { sourceRefinementReview: { schedulingHintOnly: true } } : {}) } });
       expect(store.getJobSourceRefinementResumeDocumentIds(guard)).toEqual([ids[1]]);
+      expect(store.getJobReadingResumeDocumentIds(guard)).toEqual(ids);
       // 任意提示本身都不能接纳医疗数据，正式处理仍须验证完整原件与证明。
       expect(store.listAcceptedObservations(person.id)).toHaveLength(0);
       expect(() => store.getJobSourceRefinementResumeDocumentIds({ ...guard, accountFingerprint: 'other-account' })).toThrow();
+      expect(() => store.getJobReadingResumeDocumentIds({ ...guard, accountFingerprint: 'other-account' })).toThrow();
       store.revokeConsent(consentId);
       expect(() => store.getJobSourceRefinementResumeDocumentIds(guard)).toThrow();
+      expect(() => store.getJobReadingResumeDocumentIds(guard)).toThrow();
     } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
   });
 });

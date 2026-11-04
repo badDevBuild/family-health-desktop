@@ -39,7 +39,9 @@ describe('综合未发布的固定原因持久审计', () => {
       'unknown_claim:another-id,FOCUSED_REVIEW_COVERAGE_MISMATCH', 'private error at https://private.test']))
       .toEqual(['unknown_claim', 'FOCUSED_REVIEW_COVERAGE_MISMATCH', 'unknown_validation_issue']);
   });
-  it.each(['MEMBER_ASSESSMENT_SCHEMA_INVALID', 'MEMBER_ASSESSMENT_REVIEW_AUDIT_INVALID',
+  it.each(['focused_review_coverage_incomplete', 'focused_review_coverage_dependency_changed',
+    'focused_review_capacity_incomplete', 'focused_review_partition_budget_exhausted', 'focused_review_partition_dependency_changed',
+    'MEMBER_ASSESSMENT_SCHEMA_INVALID', 'MEMBER_ASSESSMENT_REVIEW_AUDIT_INVALID',
     'MEMBER_ASSESSMENT_HELD_OR_DUPLICATE_NODE', 'MEMBER_ASSESSMENT_REFERENCE_INVALID',
     'MEMBER_ASSESSMENT_REVIEW_AUDIT_EVIDENCE_MISMATCH'])('%s保留固定分类，不降成未知错误且终态后可追溯', (code) => {
     const f = fixture();

@@ -38,6 +38,7 @@ function selectReportFailure(errors: readonly unknown[]): unknown {
     const failure = getCodexTurnFailureDetails(error);
     const code = failure?.code ?? (error instanceof Error ? error.message : 'JOB_FAILED');
     if (code === 'JOB_CANCELLED' || /CONSENT|OUTSIDE_CONSENT_SCOPE|AUTH/.test(code)) return 4;
+    if (code === 'CODEX_REQUEST_DISPATCH_PAUSED') return 0;
     if (/QUOTA|RATE_LIMIT|REQUEST_LIMIT/.test(code) || failure?.httpStatus === 429) return 3;
     return failure?.modelBusy ? 1 : 2;
   };
@@ -119,6 +120,7 @@ export class ProcessingJobRunner extends EventEmitter {
           continue;
         }
         this.activeJobIds.add(job.id);
+        if (job.requestLimitRecovery || job.modelBusyRetry) this.runtime.enterRequestRecovery?.();
         // 每个任务领取时冻结模型设置，避免用户在处理中修改设置导致同一任务混用模型。
         const analysisAiPreferences = structuredClone(job.modelBusyRetry?.analysisAiPreferences
           ?? job.phaseAnalysisAiPreferences ?? this.getAiPreferences());
@@ -182,9 +184,10 @@ export class ProcessingJobRunner extends EventEmitter {
             assertCurrentAccount();
             store.assertJobExecutionActive(executionGuard);
             if (this.dispatchFailureCode) throw new Error(this.dispatchFailureCode);
+            store.assertRequestDispatchAllowed(accountFingerprint);
             const stage = classifyLeanTurn(input.prompt);
             if (reportReadBusyFailure && (stage === 'P01' || stage === 'P03')) throw reportReadBusyFailure;
-            turnUsage.attemptedTurnRequests[stage] += 1;
+            if (!input.resumeOnly) turnUsage.attemptedTurnRequests[stage] += 1;
             try {
               // 请求绑定完整输入与真实图片内容，不以临时路径、相似提示词或旧成员版本复用回执。
               const imageHashes = (input.imagePaths ?? []).map(path => createHash('sha256').update(readFileSync(path)).digest('hex'));
@@ -205,6 +208,7 @@ export class ProcessingJobRunner extends EventEmitter {
                 assertExecutionActive: () => { assertCurrentAccount(); store.assertJobExecutionActive(executionGuard); },
                 assertRequestAllowed: () => {
                   if (this.dispatchFailureCode) throw new Error(this.dispatchFailureCode);
+                  store.assertRequestDispatchAllowed(accountFingerprint);
                   if (this.runtime.getState().quota.status === 'exhausted') throw new Error('CODEX_QUOTA_EXHAUSTED');
                   if (reportReadBusyFailure && (stage === 'P01' || stage === 'P03')) throw reportReadBusyFailure;
                 },
@@ -218,12 +222,17 @@ export class ProcessingJobRunner extends EventEmitter {
                     // 明确瞬时限流只由真实失败的任务消费重试预算。其他已排队请求仍受
                     // 全局降档/冷却和实际额度检查，不能用广播错误伪造它们也被服务拒绝。
                     if (localCode || failure?.code !== 'CODEX_RATE_LIMITED') {
-                      this.dispatchFailureCode = localCode ?? failure?.code ?? 'CODEX_REQUEST_LIMITED_UNKNOWN';
+                      this.dispatchFailureCode = localCode ?? (failure?.code === 'CODEX_QUOTA_EXHAUSTED'
+                        ? 'CODEX_QUOTA_EXHAUSTED' : 'CODEX_REQUEST_DISPATCH_PAUSED');
+                      if (!localCode) store.pauseRequestDispatch(executionGuard, failure?.code === 'CODEX_QUOTA_EXHAUSTED'
+                        ? 'CODEX_QUOTA_EXHAUSTED' : 'CODEX_REQUEST_LIMITED_UNKNOWN');
                     }
                   }
                 } });
               assertCurrentAccount();
               store.assertJobExecutionActive(executionGuard);
+              // 旧请求查询得到的回包仍受身份与授权检查，但不计为新发送或重复计费。
+              if (input.resumeOnly) return result;
               turnUsage.completedTurnResponses[stage] += 1;
               if (result.metrics) {
                 turnUsage.observedTurnMetrics += 1;
@@ -257,11 +266,16 @@ export class ProcessingJobRunner extends EventEmitter {
                 || ['CODEX_QUOTA_EXHAUSTED', 'CODEX_RATE_LIMITED', 'CODEX_REQUEST_LIMITED_UNKNOWN'].includes(failure?.code ?? '')) {
                 this.dispatchStopped = true;
                 if (failure?.code !== 'CODEX_RATE_LIMITED') {
-                  this.dispatchFailureCode = failure?.code ?? 'CODEX_REQUEST_LIMITED_UNKNOWN';
+                  this.dispatchFailureCode = failure?.code === 'CODEX_QUOTA_EXHAUSTED'
+                    ? 'CODEX_QUOTA_EXHAUSTED' : 'CODEX_REQUEST_DISPATCH_PAUSED';
+                  store.pauseRequestDispatch(executionGuard, failure?.code === 'CODEX_QUOTA_EXHAUSTED'
+                    ? 'CODEX_QUOTA_EXHAUSTED' : 'CODEX_REQUEST_LIMITED_UNKNOWN');
                 }
               }
-              turnUsage.failedTurnRequests[stage] += 1;
-              if (error instanceof Error && error.message === 'CODEX_TURN_TIMEOUT') turnUsage.timedOutTurnRequests[stage] += 1;
+              if (!input.resumeOnly) {
+                turnUsage.failedTurnRequests[stage] += 1;
+                if (error instanceof Error && error.message === 'CODEX_TURN_TIMEOUT') turnUsage.timedOutTurnRequests[stage] += 1;
+              }
               throw error;
             }
           }
@@ -303,10 +317,11 @@ export class ProcessingJobRunner extends EventEmitter {
           // 仅综合任务的锚点不经过提取器；即使任务续跑时原件状态变化，也只允许明确失败。
           const withSerializedFinalization = createReportFinalizationGate({ stopAfterFailure: true });
           const pipeline = assessmentOnly ? null : new DirectOriginalExtractionPipeline(store, jobRuntime, executionGuard,
-            { withSerializedFinalization });
+            { withSerializedFinalization, semanticReviewPolicy: 'model' });
           // 读取槽位只是待执行上限；所有成员/阶段实际发给模型的并发由 runtime 自适应池统一裁定。
-          // 原先“繁忙后本进程永远单路”的第二层降档已移除，有限持久重试预算保持不变。
-          const concurrency = this.concurrencyOptions.reportReads ?? MAX_PARALLEL_REPORT_READS;
+          // 明确受限后的原任务逐份完成初读、补核和提交，避免补核排在大量新初读之后。
+          // 普通批次仍使用自适应并发；这不是降低正常任务的并发上限。
+          const concurrency = job.requestLimitRecovery ? 1 : this.concurrencyOptions.reportReads ?? MAX_PARALLEL_REPORT_READS;
           const processDocument = async (documentId: string) => {
             if (reportReadBusyFailure) throw reportReadBusyFailure;
             store.assertJobExecutionActive(executionGuard, documentId);
@@ -348,7 +363,12 @@ export class ProcessingJobRunner extends EventEmitter {
             .filter((documentId) => pendingDocumentIds.has(documentId) && !processedDocumentIds.has(documentId));
           for (const documentId of proofResumeIds) await processDocument(documentId);
           const proofResumeSet = new Set(proofResumeIds);
-          await runBoundedReportTasks(assessmentOnly ? [] : job.documentIds.filter((id) => !proofResumeSet.has(id)),
+          const cachedResumeSet = new Set(assessmentOnly ? [] : store.getJobReadingResumeDocumentIds(executionGuard));
+          const remainingDocuments = job.documentIds.filter(id => !proofResumeSet.has(id));
+          const orderedDocuments = job.requestLimitRecovery
+            ? [...remainingDocuments.filter(id => cachedResumeSet.has(id)), ...remainingDocuments.filter(id => !cachedResumeSet.has(id))]
+            : remainingDocuments;
+          await runBoundedReportTasks(assessmentOnly ? [] : orderedDocuments,
             concurrency, processDocument, selectReportFailure);
           if (store.isJobCancellationRequested(job.id)) throw new Error('JOB_CANCELLED');
           if (store.isDateCorrectionJob(job.id) && !store.getDateCorrectionFactScopes(executionGuard, job.documentIds[0]!).appliedReceipt) {
@@ -389,7 +409,7 @@ export class ProcessingJobRunner extends EventEmitter {
               this.emit('changed');
             }, executionGuard, job.documentIds[0]!,
             analysisAiPreferences.modelId, analysisAiPreferences.reasoningEffort,
-            undefined, true, this.knowledgeTransport
+            undefined, true, this.knowledgeTransport, 'model'
           ).process(job.personId);
           if ('repairDiagnostics' in assessment && assessment.repairDiagnostics) {
             turnUsage.memberAssessmentRepairDiagnostics = assessment.repairDiagnostics;
@@ -480,9 +500,10 @@ export class ProcessingJobRunner extends EventEmitter {
           }
           const status = store.isJobCancellationRequested(job.id)
             ? 'cancelled'
-            : code === 'LOCAL_STORAGE_FULL'
+            : ['LOCAL_STORAGE_FULL', 'CODEX_RUNTIME_EXITED', 'CODEX_STDOUT_CLOSED',
+              'CODEX_RUNTIME_TRANSPORT_CLOSED', 'CODEX_RPC_FRAME_TOO_LARGE'].includes(code)
               ? 'failed'
-            : code.includes('CONSENT') || code.includes('DOCUMENT_OUTSIDE_CONSENT_SCOPE')
+            : code === 'CODEX_REQUEST_DISPATCH_PAUSED' || code.includes('CONSENT') || code.includes('DOCUMENT_OUTSIDE_CONSENT_SCOPE')
               ? 'waiting_user'
             : state.status !== 'connected' || code.includes('AUTH')
             ? 'waiting_auth'

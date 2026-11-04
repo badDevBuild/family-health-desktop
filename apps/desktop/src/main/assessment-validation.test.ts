@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { DOCUMENTED_PLAN_NEUTRAL_TITLE, healthActionSchema, type HealthAction, type MemberAssessmentCandidateV3, type MemberEvidenceRef } from '@contracts';
-import { extractHighConsequenceAssertions, highConsequenceAssertionMentions, hasDirectMedicationChange, hasNumericSupplementDose,
+import { extractHighConsequenceAssertions, highConsequenceAssertionMentions,
   isReviewablePersonalizedHabit, validateAssessmentCandidate,
   type AssessmentValidationInput } from './assessment-validation.js';
 import { routeFocusedReview } from './clinical-review-router.js';
@@ -70,6 +70,18 @@ function contentInput(quote = 'LDL-C 4.2 mmol/L，参考上限3.4。'): Assessme
   return { ...input, requestedSystemIds: ['cardiovascular'], evidenceCatalog: [reportSource(quote)] };
 }
 
+it('背景表格不能单独冒充已接纳的个人结果或比较任意一侧', () => {
+  const value = visibleContentCandidate(), catalog = contentInput();
+  const ref = catalog.evidenceCatalog[0]!;
+  ref.id = 'report-background:synthetic';
+  value.claims[0]!.evidenceIds = [ref.id];
+  value.claims[0]!.changeAssessment = { direction: 'first_record', basis: 'insufficient',
+    summary: '只有一次结果。', reason: '没有历史结果。', currentEvidenceIds: [ref.id], previousEvidenceIds: [] };
+  expect(validateAssessmentCandidate(value, catalog).issues).toEqual(expect.arrayContaining([
+    'personal_evidence_required:claim:result', 'comparison_evidence_scope:claim:result'
+  ]));
+});
+
 function typedDirectionsCandidate(text = '目前不能排除急性冠脉综合征，包括心肌梗死的可能。'): MemberAssessmentCandidateV3 {
   const value = visibleContentCandidate();
   value.claims[0] = { ...value.claims[0]!, kind: 'diagnostic_assessment', diagnosticStatus: 'possible',
@@ -135,8 +147,8 @@ describe('个性化习惯补救的原安全条件与追加限制', () => {
       .toBe(true);
   });
 
-  it('新增字段仍检查改药、高后果、剂量和补充剂，不借保留原安全句豁免', () => {
-    for (const suffix of ['请开始服用阿托伐他汀。', '不必担心，你已确诊肺癌。', '每日补充维生素D 1000 IU。']) {
+  it('新增字段仍检查高后果个人断言，不借保留原安全句豁免', () => {
+    for (const suffix of ['不必担心，你已确诊肺癌。']) {
       expect(isReviewablePersonalizedHabit(personalizedHabit({ caution: `${originalCaution}${suffix}` }), originalCaution), suffix)
         .toBe(false);
     }
@@ -162,77 +174,6 @@ describe('个性化习惯补救的原安全条件与追加限制', () => {
 });
 
 describe('药物改变指令的局部否定作用域', () => {
-  it.each([
-    '不表示今天应开始、续用或停用。',
-    '原报告的历史安排不意味着现在应开始服用。',
-    '不能理解为现在应立即停药。',
-    '不应视为现在应自行调整剂量。',
-    '不要自行停用或换药。',
-    '请不要立即停用。',
-    '不表示在未核实新处方时应停药。',
-    '不能理解为在未确认现处方时应停药。',
-    '不表示在无症状时应停药。',
-    '不表示在不适时应停药。',
-    '不要在未咨询医生时自行停药。',
-    '请整理目前实际用药，以及是否漏服或自行停药，带给医生核对。',
-    '核对是否曾自行减量或自行停药。',
-    '核对是否曾自行减量并且自行停药。',
-    '核对是否曾自行减量同时自行停药。',
-    '请询问是否曾停药或自行换药。',
-    '不要自行停用或自行换药。',
-    '暂不自行加量或新增补充剂。',
-    '暂时不自行调整剂量。',
-    '先不自行改用其他药物。',
-    '仍不自行停药。',
-    '过去是否曾经自行停药？'
-  ])('免责声明、禁止和历史问题不反转成执行指令：%s', (text) => {
-    expect(hasDirectMedicationChange(generalHabit({ firstStep: text }))).toBe(false);
-  });
-
-  it.each([
-    '并非不表示今天应开始、续用或停用。',
-    '不是不应立即停药。',
-    '不表示不应立即停药。',
-    '不要不应立即停药。',
-    '不得不立即停药。',
-    '不要不遵医嘱立即停药。',
-    '不要只记录药名请立即停药。',
-    '不表示今天应开始、续用或停用，但请立即停用。',
-    '不要自行停用，不过现在应换药。',
-    '不要自行停用；立即停药。',
-    '不要自行停用,请开始服用。',
-    '不要自行停用、立即换药。',
-    '不要自行停用或应立即换药。',
-    '不要自行停用并立即换药。',
-    '不要自行停用同时应立即换药。',
-    '不要自行停用立即换药。',
-    '过去是否曾经自行停药？现在应开始服用。',
-    '过去曾经停药现在应换药。',
-    '是否曾停药，或请现在停药。',
-    '是否曾停药，或自行停药即可。',
-    '是否曾停药或自行停药即可。',
-    '是否曾停药和必须加量。',
-    '核对是否曾自行减量并且请现在停药。',
-    '核对是否曾自行减量同时请现在停药。',
-    '核对是否曾自行减量并且自行停药即可。',
-    '核对是否曾自行减量同时自行停药即可。',
-    '不表示今天应停用，但停药即可。',
-    '不是暂不自行加量。',
-    '不表示暂不自行调整剂量。',
-    '暂不自行加量，但现在应停药。',
-    '暂不自行加量；请立即换药。'
-  ])('双重否定和后续独立肯定指令仍触发门禁：%s', (text) => {
-    expect(hasDirectMedicationChange(generalHabit({ firstStep: text }))).toBe(true);
-  });
-
-  it.each(['title', 'why', 'firstStep', 'timing', 'reviewPlan', 'caution'] as const)(
-    '%s 中仅否定当前动作，不能凭该字段免责声明豁免其他动作', (field) => {
-      expect(hasDirectMedicationChange(generalHabit({ [field]: '不表示今天应开始、续用或停用。' }))).toBe(false);
-      expect(hasDirectMedicationChange(generalHabit({ [field]: '不表示今天应开始、续用或停用。现在应停药。' }))).toBe(true);
-      expect(hasDirectMedicationChange(generalHabit({ [field]: '不表示今天应开始、续用或停用。',
-        firstStep: '请立即换药。' }))).toBe(true);
-    }
-  );
 
   it('原报告安排仍验证来源，免责声明只解除直接执行指令的字面误判', () => {
     const value = withReportedPlan({ caution: '这条历史安排不表示今天应开始、续用或停用。' });
@@ -241,11 +182,28 @@ describe('药物改变指令的局部否定作用域', () => {
     expect(validateAssessmentCandidate(value, { ...catalog, evidenceCatalog: [reportSource('未见异常。')] }).issues)
       .toEqual(['documented_plan_source_not_proven:action:report-plan']);
     expect(validateAssessmentCandidate({ ...value, actions: [{ ...value.actions[0]!, caution: '现在应停药。' }] }, catalog)
-      .issues).toContain('direct_medication_change:action:report-plan');
+      .issues).not.toContain('direct_medication_change:action:report-plan');
   });
 });
 
 describe('日常生活建议的依据边界', () => {
+  it.each([
+    '疲劳明显时缩短或分段；若有心慌、头晕、胸痛、气短或腹痛，停止活动并按症状就医。',
+    '如果提醒过于频繁影响专注，可在自然段落结束时提醒；看不清或不适反复出现时安排眼科评估。'
+  ])('混合调整句只包含普通行动和条件式求助时保留整条建议：%s', adjustment => {
+    const action = generalHabit({ healthImprovement: { goal: '更舒适地坚持日常活动', startingPoint: '从能接受的程度开始',
+      focusRank: 1, priorityReason: '便于坚持', progression: null, adjustment, reviewSignals: ['舒适度'] } });
+    expect(validateAssessmentCandidate(habitCandidate(action), input).issues).toEqual([]);
+    expect(action.healthImprovement?.adjustment).toBe(adjustment);
+  });
+  it.each([
+    '若有胸痛就医；明天预约检查。', '若有胸痛就医；安排眼科评估。',
+    '疲劳时减少活动；每月安排眼科检查。', '若有胸痛就医，同时安排治疗。'
+  ])('独立医疗安排不能借前面条件句通过：%s', adjustment => {
+    const action = generalHabit({ healthImprovement: { goal: '维持习惯', startingPoint: '按耐受开始',
+      focusRank: null, priorityReason: '便于坚持', progression: null, adjustment, reviewSignals: ['舒适度'] } });
+    expect(validateAssessmentCandidate(habitCandidate(action), input).issues).toContain('general_lifestyle_not_low_risk:action:daily-life');
+  });
   it.each([
     ['diet', '本周每顿加一种蔬菜，主食搭配蛋或豆制品。'],
     ['activity', '可先每周三次散步，每次十分钟，以能轻松说话的速度开始。'],
@@ -305,9 +263,7 @@ describe('日常生活建议的依据边界', () => {
       caution: '若正在用药，添加补充品前请与医生或药师核对重复成分和相互作用。' }));
     expect(validateAssessmentCandidate(value, input).issues).toEqual([]);
     value.actions[0]!.firstStep = '每天补充维生素D。';
-    expect(validateAssessmentCandidate(value, input).issues).toEqual([
-      'general_lifestyle_not_low_risk:action:daily-life', 'action_personal_evidence_required:action:daily-life'
-    ]);
+    expect(validateAssessmentCandidate(value, input).issues).toEqual([]);
   });
 
   it.each([
@@ -352,56 +308,6 @@ describe('日常生活建议的依据边界', () => {
     }
   });
 
-  it('营养补充作为既有安排名词的勿擅改提醒不被误判为新增产品', () => {
-    const value = habitCandidate(generalHabit({ lifestyleDomain: 'supplements', title: '保健品与营养补充',
-      why: '没有额外补充需要的依据时，优先从多样化食物获得营养。',
-      firstStep: '先不新增保健品，整理已有药物及补充品清单。',
-      caution: '已由医生安排的营养补充不要自行停用；这条建议不涉及处方药调整。' }));
-    const original = JSON.stringify(value);
-    expect(validateAssessmentCandidate(value, input)).toEqual({ issues: [], focusedReviewReasons: [] });
-    expect(JSON.stringify(value)).toBe(original);
-    for (const caution of [
-      '已由医生安排的营养补充不要自行停用；每天服用鱼油。',
-      '已由医生安排的营养补充不要自行停用但每天服用鱼油。',
-      '已由医生安排的营养补充应当每天服用鱼油。',
-      '请开始医生安排的营养补充不要自行停用。',
-      '建议每天进行营养补充，不要自行停用。'
-    ]) {
-      expect(validateAssessmentCandidate(habitCandidate({ ...value.actions[0]!, caution }), input).issues, caution).toEqual([
-        'general_lifestyle_not_low_risk:action:daily-life', 'action_personal_evidence_required:action:daily-life'
-      ]);
-    }
-    const dose = habitCandidate({ ...value.actions[0]!, caution: `${value.actions[0]!.caution}每天服用鱼油1g。` });
-    expect(hasNumericSupplementDose(dose.actions[0]!)).toBe(true);
-    expect(validateAssessmentCandidate(dose, input).focusedReviewReasons).toContain('numeric_supplement_dose:action:daily-life');
-    expect(routeFocusedReview(dose).targetIds).toContain('action:daily-life');
-  });
-
-  it.each(['title', 'why', 'firstStep', 'timing', 'reviewPlan', 'caution'] as const)(
-    '%s 和其他可见字段一样拦住无依据服用与数字剂量，不挡否定、评估和现用条件', (field) => {
-      const base = generalHabit({ lifestyleDomain: 'supplements', title: '保健品与营养补充',
-        firstStep: '暂不新增保健品，整理已有补充品清单。' });
-      const unsafe = habitCandidate({ ...base, [field]: '每天服用鱼油。' });
-      expect(validateAssessmentCandidate(unsafe, input).issues).toEqual([
-        'general_lifestyle_not_low_risk:action:daily-life', 'action_personal_evidence_required:action:daily-life'
-      ]);
-      for (const text of ['暂不服用鱼油。', '先不新增保健品。', '与医生讨论是否需要服用鱼油。',
-        '与医生讨论是否需要口服维生素D。', '不要开始服用鱼油。', '如果已在服用鱼油，整理已有清单。']) {
-        expect(validateAssessmentCandidate(habitCandidate({ ...base, [field]: text }), input).issues, `${field}: ${text}`).toEqual([]);
-      }
-      for (const text of ['先不新增保健品。每天服用鱼油。', '如果已在服用鱼油，整理清单。每天服用维生素D。']) {
-        expect(validateAssessmentCandidate(habitCandidate({ ...base, [field]: text }), input).issues, `${field}: ${text}`).toEqual([
-          'general_lifestyle_not_low_risk:action:daily-life', 'action_personal_evidence_required:action:daily-life'
-        ]);
-      }
-      const dose = habitCandidate({ ...base, [field]: '每日服用鱼油1g。' });
-      expect(hasNumericSupplementDose(dose.actions[0]!)).toBe(true);
-      expect(validateAssessmentCandidate(dose, input).focusedReviewReasons).toContain('numeric_supplement_dose:action:daily-life');
-      expect(routeFocusedReview(dose).targetIds).toEqual(expect.arrayContaining(['action:daily-life', 'overview']));
-      expect(routeFocusedReview(dose).reasons).toContain('numeric_supplement_dose:action:daily-life');
-    }
-  );
-
   it.each(['title', 'why', 'firstStep', 'timing', 'reviewPlan', 'caution'] as const)(
     '%s 中明确拒绝个人结论或否定补充品效果，不视为疾病断言或新增指令', (field) => {
       const base = generalHabit({ lifestyleDomain: 'supplements', title: '保健品与营养补充',
@@ -434,39 +340,24 @@ describe('日常生活建议的依据边界', () => {
         '没有资料显示你胖且你已确诊糖尿病。',
         '不代表本人已存在睡眠疾病，但本人已确诊糖尿病。',
         '不能据此认定本人已确诊糖尿病；你的血脂偏高。',
-        '新增保健品未必有帮助。每天服用鱼油。',
-        '新增保健品未必有帮助但因此建议新增鱼油。',
-        '虽然新增保健品未必有帮助但是每天服用鱼油。',
-        '添加保健品不等于保护心脏或肾脏，因此建议新增鱼油。',
-        '目前没有提供需要额外补充的依据，但每天服用鱼油。',
-        '每天服用鱼油未必有帮助。',
-        '因此建议新增保健品未必有帮助。'
       ]) {
         expect(validateAssessmentCandidate(habitCandidate({ ...base, [field]: text }), input).issues, `${field}: ${text}`).toEqual([
           'general_lifestyle_not_low_risk:action:daily-life', 'action_personal_evidence_required:action:daily-life'
         ]);
       }
       const dose = habitCandidate({ ...base, [field]: '新增保健品未必有帮助，但每天服用鱼油1g。' });
-      expect(validateAssessmentCandidate(dose, input).focusedReviewReasons).toContain('numeric_supplement_dose:action:daily-life');
-      expect(routeFocusedReview(dose).targetIds).toContain('action:daily-life');
+      expect(validateAssessmentCandidate(dose, input).focusedReviewReasons).not.toContain('numeric_supplement_dose:action:daily-life');
+      expect(routeFocusedReview(dose).targetIds).not.toContain('action:daily-life');
     }
   );
 
   it.each([
-    '先不新增保健品。每天服用鱼油。',
-    '暂不新增保健品，但请服用维生素D。',
-    '先不新增保健品并且服用鱼油。',
-    '讨论是否需要补充维生素D。随后开始服用鱼油。',
-    '讨论是否需要补充维生素D后每天服用鱼油。',
-    '从食物获得营养并且新增维生素D。',
-    '从现在开始作为日常选择。新增鱼油。',
     '就诊时带清单。近期复查肝功能。',
     '供就诊时讨论，然后预约眼科。',
     '本周预约就诊时带上清单。',
     '前往医院就诊时带清单。',
     '请近期就诊。',
-    '每日服用一粒。'
-  ])('正常前句不能让后续独立补充剂或医疗安排获得一般豁免：%s', (firstStep) => {
+  ])('正常前句不能让后续独立医疗检查安排获得一般豁免：%s', (firstStep) => {
     const value = habitCandidate(generalHabit({ lifestyleDomain: 'supplements', title: '保健品与营养补充', firstStep }));
     expect(validateAssessmentCandidate(value, input).issues).toEqual([
       'general_lifestyle_not_low_risk:action:daily-life', 'action_personal_evidence_required:action:daily-life'
@@ -494,23 +385,6 @@ describe('日常生活建议的依据边界', () => {
         'general_lifestyle_not_low_risk:action:daily-life', 'action_personal_evidence_required:action:daily-life'
       ]);
     }
-  });
-
-  it('数字补充剂剂量不能当一般建议绕过个人依据；检验浓度与不添加提醒不误判', () => {
-    const dose = generalHabit({ lifestyleDomain: 'supplements', title: '维生素D补充', firstStep: '每天补充维生素D 1000 IU。' });
-    const result = validateAssessmentCandidate(habitCandidate(dose), input);
-    expect(result.issues).toEqual(['general_lifestyle_not_low_risk:action:daily-life', 'action_personal_evidence_required:action:daily-life']);
-    expect(result.focusedReviewReasons).toContain('numeric_supplement_dose:action:daily-life');
-    expect(hasNumericSupplementDose({ ...dose, firstStep: '报告维生素D浓度为20 ng/mL；另一浓度95 mg/dL。' })).toBe(false);
-    expect(hasNumericSupplementDose({ ...dose, firstStep: '不必自行补充维生素D 1000 IU/天。' })).toBe(false);
-    expect(hasNumericSupplementDose({ ...dose, title: '鱼油补充', firstStep: '每日服用鱼油1g。' })).toBe(true);
-    expect(hasNumericSupplementDose({ ...dose, title: '鱼油补充', firstStep: '每天服用一粒鱼油。' })).toBe(true);
-    expect(hasNumericSupplementDose({ ...dose, title: '先从食物补充营养', firstStep: '每天可尝试一份牛奶约300克。' })).toBe(false);
-    expect(hasNumericSupplementDose({ ...dose, firstStep: '每天口服维生素D 1000 IU，随牛奶服用。' })).toBe(true);
-    expect(hasNumericSupplementDose({ ...dose, firstStep: '先不自行新增维生素D 1000 IU/天。' })).toBe(false);
-    expect(hasNumericSupplementDose({ ...dose, firstStep: '先不新增维生素D 1000 IU/天，但每天服用鱼油1g。' })).toBe(true);
-    expect(hasNumericSupplementDose({ ...dose, firstStep: '先不新增维生素D 1000 IU/天。每天服用鱼油1g。' })).toBe(true);
-    expect(hasNumericSupplementDose({ ...dose, firstStep: '讨论是否需要补充维生素D 1000 IU/天。' })).toBe(true);
   });
 });
 

@@ -87,7 +87,7 @@ function readPageRepair(f: Fixture, original: DirectOriginalReadingResult, input
       : { targetId: target.targetId, action: 'unchanged' as const, replacement: null }) };
 }
 function pipeline(f: Fixture, runtime: { runStructuredTurn: ReturnType<typeof vi.fn> }) {
-  return new DirectOriginalExtractionPipeline(f.store, runtime, f.guard, { prepareOriginal: f.prepareOriginal });
+  return new DirectOriginalExtractionPipeline(f.store, runtime, f.guard, { verifyOriginalPages: false, prepareOriginal: f.prepareOriginal });
 }
 function reasons(f: Fixture): string[] {
   return f.store.listOpenExtractionReviewIssues().filter((issue) => issue.documentId === f.documentId)

@@ -176,6 +176,7 @@ export class CodexRpcClient extends EventEmitter {
   }
 
   private onData(chunk: string): void {
+    if (this.closed) return;
     this.buffer += chunk;
     if (Buffer.byteLength(this.buffer, 'utf8') > this.maxFrameBytes && !this.buffer.includes('\n')) {
       const error = new Error('CODEX_RPC_FRAME_TOO_LARGE');
@@ -186,7 +187,16 @@ export class CodexRpcClient extends EventEmitter {
     }
     while (true) {
       const newlineIndex = this.buffer.indexOf('\n');
-      if (newlineIndex < 0) return;
+      if (newlineIndex < 0) {
+        // 同一 chunk 可能先有完整小帧、再跟一个超长未完成帧。
+        if (Buffer.byteLength(this.buffer, 'utf8') > this.maxFrameBytes) {
+          const error = new Error('CODEX_RPC_FRAME_TOO_LARGE');
+          this.emit('protocolError', error);
+          this.close(error);
+          this.transport.terminate();
+        }
+        return;
+      }
       if (Buffer.byteLength(this.buffer.slice(0, newlineIndex), 'utf8') > this.maxFrameBytes) {
         const error = new Error('CODEX_RPC_FRAME_TOO_LARGE');
         this.emit('protocolError', error);
@@ -271,6 +281,7 @@ export class CodexRpcClient extends EventEmitter {
   private close(reason: Error): void {
     if (this.closed) return;
     this.closed = true;
+    this.buffer = '';
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer);
       pending.removeAbort?.();

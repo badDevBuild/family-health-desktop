@@ -3,14 +3,14 @@ import type {
   OverviewNode, QuestionNode, SystemNode
 } from '@contracts';
 import {
-  hasDirectMedicationChange, hasHighConsequenceNodeAssertion,
-  hasNovelHighConsequenceClaimAssertion, hasNumericSupplementDose, visibleAssessmentTextFields
+  hasHighConsequenceNodeAssertion,
+  hasNovelHighConsequenceClaimAssertion, visibleAssessmentTextFields
 } from './assessment-validation.js';
 import { presentAssessmentText } from './assessment-content-quality.js';
 import { retainedAssessmentNarrative, retainedOverviewNarrative } from './assessment-presentation.js';
 import { hasSubstantiveActionRewrite } from './assessment-independent-habit-repair.js';
 
-export const CLINICAL_ROUTER_VERSION = 'clinical-router-v9';
+export const CLINICAL_ROUTER_VERSION = 'clinical-router-v11';
 
 const highConsequenceDisease = /(?:恶性肿瘤|恶性淋巴瘤|癌症|癌变|[\p{Script=Han}]{1,8}癌|心肌梗死|急性冠脉综合征|主动脉夹层|肺栓塞|脑卒中|脑梗死|脑出血|败血症|脓毒症|急性肾衰|急性肾损伤|肝衰竭|器官衰竭)/iu;
 const directlyNegatedDisease = /(?:已排除|明确排除|未见|无|不支持|未确诊|不能确诊|尚不能确诊)\s*$/i;
@@ -59,12 +59,15 @@ export function routeFocusedReview(candidate: MemberAssessmentCandidateV3): Focu
     if (candidate.overview.claimIds.includes(claim.id)) targets.add('overview');
   }
   for (const action of candidate.actions) {
-    const numericSupplementDose = hasNumericSupplementDose(action);
-    if (action.urgency === 'emergency' || hasDirectMedicationChange(action)
-      || hasHighConsequenceNodeAssertion(action) || numericSupplementDose) {
+    // 所有新路线共用本次 P04，核对适配、进阶条件和实际可执行性，不另开循环。
+    if (action.healthImprovement) {
+      targets.add(action.id);
+      reasons.push(`health_improvement:${action.id}`);
+    }
+    if (action.urgency === 'emergency'
+      || hasHighConsequenceNodeAssertion(action)) {
       targets.add(action.id);
       reasons.push(`high_impact_action:${action.id}`);
-      if (numericSupplementDose) reasons.push(`numeric_supplement_dose:${action.id}`);
       for (const system of candidate.systems.filter((item) => item.actionIds.includes(action.id))) targets.add(system.id);
       if (candidate.overview.actionIds.includes(action.id)) targets.add('overview');
     }
@@ -80,6 +83,15 @@ export function routeFocusedReview(candidate: MemberAssessmentCandidateV3): Focu
       targets.add(system.id);
     }
     if (candidate.overview.claimIds.some((id) => question.relatedClaimIds.includes(id))) targets.add('overview');
+  }
+  // 同主题行动依赖的解释也进入同次复核，避免行动因知识依据不足被撤下，
+  // 解释正文却仍保留同一建议。这里只扩大既有审查目标，不自动否定任何医学内容。
+  const actionPremises = new Set(candidate.actions.filter(action => targets.has(action.id)
+    && action.knowledgeSourceIds.length > 0).flatMap(action => action.claimIds));
+  for (const id of actionPremises) {
+    targets.add(id); reasons.push(`action_premise_consistency:${id}`);
+    for (const system of candidate.systems.filter(system => system.claimIds.includes(id))) targets.add(system.id);
+    if (candidate.overview.claimIds.includes(id)) targets.add('overview');
   }
   if (hasHighConsequenceNodeAssertion(candidate.overview)) {
     targets.add('overview');
@@ -161,7 +173,7 @@ export function applyFocusedReview(
   const dependentActionIds = options?.deferIndependentHabitRepair ? candidate.actions.filter((item) => {
     const action = byId.get(item.id)!.value as HealthAction;
     return !held.has(item.id) && action.kind === 'habit' && action.urgency === 'routine'
-      && !hasDirectMedicationChange(action) && !hasHighConsequenceNodeAssertion(action) && !hasNumericSupplementDose(action)
+      && !hasHighConsequenceNodeAssertion(action)
       && action.claimIds.some((id) => heldClaims.has(id))
       && (action.evidenceIds.length > 0 || action.claimIds.some((id) => !heldClaims.has(id)));
   }).map((item) => item.id) : [];

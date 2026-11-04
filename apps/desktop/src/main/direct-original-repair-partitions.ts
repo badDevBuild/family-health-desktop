@@ -116,7 +116,8 @@ export function directOriginalRepairDependencyGroups(input: {
 /** 按真实最终提示词试装箱；任何不可分依赖组过大都明确拒绝，绝不删原文凑预算。 */
 export function planDirectOriginalRepairPartitions(input: {
   reading: DirectOriginalReadingResult; request: RepairPartitionRequest; context: DirectOriginalRepairReadOnlyContext;
-  maxBytes: number; buildPrompt: (partition: DirectOriginalRepairPartition, index: number, total: number) => string;
+  maxBytes: number; separatePages?: boolean;
+  buildPrompt: (partition: DirectOriginalRepairPartition, index: number, total: number) => string;
 }): DirectOriginalRepairPartition[] {
   if (!Number.isSafeInteger(input.maxBytes) || input.maxBytes <= 0) throw new Error('DIRECT_ORIGINAL_PROMPT_BUDGET_INVALID');
   const groups = directOriginalRepairDependencyGroups(input);
@@ -126,8 +127,18 @@ export function planDirectOriginalRepairPartitions(input: {
   const totalBound = input.request.targets.length;
   const fits = (targets: DirectOriginalRepairTarget[]) => Buffer.byteLength(input.buildPrompt(
     sliceDirectOriginalRepairPartition(input, targets), packets.length, totalBound), 'utf8') <= input.maxBytes;
+  const targetPages = (target: DirectOriginalRepairTarget): string[] => {
+    if (target.nodeType === 'page') return [target.targetId];
+    const candidate = input.reading.extraction.candidates.find(item => item.localKey === target.targetId);
+    const keys = target.nodeType === 'candidate' && candidate
+      ? (candidate.sourceBinding?.findingEvidence ?? candidate.evidence).map(ref => ref.sourceSpanId)
+      : target.nodeType === 'excerpt' ? [target.targetId] : [];
+    return input.reading.sourceExcerpts.filter(item => keys.includes(item.localKey)).map(item => item.pageSourceSpanId);
+  };
   for (const group of groups) {
-    if (pending.length && !fits([...pending, ...group])) {
+    // 同一次P03按原页分担注意力；共享可变来源闭包仍不可拆，完整原件和跨页背景照常提供。
+    const pages = new Set([...pending, ...group].flatMap(targetPages));
+    if (pending.length && (input.separatePages && pages.size > 1 || !fits([...pending, ...group]))) {
       packets.push(sliceDirectOriginalRepairPartition(input, pending)); pending = [];
     }
     if (!fits(group)) throw new Error('DIRECT_ORIGINAL_CONTEXT_LIMIT_EXCEEDED');

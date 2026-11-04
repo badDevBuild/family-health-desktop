@@ -1,10 +1,9 @@
 import { stableHash } from '@core';
 import type {
-  HealthAction, HealthClaim, MemberAssessmentCandidateV3, MemberEvidenceRef,
+  HealthAction, HealthClaim, MemberAssessmentCandidateV3, MemberEvidencePackageV3, MemberEvidenceRef,
   OverviewNode, QuestionNode, SystemNode
 } from '@contracts';
 import {
-  hasDirectMedicationChange, hasNumericSupplementDose,
   highConsequenceAssertionMentions, visibleAssessmentTextFields
 } from './assessment-validation.js';
 import { validAssessmentEvidenceResolution, type AssessmentEvidenceResolution } from './assessment-evidence-resolution.js';
@@ -17,9 +16,9 @@ export type AssessmentReviewBoundaryReason =
   | 'diagnostic_certainty_increased' | 'diagnostic_fields_inconsistent' | 'criteria_changed'
   | 'consequence_increased' | 'uncertainty_removed' | 'evidence_resolution_unproven' | 'temporal_scope_changed'
   | 'source_fact_numeric_changed' | 'numeric_fact_added' | 'time_fact_added' | 'date_scope_or_precision_changed'
-  | 'action_scope_changed' | 'urgency_increased' | 'medication_instruction_changed'
-  | 'source_instruction_changed'
-  | 'supplement_dose_introduced' | 'system_status_changed' | 'high_consequence_assertion_expanded';
+  | 'action_scope_changed' | 'urgency_increased'
+  | 'source_instruction_changed' | 'health_improvement_scope_changed'
+  | 'system_status_changed' | 'high_consequence_assertion_expanded';
 
 /** 回执只包含固定原因码，不携带健康正文、病名、引用值或数值。 */
 export interface AssessmentReviewBoundaryResult {
@@ -404,6 +403,44 @@ function sourceFactDateErasurePreserved(before: HealthClaim, after: HealthClaim,
   return stableHash(fixedFields(before)) === stableHash(fixedFields(after));
 }
 
+/**
+ * P04 可整句撤回一个无据的历史概括，并一起撤掉该文档引用。
+ * 只允许前置、独立、完整日期开头的句子；后文及其他字段逐字冻结，不删半句限定或改派日期。
+ * 这里只证明编辑范围，是否缺乏依据仍由同次模型复核决定；原始事实始终不动。
+ */
+function sourceFactDatedStatementRemovalPreserved(before: HealthClaim, after: HealthClaim,
+  catalog: readonly MemberEvidenceRef[]): boolean {
+  if (before.kind !== 'source_fact' || after.kind !== 'source_fact' || before.text === after.text
+    || !before.text.endsWith(after.text) || !after.text.length) return false;
+  const fixed = (claim: HealthClaim) => ({ ...claim, text: '', evidenceIds: [] });
+  if (stableHash(fixed(before)) !== stableHash(fixed(after)) || after.evidenceIds.length === 0
+    || !isSubset(before.evidenceIds, after.evidenceIds)) return false;
+  const prefix = before.text.slice(0, before.text.length - after.text.length);
+  const clauses = prefix.match(/[^。；;]+[。；;]/gu) ?? [];
+  if (!clauses.length || clauses.join('') !== prefix) return false;
+  const startsWithDay = (text: string) => {
+    const first = calendarDateTokens(text)[0];
+    return first?.start === 0 && first.precision === 'day';
+  };
+  if (!startsWithDay(after.text) || !clauses.every(startsWithDay)
+    || nonDateNumericLiterals(prefix).length > 0) return false;
+  const removedIds = before.evidenceIds.filter((id) => !after.evidenceIds.includes(id));
+  const resolve = (ids: string[]) => ids.map((id) => catalog.filter((source) => source.id === id));
+  const groups = resolve([...removedIds, ...after.evidenceIds]);
+  if (!removedIds.length || groups.some((matches) => matches.length !== 1 || !matches[0]!.documentId
+    || !matches[0]!.sourceSpanId || matches[0]!.knowledgeId !== null
+    || !['observation', 'clinical_finding', 'source_span'].includes(matches[0]!.kind))) return false;
+  const removed = groups.slice(0, removedIds.length).flat();
+  const retained = groups.slice(removedIds.length).flat();
+  if (removed.some((source) => retained.some((other) => other.documentId === source.documentId))) return false;
+  const dates = (sources: MemberEvidenceRef[]) => sources.flatMap((source) =>
+    calendarDateTokens(`${source.locator ?? ''} ${source.quote ?? ''}`).map(calendarFact));
+  const removedDates = dates(removed), retainedDates = dates(retained);
+  const removedTextDates = calendarDateTokens(prefix).map(calendarFact);
+  return removedTextDates.length > 0 && removedTextDates.every((date) => removedDates.includes(date)
+    && !retainedDates.includes(date));
+}
+
 /** 只合并确定等价的书写，不把大小写可能改变SI量级的前缀或换算关系当作排版。 */
 function canonicalNumericUnit(raw: string): string {
   const unit = raw.normalize('NFKC').replace(/\s+/g, '').replace(/[µμ]/g, 'u');
@@ -416,8 +453,9 @@ function canonicalNumericUnit(raw: string): string {
 }
 
 /** 数字、比较符、科学计数法和完整单位一起保护；日期不能拆开重组。 */
-function numericFacts(node: ClinicalNode, omitCalendarDates = false): string[] {
-  return visibleAssessmentTextFields(node).flatMap(({ text }) => {
+function numericFacts(node: ClinicalNode, omitCalendarDates = false,
+  explanationDates: ReadonlySet<string> = new Set()): string[] {
+  return visibleAssessmentTextFields(node).flatMap(({ field, text }) => {
     const normalized = normalizeDates(text);
     const dates = 'kind' in node && node.kind === 'source_fact'
       ? calendarDateTokens(normalized) : narrativeCalendarDateTokens(normalized);
@@ -434,8 +472,42 @@ function numericFacts(node: ClinicalNode, omitCalendarDates = false): string[] {
         const value = canonicalDecimalDisplay(match.groups!.value!.replace('−', '-').replace('e', 'E'));
         return `${comparison}${value}${canonicalNumericUnit(match.groups?.unit ?? '')}`;
       });
-    return [...(omitCalendarDates ? [] : dates.map(calendarFact)), ...numbers];
+    // 只豁免原因说明中有原来源证明的历史比较日期；相同年份出现在行动、期限等字段仍检查。
+    const checkedDates = field === 'why' && 'firstStep' in node
+      ? dates.filter(date => !explanationDates.has(calendarFact(date))
+        || !/(?:相较于?|相比于?|对比|较|比)\s*$/u.test(normalized.slice(0, date.start))) : dates;
+    return [...(omitCalendarDates ? [] : checkedDates.map(calendarFact)), ...numbers];
   });
+}
+
+/** 只从前后仍保留的唯一个人来源投影历史年月，不从新引用、知识或反证借用日期。 */
+export interface AssessmentDateEvidence {
+  identity: Pick<MemberEvidencePackageV3['identity'], 'personId'>;
+  facts: ReadonlyArray<Pick<MemberEvidencePackageV3['facts'][number],
+    'observationId' | 'documentId' | 'evidenceIds' | 'clinicalDate' | 'effectiveTime'>>;
+}
+
+function actionExplanationDates(before: ClinicalNode, after: ClinicalNode,
+  catalog: readonly MemberEvidenceRef[], referenceDate: string, personId: string,
+  dateEvidence?: AssessmentDateEvidence): ReadonlySet<string> {
+  if (!('firstStep' in before) || !('firstStep' in after)) return new Set();
+  return new Set(before.evidenceIds.filter(id => after.evidenceIds.includes(id)).flatMap(id => {
+    const matches = catalog.filter(source => source.id === id);
+    const source = matches.length === 1 ? matches[0] : undefined;
+    if (!source || !['observation', 'clinical_finding', 'source_span'].includes(source.kind)
+      || !source.documentId || !source.sourceSpanId || source.knowledgeId !== null) return [];
+    const facts = dateEvidence?.identity.personId === personId
+      ? dateEvidence.facts.filter(fact => fact.observationId === source.observationId) : [];
+    const fact = facts.length === 1 && facts[0]!.documentId === source.documentId
+      && facts[0]!.evidenceIds.includes(id) ? facts[0] : undefined;
+    // effectiveTime 是已保存的记录日期角色，sourceTime 只是整份资料背景，不能借用。
+    const factDate = fact?.clinicalDate ?? (fact?.effectiveTime?.evidence.length ? fact.effectiveTime.value : null);
+    const provenDates = `${source.locator ?? ''} ${source.quote ?? ''} ${factDate ?? ''}`;
+    return calendarDateTokens(normalizeDates(provenDates)).flatMap(date => {
+      if (date.precision !== 'day' || date.canonical > referenceDate) return [];
+      return [`date:year:${date.canonical.slice(0, 4)}`, `date:month:${date.canonical.slice(0, 7)}`];
+    });
+  }));
 }
 
 function visibleNumericIdentifiers(node: ClinicalNode): string[] {
@@ -443,9 +515,20 @@ function visibleNumericIdentifiers(node: ClinicalNode): string[] {
 }
 
 function relativeTimeFacts(node: ClinicalNode): string[] {
-  return visibleAssessmentTextFields(node).flatMap(({ text }) => text.match(
-    /(?:今天|今日|昨天|昨日|明天|明日|本周|下周|上周|本月|下月|上月|今年|明年|去年|[一二两三四五六七八九十百]+(?:个)?(?:小时|天|周|月|年)(?:内|后|前|一次|左右)?)/g
-  ) ?? []);
+  return visibleAssessmentTextFields(node).flatMap(({ text }) => text.split(/[。；;，,！？!?\n]|但是|不过|然而|但/u)
+    .flatMap((clause) => [...clause.matchAll(
+      /(?:今天|今日|昨天|昨日|明天|明日|本周|下周|上周|本月|下月|上月|今年|明年|去年|[一二两三四五六七八九十百]+(?:个)?(?:小时|天|周|月|年)(?:内|后|前|一次|左右)?)/g
+    )].filter((match) => {
+      // 否定把旧期限重新起算并未给出新日期。只识别完整独立分句，不豁免
+      // 后面的真实期限、双重否定、明天等其他时间，亦不改原医生安排。
+      const deniesRestart = 'actionIds' in node && ['今天', '今日'].includes(match[0])
+        && /^(?:(?:这些|上述|原有|既有|历史|原报告)(?:的)?(?:复查|随访)?(?:建议|安排|期限|计划)(?:均|都|也)?)?(?:不|不能|不应|不要)从(?:今天|今日)(?:重新|再)(?:起算|计算|计时)[。\s]*$/u.test(clause.trim());
+      if (deniesRestart) return false;
+      // “不能据旧检查判断今天是否仍有……”没有新增检查日期或期限。
+      // 仅豁免不确定问句中的当下指代；肯定结论、过去日期和未来安排仍逐一核对。
+      return !(['今天', '今日'].includes(match[0]) && /^是否/u.test(clause.slice(match.index + match[0].length))
+        && /^(?:尚)?(?:不能|无法)[^。；;，,！？!?\n]{0,40}(?:判断|确认|确定|说明)$/u.test(clause.slice(0, match.index)));
+    }).map((match) => match[0])));
 }
 
 /** 明确的就医指令也有紧急程度，不能只保留 urgency 标签而升级正文。 */
@@ -453,199 +536,6 @@ function textUrgency(node: ClinicalNode): number {
   const text = visibleAssessmentTextFields(node).map((field) => field.text).join('。');
   if (/(?:立即|马上|即刻|立刻)(?:就医|就诊|前往医院|到医院|处理)|(?:前往|去|到|接受)?(?:急诊|急救)|拨打(?:当地)?(?:120|急救电话)/.test(text)) return 3;
   return /尽快(?:就医|就诊|复诊|检查|联系医生)/.test(text) ? 2 : 0;
-}
-
-/** 否定的安全提醒也须保留其条件；不能因它不是执行停药的指令便丢掉范围保护。 */
-function hasNegatedMedicationReminder(text: string): boolean {
-  return text.split(/[。；;，,！？!?\n]/).some((clause) =>
-    /(?:不要|不得|切勿|勿|避免|禁止|不应|不宜|不能|不足以|不必|无需|不因|不(?=自行|擅自))/u.test(clause)
-    && (medicationOperation.test(clause) || medicationChangeOperation.test(clause) || medicationSchedule.test(clause)));
-}
-
-function medicationInstructions(node: ClinicalNode): Array<{ field: string; text: string; retainOnRemoval?: boolean }> {
-  const isOperation = (text: string) => hasMedicationOperation(text)
-    || hasNegatedMedicationReminder(text) || hasDirectMedicationChange({
-    id: node.id, dedupeKey: 'boundary-check', systemIds: [], claimIds: [],
-    kind: 'treatment_discussion', title: '', why: '', firstStep: text, timing: null, timingBasis: 'none',
-    reviewPlan: null, caution: null, urgency: 'routine', evidenceIds: [], knowledgeSourceIds: []
-  });
-  // 比较操作所在的完整句法单元。逗号、条件、否定、剂量、时程及同句并列动作不拆开，
-  // 独立的解释句不再冻结整段。冒号前已有完整操作而后仅是说明时，说明可单独核对。
-  // “条件：操作”不能使用这个分离，前置独立条件句也必须与操作一起保留。
-  // 只绑定条件关系、适用谓词或明确的执行限定；“尚未提供”本身只是背景断言，
-  // 不能因为与操作同段就冻结。名词主语的“某类人不适用”同样是作用域。
-  const carriesScope = (statement: string) => /(?:如果|如若|倘若|假如|只有|除非|若|例外|除外|适用|仅限|只限|禁忌|禁用)/u.test(statement)
-    || /(?:前|后|时|期间|阶段)(?:(?:才|方|仅|只|再)|$)/u.test(statement)
-    || /(?:这(?:一|个|项|种)?|该|以上|上述|下句|前述)[^。；;]{0,24}(?:不(?:宜|应|要|能|得|表示|代表|是|可|再|必)|并非|尚未|未经|无(?:需|须|法))[^。；;]{0,12}(?:执行|操作|安排|允许|医嘱)/u.test(statement);
-  // 剂型是名词，不等于给药动词。其历史记录及相连的否定推论仍独立保留，
-  // 但不冻结同句其他测量解释；真实操作的完整逗号/条件单元继续使用上面的路径。
-  const independentExplanation = (statement: string) => {
-    // 只分离完整的非操作推论说明。任何条件、时态、治疗角色或决策都保守留在背景签名内；
-    // 不靠“缺失/阴性”等关键词推定可删，也不把未知前件一概当成独立说明。
-    if (isOperation(statement) || carriesScope(statement) || medicationNominalForm.test(statement)
-      || medicationDose.test(statement) || medicationStatusContext.test(statement) || medicationFutureContext.test(statement)
-      || /(?:治疗|处置|方案|医嘱|执行|操作|请|建议|必须|应该|应当|可以|需要|允许)/u.test(statement)) return false;
-    return /^[^。；;，,：:]+(?:不等于|不代表|不能(?:直接)?说明|不足以(?:直接)?说明)[^。；;，,：:]+$/u.test(statement);
-  };
-  return visibleAssessmentTextFields(node).flatMap(({ field, text }) => {
-    const statements = text.split(/[。；;！？!?\n]+/u).map((value) => value.trim()).filter(Boolean);
-    return statements.flatMap((statement, index) => {
-      const clauses = statement.split(/[，,]/u).map((value) => value.trim()).filter(Boolean);
-      const nominalIndex = clauses.findIndex((clause) => medicationNominalForm.test(clause));
-      const nominal = nominalIndex < 0 ? [] : [{ field, retainOnRemoval: true,
-        // 名词记录起点之后完整保留，不再按否定或时态词形挑选尾句；无法证明独立的前件同样保留。
-        text: [...statements.slice(0, index).filter((value) => !independentExplanation(value)),
-          clauses.filter((value, valueIndex) => valueIndex >= nominalIndex || !independentExplanation(value)).join('，'),
-          ...statements.slice(index + 1)].join('。') }];
-      if (!isOperation(statement)) return nominal;
-      const colon = statement.search(/[：:]/u);
-      const instruction = colon >= 0 && isOperation(statement.slice(0, colon))
-        && !isOperation(statement.slice(colon + 1)) && !carriesScope(statement.slice(colon + 1))
-        ? statement.slice(0, colon) : statement;
-      const context = statements.slice(0, index).filter((prior) => !isOperation(prior) && carriesScope(prior));
-      const condition = context.length ? `${context.join('。')}。` : '';
-      const following: string[] = [];
-      for (const statement of statements.slice(index + 1)) {
-        // 同一操作后的范围可隔着解释句出现；跳过解释而不丢掉随后的人群/条件限定。
-        // 下一项实际操作有自己的作用域，不将两项操作的签名混在一起。
-        if (isOperation(statement)) break;
-        if (carriesScope(statement)) following.push(statement);
-      }
-      return [...nominal, { field, text: `${condition}${instruction}${following.length ? `。${following.join('。')}` : ''}` }];
-    });
-  });
-}
-
-const medicationChangeOperation = /(?:停药|停用|停服|换药|加量|减量|增量|调整剂量|开始服用|改用|(?:增加|减少|调整|改变)[^。；;，,！？!?\n]{0,6}(?:剂量|药量)|(?:剂量|药量)[^。；;，,！？!?\n]{0,6}(?:增加|减少|调整|改变))/u;
-const medicationNominalForm = /(?:口服|注射)(?:液(?!体)|剂(?!量))/u;
-const medicationAdministration = /(?:服用|服药|用药|口服(?!液(?!体)|剂(?!量))|注射(?!液(?!体)|剂(?!量))|给药|使用药物)/gu;
-const medicationOperation = /(?:停药|停用|停服|换药|加量|减量|增量|调整剂量|开始服用|改用|服用|服药|用药|口服(?!液(?!体)|剂(?!量))|注射(?!液(?!体)|剂(?!量))|给药|使用药物)/u;
-const medicationDose = /(?:\d+(?:\.\d+)?|[一二两三四五六七八九十百千]+)\s*(?:mcg|µg|μg|ug|mg|IU|g|毫克|微克|国际单位|克|粒|片|滴|袋|次)(?![a-z]|\/(?:dL|mL|L)\b)/iu;
-// 给药时间/频次本身就是操作结构，即使省略药名或“建议”等前缀也须保护。
-const medicationSchedule = /(?:(?:每隔|每|隔)(?:[一二两三四五六七八九十\d]+)?(?:天|日|周|月|小时)(?:[一二两三四五六七八九十\d]+次)?|(?:早|午|晚|晨|睡|餐|饭)(?:前|后)?|早晚|按需|按时)(?:各)?\s*(?:服(?!装|饰)|用药|口服(?!液(?!体)|剂(?!量))|注射(?!液(?!体)|剂(?!量))|给药)/u;
-const medicationDecisionLead = /(?:请|必须|应该|应当|建议|需要|宜|可以|可|应|要)(?:(?:你|您|先|立即|现在|自行|擅自|开始|继续|恢复|直接|暂停|尽快|按医嘱|根据医嘱)){0,3}$/u;
-const medicationFutureContext = /(?:下次|将来|以后|今后|未来|准备|打算|计划|接下来)/u;
-const medicationStatusContext = /(?:正在|已在|已经|目前|当前|现在|曾经|既往|过去|以前|之前|原来|原先|(?:检查|检测|采样|抽血|采血)(?:当时|时|前))/u;
-
-/** 状态问题只询问已有情况；疑问句里的未来方案、决策、剂量或独立操作不获豁免。 */
-function isMedicationStatusQuestion(clause: string): boolean {
-  return /(?:是否|有无|有没有|哪些|什么|哪种|吗)/u.test(clause)
-    && medicationStatusContext.test(clause) && !medicationFutureContext.test(clause)
-    && !medicationChangeOperation.test(clause) && !medicationSchedule.test(clause)
-    && [...clause.matchAll(medicationAdministration)].every((match) =>
-      !medicationDecisionLead.test(clause.slice(0, match.index)));
-}
-
-/** 自述既有状态是待复核的事实转述，不是给药指令；后续独立命令仍按各自分句检查。 */
-function isReportedMedicationState(clause: string): boolean {
-  const report = /(?:自述|(?:本人|患者|用户)(?:表示|反馈|报告))/u.exec(clause);
-  if (!report) return false;
-  const statement = clause.slice(report.index + report[0].length);
-  // 不为条件、决策、剂量、频次或变更行为授予背景豁免，来源相符性仍由完整 P04 核对。
-  if (/(?:请|建议|必须|应该|应当|需要|可以|务必|宜|若|如果|除非|只有|是否|有无|不要|不得|切勿|禁止|因此|然后|并且|即可|应|需|要)/u.test(clause)
-    || medicationFutureContext.test(clause) || medicationChangeOperation.test(clause)
-    || medicationSchedule.test(clause) || medicationDose.test(clause)) return false;
-  return [...statement.matchAll(medicationAdministration)].length === 1;
-}
-
-/**
- * 服药情况、既有治疗背景以及药物影响的说明不等于给药。
- * 仅将名词性/解释性出现判为背景；停换药、频次、决策及否定提醒仍独立检查。
- */
-function isMedicationBackgroundMention(clause: string, match: RegExpMatchArray): boolean {
-  const before = clause.slice(0, match.index);
-  const after = clause.slice(match.index! + match[0].length);
-  if (medicationDecisionLead.test(before) || medicationFutureContext.test(clause)) return false;
-  // “检查前用药……尚未提供”是在描述缺失背景，不是要求用药。
-  // 按完整缺失陈述的语法判定，不为新背景名词不断追加白名单；任何独立动作、剂量和频次
-  // 仍由 hasMedicationOperation 的前置检查拦住，疑问或决策结构也不能借此通过。
-  if (!/(?:请|应|需|要|可|宜|必须|建议|是否|有无)/u.test(after)
-    && /^[\p{Script=Han}A-Za-z\s]{0,24}(?:尚未提供|未提供|未记录|未说明|不详|未知|缺失|不完整|尚不完整|待补充|待确认)[。]?$/u.test(after)) return true;
-  return /^(?:(?:和|与|及|以及)[\p{Script=Han}A-Za-z]{1,16})?(?:情况|背景|状态|史|记录|信息|依从性|与否)/u.test(after)
-    || /^(?:药物)?(?:可能|或许|也|可|会|能|可能会)*(?:影响|干扰|改变(?:检测|检验|检查)?结果|与[^。；;，,！？!?\n]{0,12}(?:有关|相关))/u.test(after);
-}
-
-/** “未提供 A、B 及检测前用药”中的并列宾语不能在顿号处丢掉缺失谓词。 */
-function isMissingMedicationObjectList(clause: string): boolean {
-  const match = /^(?:但|不过|然而)?(?:(?:本次|当前|目前|现有)(?:资料|报告)?(?:中)?|(?:资料|报告)(?:中)?)?(?:尚未提供|未提供|未记录|未说明|缺少|缺乏)(?<objects>[\p{Script=Han}A-Za-z、\s]+)$/u.exec(clause.trim());
-  if (!match?.groups) return false;
-  const objects = match.groups.objects!;
-  // 仅有名词性宾语列表；决策、未来动作、条件及否定提醒不借缺失前缀取得豁免。
-  if (/(?:请|应|需|要|可|宜|必须|建议|先|立即|马上|自行|擅自|开始|继续|恢复|暂停|如果|除非|只有|不要|不得|切勿|禁止|因此|然后|并且)/u.test(objects)
-    || medicationFutureContext.test(objects) || medicationChangeOperation.test(objects)
-    || medicationSchedule.test(objects) || medicationDose.test(objects)) return false;
-  const mentions = [...objects.matchAll(medicationAdministration)];
-  return mentions.length > 0 && mentions.every((mention) => {
-    // 给药动词必须是完整宾语的末尾，不能把“用药治疗…”等独立动作吞掉。
-    const tail = objects.slice(mention.index! + mention[0].length);
-    return /^(?:(?:、|以及|及|和|与)[\p{Script=Han}A-Za-z\s]+)?$/u.test(tail)
-      && !/(?:、|以及|及|和|与)/u.test(tail.replace(/^(?:、|以及|及|和|与)/u, ''));
-  });
-}
-
-function hasMedicationOperation(text: string): boolean {
-  return text.split(/[。；;，,！？!?\n]/u).some((list) => {
-    if (isMissingMedicationObjectList(list)) return false;
-    return list.split('、').some((clause) => {
-      if (/(?:按|遵照|依照)(?:原)?医嘱(?:使用|服用|给药|执行)/u.test(clause)
-        || medicationChangeOperation.test(clause) || medicationSchedule.test(clause)
-        || medicationOperation.test(clause) && medicationDose.test(clause)) return true;
-      if (isMedicationStatusQuestion(clause) || isReportedMedicationState(clause)) return false;
-      return [...clause.matchAll(medicationAdministration)].some((match) => !isMedicationBackgroundMention(clause, match));
-    });
-  });
-}
-
-/**
- * “不因单次结果自行改变处理”的背景和禁令分开保存，但不把任意条件句缩成最短停药子句。
- * 只解析无并列/条件分句的完整句；否定、单次范围及整个自行/擅自动作后缀仍逐字保护。
- */
-function singleResultMedicationReminder(text: string): { lead: string; scope: string; background: string; instruction: string } | null {
-  const match = /^(?<lead>不(?:应|要|得)?因(?:为)?(?<scope>单次|一次))(?<background>[^。；;，,！？!?\n]+?)(?<instruction>(?:自行|擅自)[^。；;，,！？!?\n]+[。]?)$/u.exec(text);
-  return match?.groups ? { lead: match.groups.lead!, background: match.groups.background!,
-    scope: match.groups.scope!, instruction: match.groups.instruction! } : null;
-}
-
-/** 只有独立的检验测量值可去掉细节；剂量、疗程、症状及就医条件不属于此处背景。 */
-function isMeasurementValueBackground(text: string): boolean {
-  return /^(?:<=|>=|[<>≤≥=])?\s*[+−-]?\d+(?:\.\d+)?(?:[eE][+−-]?\d+)?(?:\s*(?:%|mmHg|(?:[munpµμ]?mol|[munµμ]?g)\/(?:[dD]?[lL]|m[lL])|(?:m|u|µ|μ)?[iI][uU]\/(?:m[lL]|[lL])|m[lL]\/min(?:\/1\.73m[2²])?))?$/u.test(text.trim());
-}
-
-/** 封闭的通用测量名词语法；任意汉字、括号或新前缀不能隐藏症状、条件和动作。 */
-function isQualitativeMeasurementBackground(text: string): boolean {
-  return /^(?:(?:检测|检验|检查|化验|测量))?(?:指标|数值|结果)(?:轻(?:度)?(?:偏)?[高低]|偏[高低]|异常|波动|变化)$/u.test(text);
-}
-
-/**
- * 裸数值本身不能推出高低。只重用原节点另一个独立说明中已有的完整范围和定性，
- * 且整个说明字段只能是这条测量描述；不能从条件句、并列句或复核新增说明中摘取授权。
- */
-function hasPriorIndependentMeasurementDescription(node: ClinicalNode, editedField: string, scope: string, background: string): boolean {
-  const description = `${scope}${background}`;
-  return visibleAssessmentTextFields(node).some(({ field, text }) => field !== editedField
-    && (field === 'why' || field === 'rationale')
-    && [description, `${description}。`, `对应${description}`, `对应${description}。`].includes(text.trim()));
-}
-
-function sameMedicationInstruction(node: ClinicalNode, before: { field: string; text: string }, after: { field: string; text: string }): boolean {
-  if (before.field !== after.field) return false;
-  if (before.text === after.text) return true;
-  const prior = singleResultMedicationReminder(before.text);
-  const current = singleResultMedicationReminder(after.text);
-  return prior !== null && current !== null && prior.lead === current.lead
-    && prior.instruction === current.instruction && isMeasurementValueBackground(prior.background)
-    && isQualitativeMeasurementBackground(current.background)
-    && hasPriorIndependentMeasurementDescription(node, before.field, current.scope, current.background);
-}
-
-function medicationInstructionChanged(before: ClinicalNode, after: ClinicalNode): boolean {
-  const prior = medicationInstructions(before);
-  const current = medicationInstructions(after);
-  if (current.some((instruction) => !prior.some((original) => sameMedicationInstruction(before, original, instruction)))) return true;
-  // 上述窄豁免不能顺带删除禁令、否定或完整字段；不能因删后不再命中动作识别而绕过。
-  const afterFields = medicationInstructions(after);
-  return prior.some((instruction) => (instruction.retainOnRemoval || hasNegatedMedicationReminder(instruction.text))
-    && !afterFields.some((field) => sameMedicationInstruction(before, instruction, field)));
 }
 
 function diagnosticStatusNarrowed(before: HealthClaim, after: HealthClaim): boolean {
@@ -691,7 +581,8 @@ export function inspectAssessmentReviewBoundary(
   rebuiltSystemStatusRestorations: readonly RebuiltSystemStatusRestoration[] = [],
   actionDependencyRebindings: readonly ActionDependencyRebinding[] = [],
   evidenceResolutions: readonly AssessmentEvidenceResolution[] = [],
-  evidenceResolutionTargetIds: readonly string[] = []
+  evidenceResolutionTargetIds: readonly string[] = [],
+  dateEvidence?: AssessmentDateEvidence
 ): AssessmentReviewBoundaryResult {
   const reasons = new Set<AssessmentReviewBoundaryReason>();
   const add = (condition: boolean, reason: AssessmentReviewBoundaryReason) => { if (condition) reasons.add(reason); };
@@ -711,6 +602,36 @@ export function inspectAssessmentReviewBoundary(
   if (beforeTarget.type !== afterTarget.type) return result();
   const before = beforeTarget.value;
   const after = afterTarget.value;
+  // 聚合节点原已引用的行动，其原有主张就是同一支持闭包。允许把该间接引用
+  // 写明，但不借全人的其他结论扩展范围；叶子仍须唯一、存活且通过自己的边界。
+  const existingAggregateClaims = 'actionIds' in before && 'actionIds' in after
+    ? after.claimIds.filter((id) => !before.claimIds.includes(id) && (() => {
+      const oldClaims = targets(original, id), newClaims = targets(reviewed, id);
+      if (oldClaims.length !== 1 || newClaims.length !== 1 || oldClaims[0]!.type !== 'claim'
+        || newClaims[0]!.type !== 'claim' || original.knowledgeSources.some((source) => source.id === id)
+        || reviewed.knowledgeSources.some((source) => source.id === id)) return false;
+      const claim = newClaims[0]!.value;
+      if ('systemId' in before && !claim.systemIds.includes(before.systemId)) return false;
+      if (!claim.evidenceIds.length || [...claim.evidenceIds, ...claim.counterEvidenceIds].some((ref) => {
+        const sources = evidenceCatalog.filter((source) => source.id === ref);
+        const source = sources.length === 1 ? sources[0] : undefined;
+        // 已接纳 observation 可由事实ID和原文位置定位，目录并不保证每个别名重复摘录。
+        return !source || source.knowledgeId !== null || !(source.kind === 'observation'
+          ? source.observationId && source.documentId && source.sourceSpanId
+          : ['source_span', 'clinical_finding', 'user_note'].includes(source.kind) && source.quote?.trim());
+      })) return false;
+      if (!inspectAssessmentReviewBoundary(original, reviewed, id, evidenceCatalog, referenceDate,
+        suppliedKnowledgeIds, rebuiltSystemStatusRestorations, actionDependencyRebindings,
+        evidenceResolutions, evidenceResolutionTargetIds, dateEvidence).preserved) return false;
+      return before.actionIds.filter((actionId) => after.actionIds.includes(actionId)).some((actionId) => {
+        const prior = targets(original, actionId), current = targets(reviewed, actionId);
+        return prior.length === 1 && current.length === 1 && prior[0]!.type === 'action' && current[0]!.type === 'action'
+          && prior[0]!.value.claimIds.includes(id) && current[0]!.value.claimIds.includes(id)
+          && inspectAssessmentReviewBoundary(original, reviewed, actionId, evidenceCatalog, referenceDate,
+            suppliedKnowledgeIds, rebuiltSystemStatusRestorations, actionDependencyRebindings,
+            evidenceResolutions, evidenceResolutionTargetIds, dateEvidence).preserved;
+      });
+    })()) : [];
   const evidenceResolution = validAssessmentEvidenceResolution(original, reviewed, targetId, evidenceCatalog, evidenceResolutions);
   add(evidenceResolutionTargetIds.includes(targetId) && !evidenceResolution, 'evidence_resolution_unproven');
   const supportPreserved = (oldIds: readonly string[], newIds: readonly string[]) =>
@@ -753,7 +674,9 @@ export function inspectAssessmentReviewBoundary(
       && stableHash(numericLiterals(before.text)) !== stableHash(numericLiterals(after.text));
     const sourceNonDateNumericChanged = stableHash(nonDateNumericLiterals(before.text))
       !== stableHash(nonDateNumericLiterals(after.text));
-    add(sourceNumericChanged && !sourceNonDateNumericChanged && !sourceFactDateErasurePreserved(before, after, evidenceCatalog), 'date_scope_or_precision_changed');
+    add(sourceNumericChanged && !sourceNonDateNumericChanged
+      && !sourceFactDateErasurePreserved(before, after, evidenceCatalog)
+      && !sourceFactDatedStatementRemovalPreserved(before, after, evidenceCatalog), 'date_scope_or_precision_changed');
     add(sourceNumericChanged && sourceNonDateNumericChanged, 'source_fact_numeric_changed');
   } else if ('firstStep' in before && 'firstStep' in after) {
     add(before.dedupeKey !== after.dedupeKey, 'identity_changed');
@@ -763,6 +686,15 @@ export function inspectAssessmentReviewBoundary(
     add(before.sourceInstructionObservationId !== after.sourceInstructionObservationId
       || (before.sourceInstructionObservationId !== undefined || after.sourceInstructionObservationId !== undefined)
         && before.firstStep !== after.firstStep, 'source_instruction_changed');
+    const oldPlan = before.healthImprovement;
+    const newPlan = after.healthImprovement;
+    add(Boolean(oldPlan) !== Boolean(newPlan), 'health_improvement_scope_changed');
+    if (oldPlan && newPlan) {
+      // P04 可撤去不合适的进阶，但不能换动作、删前提或提高优先级；需改路线交回 P03。
+      add(oldPlan.focusRank !== newPlan.focusRank || oldPlan.adjustment !== newPlan.adjustment
+        || newPlan.progression !== null && stableHash(oldPlan.progression) !== stableHash(newPlan.progression),
+      'health_improvement_scope_changed');
+    }
     const claimSupportExpanded = !isSubset(before.claimIds, after.claimIds);
     add(claimSupportExpanded && !actionDependencyRebindingPreserved(original, reviewed, before, after,
       evidenceCatalog, actionDependencyRebindings) || !supportPreserved(before.evidenceIds, after.evidenceIds), 'support_expanded');
@@ -775,12 +707,12 @@ export function inspectAssessmentReviewBoundary(
     add(!isSubset(before.knowledgeSourceIds, after.knowledgeSourceIds), 'knowledge_scope_expanded');
     const urgency = { routine: 0, soon: 1, urgent: 2, emergency: 3 };
     add(urgency[after.urgency] > urgency[before.urgency], 'urgency_increased');
-    add(hasNumericSupplementDose(after) && !hasNumericSupplementDose(before), 'supplement_dose_introduced');
   } else if ('question' in before && 'question' in after) {
     add(!isSubset(before.relatedClaimIds, after.relatedClaimIds) || !supportPreserved(before.evidenceIds, after.evidenceIds), 'support_expanded');
     add(after.relatedClaimIds.length + after.evidenceIds.length === 0, 'support_empty');
   } else if ('actionIds' in before && 'actionIds' in after) {
-    add(!isSubset(before.claimIds, after.claimIds) || !isSubset(before.actionIds, after.actionIds), 'support_expanded');
+    add(!isSubset([...before.claimIds, ...existingAggregateClaims], after.claimIds)
+      || !isSubset(before.actionIds, after.actionIds), 'support_expanded');
     add(after.claimIds.length + after.actionIds.length === 0, 'support_empty');
     if ('systemId' in before && 'systemId' in after) {
       add(before.systemId !== after.systemId, 'system_scope_changed');
@@ -798,12 +730,11 @@ export function inspectAssessmentReviewBoundary(
   const priorUrgency = Math.max(textUrgency(before), 'urgency' in before ? urgency[before.urgency] : 0,
     ...original.actions.filter((action) => retainedActionIds.includes(action.id)).map((action) => urgency[action.urgency]));
   add(textUrgency(after) > priorUrgency, 'urgency_increased');
-  add(medicationInstructionChanged(before, after), 'medication_instruction_changed');
   // 只补原有引用已明示的完整日期，不把反证数值借成支持结果，也不补医疗期限。
   const referenceIds = 'evidenceIds' in before ? [...before.evidenceIds,
     ...('counterEvidenceIds' in before ? before.counterEvidenceIds : [])]
     : 'actionIds' in before && 'actionIds' in after ? [
-      ...original.claims.filter((claim) => before.claimIds.includes(claim.id) && after.claimIds.includes(claim.id))
+      ...original.claims.filter((claim) => [...before.claimIds, ...existingAggregateClaims].includes(claim.id) && after.claimIds.includes(claim.id))
         .flatMap((claim) => [...claim.evidenceIds, ...claim.counterEvidenceIds]),
       ...original.actions.filter((action) => before.actionIds.includes(action.id) && after.actionIds.includes(action.id))
         .flatMap((action) => action.evidenceIds)
@@ -818,7 +749,7 @@ export function inspectAssessmentReviewBoundary(
       return [exact, `date:year:${year}`, ...(month ? [`date:month:${year}-${month}`] : [])];
     }));
   // 完整节点hash、同次来源及逐字字段形状均已锁定时，栏目原话中的方法编号不是新增测量值。
-  // 仅从这两次数值比较排除该字段的变化；正文、来源事实和用药操作仍走原门禁。
+  // 仅从这两次数值比较排除该字段的变化；正文、来源事实和实际行动仍受范围约束。
   const afterForNumericComparison = evidenceResolution?.preservesSourceUncertainty
     && 'materialUncertainty' in before && 'materialUncertainty' in after
     ? { ...after, materialUncertainty: before.materialUncertainty } : after;
@@ -833,7 +764,9 @@ export function inspectAssessmentReviewBoundary(
     }
     return projected;
   };
-  const numericFactAdded = !isSubset([...numericFacts(maskContextQuotes(before)), ...sourceNumbers], numericFacts(maskContextQuotes(afterForNumericComparison)));
+  const explanationDates = actionExplanationDates(before, after, evidenceCatalog, referenceDate, original.personId, dateEvidence);
+  const numericFactAdded = !isSubset([...numericFacts(maskContextQuotes(before), false, explanationDates), ...sourceNumbers],
+    numericFacts(maskContextQuotes(afterForNumericComparison), false, explanationDates));
   const nonDateNumericFactAdded = !isSubset(numericFacts(maskContextQuotes(before), true), numericFacts(maskContextQuotes(afterForNumericComparison), true));
   add(numericFactAdded && !nonDateNumericFactAdded, 'date_scope_or_precision_changed');
   add(numericFactAdded && nonDateNumericFactAdded, 'numeric_fact_added');
@@ -860,7 +793,7 @@ export function inspectAssessmentReviewBoundary(
   // 只能从保留下来的原关联主张取得既有方向，已撤除的主张不能继续替正文背书。
   const relatedIds = (node: ClinicalNode): string[] => 'claimIds' in node ? node.claimIds
     : 'relatedClaimIds' in node ? node.relatedClaimIds : [];
-  const retainedClaims = relatedIds(before).filter((id) => relatedIds(after).includes(id));
+  const retainedClaims = [...relatedIds(before), ...existingAggregateClaims].filter((id) => relatedIds(after).includes(id));
   for (const claim of original.claims.filter((node) => retainedClaims.includes(node.id)
     && node.kind === 'diagnostic_assessment' && node.diagnosticStatus !== null)) {
     priorDirections.push(...assertions(claim).map((assertion) => ({ ...assertion,

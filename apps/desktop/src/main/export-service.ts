@@ -66,6 +66,7 @@ export interface MemberSummaryData {
     timing: string | null;
     reviewPlan: string | null;
     caution: string | null;
+    healthImprovement?: MemberAssessmentSnapshotV3['actions'][number]['healthImprovement'];
     kind: MemberAssessmentSnapshotV3['actions'][number]['kind'];
   }>;
   lifestyleGuidance: Array<{
@@ -206,6 +207,7 @@ export function buildMemberSummaryData(
       timing: action.timing,
       reviewPlan: action.reviewPlan,
       caution: action.caution,
+      ...(action.healthImprovement ? { healthImprovement: action.healthImprovement } : {}),
       kind: action.kind
     })) ?? [],
     // V3 发布后不再把旧派生建议混入同一份导出；已采纳行动仍从 actionItems 单独列出。
@@ -264,7 +266,11 @@ export function renderMemberSummaryHtml(summary: MemberSummaryData): string {
   }).join('');
   const notes = summary.userReportedNotes.map((item) => `<article><span class="pill blue">${escapeHtml(noteLabels[item.kind] ?? item.kind)} · 本人补充</span><h3>${escapeHtml(item.date ?? '日期未知')}</h3><p>${escapeHtml(item.text)}</p></article>`).join('');
   const actions = summary.actionItems.map((item) => `<li><strong>${escapeHtml(item.title)}</strong><span>${escapeHtml(actionOriginLabels[item.origin] ?? '已保存的安排')} · ${escapeHtml(actionStatusLabels[item.status] ?? '未注明进度')} · ${escapeHtml(item.dueDate ?? item.dueText ?? '无固定日期')}</span><p>${escapeHtml(item.detail)}</p></li>`).join('');
-  const suggestedActions = summary.suggestedActions.map((item) => `<li><strong>${escapeHtml(item.title)}</strong><p>${escapeHtml(item.why)}</p><p>第一步：${escapeHtml(item.firstStep)}</p>${item.timing ? `<p>何时：${escapeHtml(item.timing)}</p>` : ''}${item.reviewPlan ? `<p>回看：${escapeHtml(item.reviewPlan)}</p>` : ''}${item.caution ? `<p>注意：${escapeHtml(item.caution)}</p>` : ''}</li>`).join('');
+  const suggestedActions = summary.suggestedActions.map((item) => {
+    const plan = item.healthImprovement;
+    const route = plan ? `<p>这阶段目标：${escapeHtml(plan.goal)}</p><p>当前基础：${escapeHtml(plan.startingPoint)}</p><p>优先原因：${escapeHtml(plan.priorityReason)}</p>${plan.progression ? `<p>进阶条件：${escapeHtml(plan.progression.when)}</p><p>下一步：${escapeHtml(plan.progression.change)}</p>` : ''}<p>如何调整：${escapeHtml(plan.adjustment)}</p><p>观察变化：${plan.reviewSignals.map(escapeHtml).join('；')}</p>` : '';
+    return `<li><strong>${escapeHtml(item.title)}</strong><p>${escapeHtml(item.why)}</p>${route}<p>第一步：${escapeHtml(item.firstStep)}</p>${item.timing ? `<p>何时：${escapeHtml(item.timing)}</p>` : ''}${item.reviewPlan ? `<p>回看：${escapeHtml(item.reviewPlan)}</p>` : ''}${item.caution ? `<p>注意：${escapeHtml(item.caution)}</p>` : ''}</li>`;
+  }).join('');
   const guidance = summary.lifestyleGuidance.map((item) => `<li><strong>${escapeHtml(item.title)}</strong><p>${escapeHtml(item.detail)}</p>${item.consultProfessional ? '<span>建议与专业人员确认</span>' : ''}</li>`).join('');
   const sources = summary.sourceDocuments.map((item) => `<li>${escapeHtml(item.displayName)} <span>${escapeHtml(item.format)} · ${escapeHtml(documentStatusLabels[item.status] ?? '未注明状态')}</span></li>`).join('');
   const warnings = summary.warnings.map((warning) => `<li>${escapeHtml(warning)}</li>`).join('');

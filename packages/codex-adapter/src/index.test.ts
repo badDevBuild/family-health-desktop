@@ -16,6 +16,20 @@ function createHarness() {
 }
 
 describe('Codex RPC framing', () => {
+  it('小帧后同chunk的超长尾帧及时关闭，关闭后忽略迟到数据', async () => {
+    const toServer = new PassThrough(), fromServer = new PassThrough();
+    let terminated = 0;
+    const client = new CodexRpcClient({ input: toServer, output: fromServer, terminate: () => { terminated += 1; } }, { maxFrameBytes: 64 });
+    const closed: Error[] = [], messages: unknown[] = [];
+    client.on('closed', error => closed.push(error));
+    client.on('notification', event => messages.push(event));
+    fromServer.write('{"method":"small"}\n' + 'x'.repeat(65));
+    fromServer.write('{"method":"late"}\n');
+    expect(closed.map(error => error.message)).toEqual(['CODEX_RPC_FRAME_TOO_LARGE']);
+    expect(terminated).toBe(1);
+    expect(messages).toHaveLength(1);
+    await expect(client.request('thread/read', {})).rejects.toThrow('CODEX_RPC_CLOSED');
+  });
   it('正式initialize允许推理摘要活动信号，但继续禁收原始推理正文', async () => {
     const harness = createHarness(); const pending = harness.client.initialize();
     const request = JSON.parse((harness.toServer.read()?.toString() ?? '').trim());

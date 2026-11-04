@@ -83,7 +83,7 @@ describe('本地语义问题仅转交一次P04', () => {
     expect(assessmentLimitationConsistencyTargets(value)).toContain(value.claims[0]!.id);
   });
 
-  it('历史药物原记录的否定免责声明不阻断来源语义复核，肯定改药仍不可豁免', () => {
+  it('历史药物原记录的否定免责声明不阻断来源语义复核，用药措辞不触发专门拦截', () => {
     const value = candidate();
     value.claims = [];
     const quote = '合成药甲 1片 口服 每日一次';
@@ -102,10 +102,10 @@ describe('本地语义问题仅转交一次P04', () => {
 
     value.actions[0]!.caution = '不表示今天应开始、续用或停用，但现在请停用合成药甲。';
     const directIssues = validateAssessmentCandidate(value, input).issues;
-    expect(directIssues).toContain('direct_medication_change:action:synthetic:plan');
-    expect(partitionAssessmentReviewIssues(value, directIssues, catalog).localIssues).toEqual(directIssues);
+    expect(directIssues).not.toContain('direct_medication_change:action:synthetic:plan');
+    expect(partitionAssessmentReviewIssues(value, directIssues, catalog).localIssues).toEqual([]);
     expect(filterAssessmentReviewIssues(value, directIssues, receipt(value, value.actions[0]!.id), catalog))
-      .toEqual(directIssues);
+      .toEqual([]);
   });
 
   it('有唯一可定位个人原文的常规个性化习惯必须经完整 P04 才能使用关联主张依据', () => {
@@ -147,11 +147,11 @@ describe('本地语义问题仅转交一次P04', () => {
       .toEqual(issues);
   });
 
-  it('记录用途可以送 P04，新增复查和无剂量补充剂仍不能借关联主张放行', () => {
+  it('记录用途可以送 P04，新增复查仍不能借关联主张放行', () => {
     const issues = ['action_personal_evidence_required:action:synthetic:general'];
     const routine = claimSupportedHabit({ why: '记录目前习惯供下次就诊了解，不据此确定病因。' });
     expect(partitionAssessmentReviewIssues(routine, issues, [source()]).targetIds).toEqual([routine.actions[0]!.id]);
-    for (const firstStep of ['三个月后复查肝功能。', '每天服用鱼油。']) {
+    for (const firstStep of ['三个月后复查肝功能。']) {
       const medical = claimSupportedHabit({ firstStep });
       expect(partitionAssessmentReviewIssues(medical, issues, [source()]).localIssues).toEqual(issues);
     }
@@ -181,8 +181,6 @@ describe('本地语义问题仅转交一次P04', () => {
     ['预约门诊', { firstStep: '下周预约门诊检查。' }], ['复查检查', { firstStep: '三个月后复查肝功能。' }],
     ['注意栏复查检查', { caution: '三个月后复查肝功能。' }],
     ['注意栏定期就诊', { caution: '如有不适，每周就医。' }],
-    ['直接改药', { firstStep: '请开始服用阿托伐他汀。' }],
-    ['数字补充剂', { firstStep: '每天服用维生素D 1000 IU。' }],
     ['高后果断言', { why: '目前高度怀疑肺癌。' }]
   ] as Array<[string, Partial<HealthAction>]>)('%s不能借关联主张走常规习惯豁免', (_label, overrides) => {
     const value = claimSupportedHabit(overrides);
@@ -357,11 +355,11 @@ describe('本地语义问题仅转交一次P04', () => {
     expect(partitionAssessmentReviewIssues(value, [issues[2]!], [source()]).localIssues).toEqual([issues[2]]);
   });
 
-  it('否定补充剂建议可交语义审查，但未取得通过凭据时原本地问题仍未通过', () => {
+  it('补充剂措辞不触发专门问题；独立传入的来源问题仍须真实通过凭据', () => {
     const value = generalCandidate();
     const input = { personId: value.personId, inputSignature: value.inputSignature, mode: value.mode,
       requestedSystemIds: [], evidenceCatalog: [], trendIds: [], catalogKnowledgeIds: [], criteriaSets: [] };
-    expect(validateAssessmentCandidate(value, input).issues).toEqual(generalIssues);
+    expect(validateAssessmentCandidate(value, input).issues).toEqual([]);
     expect(partitionAssessmentReviewIssues(value, generalIssues)).toEqual({
       localIssues: [], semanticIssues: generalIssues, targetIds: ['action:synthetic:general'] });
     expect(filterAssessmentReviewIssues(value, generalIssues, new Map())).toEqual(generalIssues);
@@ -375,8 +373,6 @@ describe('本地语义问题仅转交一次P04', () => {
     ['关联主张', { claimIds: ['claim:synthetic:result'] }], ['个人引用', { evidenceIds: ['synthetic-source'] }],
     ['知识引用', { knowledgeSourceIds: ['synthetic-knowledge'] }], ['指南期限', { timingBasis: 'guideline' }],
     ['绑定编号', { sourceInstructionObservationId: 'synthetic-observation' }],
-    ['直接改药', { firstStep: '请开始服用阿托伐他汀。' }],
-    ['数字剂量', { firstStep: '每天服用维生素D 1000 IU。' }],
     ['高后果断言', { why: '目前可能有肺癌。' }]
   ] as Array<[string, Partial<HealthAction>]>)('%s不能按一般生活意图转交', (_label, overrides) => {
     const value = generalCandidate(overrides);

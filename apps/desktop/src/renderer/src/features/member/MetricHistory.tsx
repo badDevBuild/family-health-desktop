@@ -48,7 +48,8 @@ export function MetricHistory({ series, onBack, onOpenEvidence }: {
     {limitations.length > 0 && <details className="analysis-boundaries"><summary>理解这些变化时需注意</summary>{limitations.map((text) => <p key={text}>{text}</p>)}</details>}
     <h3>全部历史记录</h3>
     <p className="muted-copy">优先按检查日期排列；单项日期未明确时，按有依据的报告日期记录并标注。历史对照使用自己的日期，仍未对应的保留说明。</p>
-    <div className="metric-history-table" role="table" aria-label={`${series[0]!.name}历史记录`}>
+    <p className="metric-history-scroll-hint">左右滑动表格，查看报告标记和原始依据。</p>
+    <div className="metric-history-table" role="table" tabIndex={0} aria-label={`${series[0]!.name}历史记录`}>
       <div role="row" className="metric-history-table__head"><span role="columnheader">日期与报告时间</span><span role="columnheader">结果</span><span role="columnheader">报告标记</span><span role="columnheader">原始依据</span></div>
       {rows.map((point) => {
         const sources = point.evidenceSources?.length ? point.evidenceSources : [point.evidence];

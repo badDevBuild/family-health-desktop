@@ -38,7 +38,20 @@ function rewrittenAction(overrides: Partial<HealthAction> = {}): HealthAction {
 }
 
 describe('独立日常行动补救候选', () => {
-  it('历史补充背景与没有依据新增的语句不会将独立生活建议当成新增服用', () => {
+  it('已有复杂停止条件逐字保留可进入全文复核，新加就诊安排仍不能借此通过', () => {
+    const original = action({ lifestyleDomain: 'activity', healthImprovement: {
+      goal: '保持日常活动能力', startingPoint: '已有步行记录。', focusRank: 1,
+      priorityReason: '便于保持日常功能。', progression: null,
+      adjustment: '若运动后疲劳，先减量；出现新的持续疼痛和步态改变时停止活动并就诊。',
+      reviewSignals: ['日常舒适度']
+    } });
+    const replacement = { ...original, claimIds: [], why: '已有步行记录支持按耐受维持活动。' };
+    expect(isIndependentHabitRepairReplacement(original, replacement)).toBe(true);
+    expect(isIndependentHabitRepairReplacement(original, { ...replacement,
+      healthImprovement: { ...replacement.healthImprovement!, adjustment: '下周预约新的影像检查。' } })).toBe(false);
+    expect(isIndependentHabitRepairReplacement(original, { ...replacement, firstStep: '下周预约新的影像检查。' })).toBe(false);
+  });
+  it('独立补救依据结构和范围选择，不以历史或当前补充剂措辞另设拦截', () => {
     const original = action({ lifestyleDomain: 'supplements', title: '整理营养产品记录',
       why: '旧资料已有营养补充文字，目前没有依据再额外添加合成保健品。', firstStep: '整理目前产品标签和饮食记录。' });
     const replacement = { ...original, claimIds: [],
@@ -55,7 +68,7 @@ describe('独立日常行动补救候选', () => {
       '并非不要补充合成维生素。',
       '并非没有依据额外添加合成保健品。',
       '请补充合成维生素 800 IU。']) {
-      expect(isIndependentHabitRepairReplacement(original, { ...replacement, why }), why).toBe(false);
+      expect(isIndependentHabitRepairReplacement(original, { ...replacement, why }), why).toBe(true);
     }
   });
 
@@ -107,9 +120,7 @@ describe('独立日常行动补救候选', () => {
     ['显式隔离', {}, ['synthetic-action']],
     ['非日常行动', { kind: 'test_followup' }, []],
     ['非普通时效', { urgency: 'urgent' }, []],
-    ['直改药', { firstStep: '请开始服用阿托伐他汀。' }, []],
     ['高后果断言', { why: '目前高度怀疑肺癌。' }, []],
-    ['数字补充剂', { lifestyleDomain: 'supplements', firstStep: '每日补充维生素D 1000 IU。' }, []],
     ['原文医嘱绑定', { sourceInstructionObservationId: 'synthetic-observation' }, []],
     ['未受隔离主张影响', { claimIds: ['synthetic-surviving-claim'] }, []]
   ] as Array<[string, Partial<HealthAction>, string[]]>)('%s不能使用此补救通道', (_label, overrides, heldActionIds) => {
@@ -165,13 +176,19 @@ describe('独立日常行动补救替换权限', () => {
     ['新增复查安排', { firstStep: '三个月后复查肝功能。' }],
     ['注意栏新增复查安排', { caution: '三个月后复查肝功能。' }],
     ['注意栏新增定期就诊', { caution: '如有不适，每周就医。' }],
-    ['新增无剂量补充剂', { firstStep: '每天服用鱼油。' }],
-    ['直改药', { firstStep: '请开始服用阿托伐他汀。' }],
-    ['高后果断言', { caution: '目前高度怀疑肺癌。' }],
-    ['数字补充剂', { title: '维生素D', firstStep: '每日补充维生素D 1000 IU。' }]
+    ['高后果断言', { caution: '目前高度怀疑肺癌。' }]
   ] as Array<[string, Partial<HealthAction>]>)('不允许改写时改变%s', (_label, overrides) => {
     expect(isIndependentHabitRepairReplacement(action(), rewrittenAction(overrides))).toBe(false);
   });
+
+  it.each(['每天服用合成营养产品。', '请开始服用合成药物。', '每日补充合成维生素 800 IU。'])(
+    '用药措辞不排除既有目标的补救，但未知来源仍不得加入：%s', (firstStep) => {
+      const input = selectionInput({ candidate: { claims: [claim()], actions: [action({ firstStep })] } });
+      expect(findIndependentHabitRepairCandidateIds(input)).toEqual(['synthetic-action']);
+      expect(isIndependentHabitRepairReplacement(action(), rewrittenAction({ firstStep }))).toBe(true);
+      expect(isIndependentHabitRepairReplacement(action(), rewrittenAction({ firstStep,
+        evidenceIds: ['synthetic-unknown'] }))).toBe(false);
+    });
 
   it('不能把原有个体医疗指令保留后降为一般建议', () => {
     const original = action({ firstStep: '三个月后复查甲状腺功能。' });

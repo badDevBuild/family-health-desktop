@@ -9,7 +9,7 @@ import { directOriginalFieldsProvenDistinct, directOriginalHeadingAdditionProves
   diagnoseDirectOriginalObservationCandidate, evaluateDirectOriginalObservationCandidate, isDirectOriginalHeadingReferenceValid,
   projectDirectOriginalCandidateFields, projectDirectOriginalMetadataFields, normalizedDirectOriginalAbnormalFlag,
   isVerifiedDirectOriginalSourceBinding,
-  resolveDirectOriginalSourceBinding, resolveDirectOriginalWholeExcerptQuote, sameDirectOriginalField,
+  resolveDirectOriginalSourceBinding, resolveDirectOriginalWholeExcerptQuote, resolveDirectOriginalBackgroundQuote, sameDirectOriginalField,
   validateDirectOriginalExtraction } from './direct-original-validation.js';
 import { candidateToReconciliationFact, createDirectOriginalSourceRefinementProof, reconcileReportFact } from './report-reconciliation.js';
 
@@ -969,6 +969,15 @@ describe('原件模型识别的技术门禁，不再用 OCR 文本裁定报告',
     expect(resolveDirectOriginalWholeExcerptQuote(f.manifest, f.page.documentId, f.page.id)).toBeNull();
     expect(resolveDirectOriginalWholeExcerptQuote(f.manifest, f.page.documentId, f.identity.id)).toBeNull();
     expect(resolveDirectOriginalWholeExcerptQuote(f.manifest, 'other-document', f.finding.id)).toBeNull();
+  });
+
+  it('身份背景单独提供原话，不扩大临床来源角色，错误原件谱系仍拒绝', () => {
+    const f = fixture(); f.identity.quote = '年龄：42岁';
+    expect(resolveDirectOriginalBackgroundQuote(f.manifest, f.page.documentId, f.identity.id)).toBe('年龄：42岁');
+    expect(resolveDirectOriginalWholeExcerptQuote(f.manifest, f.page.documentId, f.identity.id)).toBeNull();
+    expect(resolveDirectOriginalBackgroundQuote(f.manifest, f.page.documentId, f.finding.id)).toBeNull();
+    f.identity.modelEvidence!.originalSha256 = 'b'.repeat(64);
+    expect(resolveDirectOriginalBackgroundQuote(f.manifest, f.page.documentId, f.identity.id)).toBeNull();
   });
 
   it.each(['uncertain', 'partial', 'unreadable', 'missing-parent', 'hash', 'object', 'foreign-source-document',

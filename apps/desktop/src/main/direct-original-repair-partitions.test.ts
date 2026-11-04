@@ -29,6 +29,17 @@ function fixture() {
 }
 
 describe('完整原件P03依赖安全分包', () => {
+  it('按页修复保留跨页只读条件；可变共享来源仍作为完整一组处理', () => {
+    const f = fixture();
+    const options = { ...f, maxBytes: 1_000_000, separatePages: true,
+      buildPrompt: (packet: ReturnType<typeof sliceDirectOriginalRepairPartition>) => JSON.stringify(packet) };
+    const packets = planDirectOriginalRepairPartitions(options);
+    expect(packets).toHaveLength(3);
+    expect(packets.flatMap(packet => packet.targets)).toEqual(f.request.targets);
+    expect(packets[2]!.context.referencedExcerpts.map(item => item.localKey)).toContain('date');
+    f.request.targets.push({ targetId: 'date', nodeType: 'excerpt' });
+    expect(planDirectOriginalRepairPartitions(options)).toHaveLength(1);
+  });
   it('补漏清单尚无候选的摘录也在只读闭包内，不因此授予片段改写权限', () => {
     const f = fixture();
     f.reading.sourceExcerpts.push({ localKey: 'missing-result', pageSourceSpanId: 'p1',

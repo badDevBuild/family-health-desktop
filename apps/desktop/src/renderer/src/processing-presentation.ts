@@ -21,13 +21,21 @@ function inboxStatusPresentation(status: InboxItem['status']): ProcessingPresent
 /** 身份问题和读取结果问题分开呈现，不沿用旧版对 needs_review 的统一归属提示。 */
 export function reportProcessingPresentation(item: InboxItem, reviews: ReviewIssue[]): ReportProcessingPresentation {
   const status = inboxStatusPresentation(item.status);
+  const openReviews = reviews.filter((review) => review.documentId === item.id && review.resolutionStatus === 'open');
+  // 结束读取只说明本次流程已落定，已保存部分结果不能掩盖仍开放的内容缺口。
+  if (item.status === 'completed' && openReviews.some((review) =>
+    ['field_conflict', 'coverage_gap', 'overwrite_protected', 'person_conflict'].includes(review.kind))) {
+    return { label: item.acceptedFactCount === 0 ? '暂无可用结果' : '部分内容未纳入', tone: 'info',
+      issue: item.issue ?? (item.acceptedFactCount === 0
+        ? '暂未获得可靠的检查结果；原件已保存。'
+        : '可用结果已保存；仍有内容未纳入，可查看具体说明。') };
+  }
   if (item.status !== 'needs_review') {
     if (item.status === 'completed' && item.acceptedFactCount === 0) {
       return { label: '已读完，暂无可用结果', tone: 'info', issue: item.issue };
     }
     return { ...status, issue: item.issue };
   }
-  const openReviews = reviews.filter((review) => review.documentId === item.id && review.resolutionStatus === 'open');
   if (isUserAssignedIdentityRepairDocument(item, openReviews)) {
     return { label: '可按已选成员重新整理', tone: 'info',
       issue: '上传时已指定成员；旧版姓名校验曾阻止整理，原件和已有结果保留，可按当前归属重新读取。' };
@@ -91,7 +99,9 @@ export function jobProcessingPresentation(job: JobSummary): ProcessingPresentati
     case 'completed_with_issues': {
       switch (job.assessmentOutcome?.status) {
         case 'published':
-        case 'reused_current': return { label: '健康看板已更新', tone: 'success' };
+        case 'reused_current': return job.status === 'completed_with_issues'
+          ? { label: '看板已更新，部分内容未纳入', tone: 'info' }
+          : { label: '健康看板已更新', tone: 'success' };
         case 'rejected': return { label: '综合解读未更新', tone: 'info' };
         case 'skipped_no_data': return { label: '暂无可用于综合解读的资料', tone: 'info' };
         default: return job.status === 'succeeded'

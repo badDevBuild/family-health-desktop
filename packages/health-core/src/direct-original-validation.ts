@@ -44,7 +44,11 @@ interface DirectOriginalGroundedSlot {
   column: GroundedSlotRange[];
   axes: Array<{ kind: string; ranges: GroundedSlotRange[] }>;
   component: { kind: 'quantitative' | 'qualitative' | 'narrative'; ranges: GroundedSlotRange[] } | null;
+  rowPosition?: GroundedSlotRange;
 }
+// 派生位置只用于本次重证；旧来源指纹保持不变，不能仅靠保存的 JSON 取得证明。
+const groundedSlotLines = new WeakMap<DirectOriginalGroundedSlot, GroundedSlotRange | null>();
+const groundedSlotContexts = new WeakMap<DirectOriginalGroundedSlot, string[]>();
 interface DirectOriginalConditionProof {
   sourceSpanId: string;
   quote: string;
@@ -171,6 +175,18 @@ function trustedExcerpt(span: SourceSpan | undefined, manifest: SourceManifest):
 /** quote=null只表示精确指向的整段模型摘录；不能从别处正文、标题或候选值补造出处。 */
 export function resolveDirectOriginalWholeExcerptQuote(manifest: SourceManifest, documentId: string,
   sourceSpanId: string): string | null {
+  return resolveTrustedOriginalExcerpt(manifest, documentId, sourceSpanId,
+    ['finding', 'instruction', 'context', 'date', 'heading']);
+}
+
+/** 身份页眉只供综合理解个人背景，不扩大医疗事实的来源角色许可。 */
+export function resolveDirectOriginalBackgroundQuote(manifest: SourceManifest, documentId: string,
+  sourceSpanId: string): string | null {
+  return resolveTrustedOriginalExcerpt(manifest, documentId, sourceSpanId, ['identity', 'context', 'heading']);
+}
+
+function resolveTrustedOriginalExcerpt(manifest: SourceManifest, documentId: string,
+  sourceSpanId: string, allowedRoles: readonly string[]): string | null {
   if (!documentId.trim() || !sourceSpanId.trim() || !sourceManifestSchema.safeParse(manifest).success
     || manifest.spans.some((span) => span.documentId !== documentId)) return null;
   const sources = manifest.spans.filter((span) => span.id === sourceSpanId);
@@ -178,7 +194,7 @@ export function resolveDirectOriginalWholeExcerptQuote(manifest: SourceManifest,
   const span = sources[0]!;
   if (!trustedExcerpt(span, manifest) || span.documentId !== documentId || span.visualEvidence
     || span.readability !== 'clear' || span.modelEvidence!.clarity !== 'clear'
-    || !['finding', 'instruction', 'context', 'date', 'heading'].includes(span.modelEvidence!.role)
+    || !allowedRoles.includes(span.modelEvidence!.role)
     || [span.modelEvidence!.modelId, span.modelEvidence!.threadId, span.modelEvidence!.turnId].some((value) => !value.trim())) return null;
   const parents = manifest.spans.filter((item) => item.id === span.modelEvidence!.parentSourceSpanId);
   if (parents.length !== 1) return null;
@@ -354,6 +370,7 @@ export interface DirectOriginalAcceptanceOptions {
   personConsistent: boolean;
   overwritesUserLockedValue: boolean;
   reportMetadata?: ReportMetadataCandidate | null;
+  semanticPolicy?: 'legacy' | 'model';
 }
 
 /** 仅把异常标志的明确协议别写投影为枚举；不解释正负号、强弱等级或任何结果值。 */
@@ -390,8 +407,9 @@ export function evaluateDirectOriginalObservationCandidate(
   const errors = [...evidenceProblems(candidate.evidence, manifest),
     ...evidenceProblems(candidate.sourceBinding?.findingEvidence ?? [], manifest, ['finding', 'instruction']),
     ...evidenceProblems(findings, manifest, ['finding', 'instruction']),
-    ...headingEvidenceProblems(candidate, candidate.sourceBinding?.headingEvidence ?? [], manifest)];
-  if (candidate.sourceBinding?.structuredSlot && !resolveGroundedSlot(candidate, manifest)) {
+    ...(options.semanticPolicy === 'model' ? evidenceProblems(candidate.sourceBinding?.headingEvidence ?? [], manifest)
+      : headingEvidenceProblems(candidate, candidate.sourceBinding?.headingEvidence ?? [], manifest))];
+  if (options.semanticPolicy !== 'model' && candidate.sourceBinding?.structuredSlot && !resolveGroundedSlot(candidate, manifest)) {
     errors.push('direct_original_structured_slot_invalid');
   }
   for (const condition of candidate.clinicalContext?.conditions ?? []) {
@@ -403,7 +421,7 @@ export function evaluateDirectOriginalObservationCandidate(
   if (normalizedDirectOriginalAbnormalFlag(candidate.reportedAbnormalFlag) === undefined) {
     errors.push('direct_original_abnormal_representation_conflict');
   }
-  if (candidate.clinicalDate !== null) {
+  if (options.semanticPolicy !== 'model' && candidate.clinicalDate !== null) {
     const dates = options.reportMetadata?.times.filter((time) => time.value === candidate.clinicalDate
       && time.precision === 'day' && clinicalRoles.has(time.role)) ?? [];
     if (!dates.some((time) => directOriginalTimeEvidenceProblems(time, manifest, manifest.spans[0]?.documentId ?? '').length === 0
@@ -565,6 +583,30 @@ export function diagnoseDirectOriginalObservationCandidate(
     addReference(ref, `clinicalContext.conditions[${index}]`, conditionSourceRoles));
   const structuredSlot = candidate.sourceBinding?.structuredSlot;
   if (structuredSlot) {
+    // 独立检查可同时成立的分量约束，避免唯一一次修复只看见首个角色错误。
+    const component = structuredSlot.component;
+    if (component) {
+      component.evidence.forEach((ref, index) => addReference(ref,
+        `sourceBinding.structuredSlot.component.evidence[${index}]`, ['finding', 'instruction']));
+      const expectedKind = { quantitative: 'numeric', qualitative: 'qualitative', narrative: 'text' } as const;
+      if (expectedKind[component.kind] !== candidate.value.kind) diagnostics.push({ targetId: candidate.localKey,
+        reasonCode: 'direct_original_structured_slot_invalid', fieldPath: 'sourceBinding.structuredSlot.component.kind',
+        constraint: '分量类别须与value.kind对应：quantitative=numeric、qualitative=qualitative、narrative=text；文字时长不能声明为数值分量。' });
+      for (const [index, ref] of component.evidence.entries()) {
+        const span = manifest.spans.find(item => item.id === ref.sourceSpanId);
+        if (!span?.quote) continue;
+        const part = uniqueReferenceRange(span.quote, ref.quote);
+        if (!part) continue;
+        const overlaps = structuredSlot.rowEvidence.some(row => {
+          if (row.sourceSpanId !== ref.sourceSpanId) return false;
+          const range = uniqueReferenceRange(span.quote!, row.quote);
+          return range && range.start < part.end && part.start < range.end;
+        });
+        if (overlaps) diagnostics.push({ targetId: candidate.localKey, reasonCode: 'direct_original_structured_slot_invalid',
+          fieldPath: `sourceBinding.structuredSlot.component.evidence[${index}]`, sourceSpanId: ref.sourceSpanId,
+          constraint: '本分量与行标签在同一原句中重叠；rowEvidence只保留真实标签，component只保留独立结果，不能用整行同时担任两者。' });
+      }
+    }
     // 同一个解析器给出失败锚点和真实角色约束，避免修复提示与接纳门禁各说一套。
     if (reasons.has('direct_original_structured_slot_invalid')) resolveGroundedSlot(candidate, manifest, diagnostics);
   }
@@ -604,7 +646,8 @@ export function diagnoseDirectOriginalObservationCandidate(
 
 /** 报告级技术门禁：检查完整页覆盖、来源及日期角色；不将局部候选问题升级为全报告失败。 */
 export function validateDirectOriginalExtraction(extraction: ExtractionResult, manifest: SourceManifest,
-  options: { subjectPolicy?: 'require_source_identity' | 'user_assigned'; allowedPrimarySourceSpanIds?: string[] } = {}): string[] {
+  options: { subjectPolicy?: 'require_source_identity' | 'user_assigned'; allowedPrimarySourceSpanIds?: string[];
+    semanticPolicy?: 'legacy' | 'model' } = {}): string[] {
   if (!extractionResultSchema.safeParse(extraction).success || !sourceManifestSchema.safeParse(manifest).success) {
     return ['direct_original_structure_invalid'];
   }
@@ -639,8 +682,10 @@ export function validateDirectOriginalExtraction(extraction: ExtractionResult, m
     const fields = [metadata.reportKind, metadata.title, metadata.organization, metadata.campus, metadata.department, metadata.reportNumber,
       metadata.encounterIdentifier, ...(metadata.sampleIdentifiers ?? []), ...metadata.examItems].filter((field) => field != null);
     for (const field of fields) errors.push(...evidenceProblems(field.evidence, manifest));
-    for (const time of metadata.times) errors.push(...directOriginalTimeEvidenceProblems(time, manifest, extraction.documentId));
-    errors.push(...primaryClinicalTimeProblems(metadata, manifest, extraction.documentId));
+    for (const time of metadata.times) errors.push(...(options.semanticPolicy === 'model'
+      ? [...evidenceProblems(time.evidence, manifest), ...(time.evidence.length ? [] : ['direct_original_date_reference_required'])]
+      : directOriginalTimeEvidenceProblems(time, manifest, extraction.documentId)));
+    if (options.semanticPolicy !== 'model') errors.push(...primaryClinicalTimeProblems(metadata, manifest, extraction.documentId));
   }
   if (new Set(extraction.candidates.map((candidate) => candidate.localKey)).size !== extraction.candidates.length) {
     errors.push('direct_original_candidate_key_duplicate');
@@ -696,6 +741,24 @@ function resolveGroundedSlot(candidate: ObservationCandidate, manifest: SourceMa
   if (!contextRange) return fail(contextPath,
     `共同上下文存在 ${referenceRanges(contextSpan.quote!, contextRef.quote ?? '').length} 个连续位置；请补全能区分章节或重复表格的原文上下文，不能选择第一个位置。`, contextRef, contextRoles);
   const frame = compact(contextSpan.quote!.slice(contextRange.start, contextRange.end));
+  const rawFrame = contextSpan.quote!.slice(contextRange.start, contextRange.end);
+  const lineRange = (start: number, end: number): GroundedSlotRange | null => {
+    const ranges = referenceRanges(rawFrame, rawFrame.slice(start, end)).filter(range =>
+      range.start >= start && range.end <= end);
+    return ranges.length === 1 ? { start: ranges[0]!.compactStart, end: ranges[0]!.compactEnd } : null;
+  };
+  let rowPosition: GroundedSlotRange | undefined;
+  if (slot.rowPosition) {
+    const { before, row, after } = slot.rowPosition;
+    if (before + row + after !== rawFrame || /[\r\n]/u.test(row)
+      || before && !/[\r\n]$/u.test(before) || after && !/^[\r\n]/u.test(after)) {
+      return fail(`${prefix}.rowPosition`, '行位置必须逐字分割完整原文，row 是完整单行；保留空行，不能填写行号或拼接不同位置。');
+    }
+    // 必须用完整文本的offset映射；分别trim前缀会丢掉行间空白，造成位置偏一。
+    const position = lineRange(before.length, before.length + row.length);
+    if (!position) return fail(`${prefix}.rowPosition`, '本行须在逐字分割的位置完整匹配，不能用空白行或部分token代替。');
+    rowPosition = position;
+  }
   const parent = JSON.stringify([contextSpan.modelEvidence!.parentSourceSpanId, contextSpan.page]);
   // 只用于已声明的行/列/轴标签：中文短表头不是另一个较长中文表头中的字串。
   // 不修改一般来源匹配，也不进行分词、同义词归并或按候选数值选择位置。
@@ -703,10 +766,24 @@ function resolveGroundedSlot(candidate: ObservationCandidate, manifest: SourceMa
     const normalized = compact(source); const needle = compact(quote); const han = /\p{Script=Han}/u;
     return referenceRanges(source, quote).filter((range) =>
       !(han.test(needle[0]!) && range.compactStart > 0 && han.test(normalized[range.compactStart - 1]!))
-      && !(han.test(needle.at(-1)!) && range.compactEnd < normalized.length && han.test(normalized[range.compactEnd]!)));
+      && !(han.test(needle.at(-1)!) && range.compactEnd < normalized.length && han.test(normalized[range.compactEnd]!))
+      // 单字母列头不能匹配另一个缩写内部，如 S 与 S.E.；不影响普通结果原文匹配。
+      && !(/[a-z0-9]/iu.test(needle[0]!) && /[a-z0-9]$/iu.test(source.slice(0, range.start).normalize('NFKC')))
+      && !(/[a-z0-9]/iu.test(needle.at(-1)!) && /^(?:[a-z0-9]|\.[a-z])/iu.test(source.slice(range.end).normalize('NFKC'))));
   };
+  let columnPosition: GroundedSlotRange | undefined;
+  if (slot.columnPosition) {
+    const { before, label, after } = slot.columnPosition;
+    if (slot.kind !== 'table_cell' || before + label + after !== rawFrame || /[\r\n]/u.test(label)) {
+      return fail(`${prefix}.columnPosition`, '列位置必须逐字分割完整共同上下文，label 是原文独立列标签，不接受行列编号或重排文字。');
+    }
+    const matches = labelRanges(rawFrame, label).filter(range => range.start === before.length
+      && range.end === before.length + label.length);
+    if (matches.length !== 1) return fail(`${prefix}.columnPosition`, '列标签必须在指定的逐字位置完整匹配，不能指向另一个缩写内部或截断标签。');
+    columnPosition = { start: matches[0]!.compactStart, end: matches[0]!.compactEnd };
+  }
   const rangesFor = (refs: EvidenceRef[], path: string, allowedRoles = anchorRoles, label = true,
-    containingRanges?: GroundedSlotRange[]): GroundedSlotRange[] | null => {
+    containingRanges?: GroundedSlotRange[], locateRowLabel = false, locateColumnLabel = false): GroundedSlotRange[] | null => {
     const ranges: GroundedSlotRange[] = [];
     for (const [index, ref] of refs.entries()) {
       const fieldPath = `${path}[${index}]`;
@@ -721,7 +798,16 @@ function resolveGroundedSlot(candidate: ObservationCandidate, manifest: SourceMa
       const contextInSource = uniqueReferenceRange(span.quote!, frame);
       if (contextInSource) sourceRanges = sourceRanges.filter((range) => contextInSource.compactStart <= range.compactStart
         && range.compactEnd <= contextInSource.compactEnd);
-      let frameRanges = matches(frame, quote);
+      let frameRanges = matches(rawFrame, quote);
+      // 重复行标签只能由模型逐字给出的完整行位置缩小；共享组标题不在行内时仍按原规则证明。
+      if (locateRowLabel && rowPosition && frameRanges.some(range =>
+        rowPosition.start <= range.compactStart && range.compactEnd <= rowPosition.end)) {
+        frameRanges = frameRanges.filter(range => rowPosition.start <= range.compactStart && range.compactEnd <= rowPosition.end);
+      }
+      if (locateColumnLabel && columnPosition && frameRanges.some(range =>
+        columnPosition.start === range.compactStart && range.compactEnd === columnPosition.end)) {
+        frameRanges = frameRanges.filter(range => columnPosition.start === range.compactStart && range.compactEnd === columnPosition.end);
+      }
       // 分量只可在该候选已引用的实际结果内定位；若结果本身重复或只给裸值，仍不能唯一定位。
       if (containingRanges) frameRanges = frameRanges.filter((range) => containingRanges.some((scope) =>
         scope.start <= range.compactStart && range.compactEnd <= scope.end));
@@ -750,9 +836,12 @@ function resolveGroundedSlot(candidate: ObservationCandidate, manifest: SourceMa
     }
     return ranges.sort((a, b) => a.start - b.start || a.end - b.end);
   };
-  const row = rangesFor(slot.rowEvidence, `${prefix}.rowEvidence`);
-  const column = rangesFor(slot.columnEvidence, `${prefix}.columnEvidence`);
+  const row = rangesFor(slot.rowEvidence, `${prefix}.rowEvidence`, anchorRoles, true, undefined, true);
+  const column = rangesFor(slot.columnEvidence, `${prefix}.columnEvidence`, anchorRoles, true, undefined, false, true);
   if (!row || !column) return null;
+  if (columnPosition && !column.some(range => range.start === columnPosition.start && range.end === columnPosition.end)) {
+    return fail(`${prefix}.columnPosition`, '逐字列位置必须对应本候选明确引用的独立列标签，不能作为无关装饰字段。');
+  }
   if (row.some((a) => column.some((b) => a.start < b.end && b.start < a.end))) return fail(`${prefix}.columnEvidence[0]`,
     '行锚点与列锚点必须互不重叠，不能把同一短语同时声明成行和列。', slot.columnEvidence[0], anchorRoles);
   const axes: DirectOriginalGroundedSlot['axes'] = [];
@@ -764,15 +853,29 @@ function resolveGroundedSlot(candidate: ObservationCandidate, manifest: SourceMa
   }
   axes.sort((a, b) => a.kind.localeCompare(b.kind));
   const findingRanges: GroundedSlotRange[] = [];
+  const resultLines: GroundedSlotRange[] = [];
   for (const [index, ref] of primaryFindingRefs(candidate, manifest).entries()) {
     const span = manifest.spans.find((item) => item.id === ref.sourceSpanId);
     const path = `sourceBinding.findingEvidence[${index}]`;
     if (!span?.modelEvidence || JSON.stringify([span.modelEvidence.parentSourceSpanId, span.page]) !== parent) return fail(path,
       '结果引用必须与槽位上下文属于同一原页。', ref, componentRoles);
     const source = ref.quote ?? span.quote!;
-    const ranges = referenceRanges(frame, source);
+    let ranges = referenceRanges(rawFrame, source);
+    const sourceRange = uniqueReferenceRange(rawFrame, span.quote!);
+    if (sourceRange) ranges = ranges.filter(range => sourceRange.compactStart <= range.compactStart
+      && range.compactEnd <= sourceRange.compactEnd);
+    if (rowPosition) ranges = ranges.filter(range => rowPosition.start <= range.compactStart && range.compactEnd <= rowPosition.end);
     if (!ranges.length) return fail(path, '共同上下文必须完整包含本候选的结果引用；请补充合适上下文，不能改写结果。', ref, componentRoles);
     findingRanges.push(...ranges.map((range) => ({ start: range.compactStart, end: range.compactEnd })));
+    // 只定位模型已给的原句，不识别其中的医学含义；同字原句出现多次时不择一。
+    if (ranges.length === 1 && !/[\r\n]/u.test(rawFrame.slice(ranges[0]!.start, ranges[0]!.end))) {
+      const range = ranges[0]!;
+      const start = Math.max(rawFrame.lastIndexOf('\n', range.start - 1), rawFrame.lastIndexOf('\r', range.start - 1)) + 1;
+      const endings = [rawFrame.indexOf('\n', range.end), rawFrame.indexOf('\r', range.end)].filter(index => index >= 0);
+      const end = endings.length ? Math.min(...endings) : rawFrame.length;
+      const line = lineRange(start, end);
+      if (line) resultLines.push(line);
+    }
   }
   if (!findingRanges.length) return fail('sourceBinding.findingEvidence', '槽位必须有共同上下文中的主要结果引用。');
   let component: DirectOriginalGroundedSlot['component'] = null;
@@ -791,7 +894,15 @@ function resolveGroundedSlot(candidate: ObservationCandidate, manifest: SourceMa
       })) return fail(`${prefix}.component.evidence[0]`, '分量引用必须保留本候选原始结果，不能从阈值推导或用相反定性替换原文。', slot.component.evidence[0], componentRoles);
     component = { kind: slot.component.kind, ranges };
   }
-  return { kind: slot.kind, parent, frame, row, column, axes, component };
+  const grounded: DirectOriginalGroundedSlot = { kind: slot.kind, parent, frame, row, column, axes, component,
+    ...(rowPosition ? { rowPosition } : {}) };
+  groundedSlotLines.set(grounded, rowPosition ?? (resultLines.length === primaryFindingRefs(candidate, manifest).length
+    && resultLines.every(line => digest(line) === digest(resultLines[0])) ? resultLines[0]! : null));
+  groundedSlotContexts.set(grounded, manifest.spans.filter(span => span.modelEvidence
+    && JSON.stringify([span.modelEvidence.parentSourceSpanId, span.page]) === parent
+    && resolveDirectOriginalWholeExcerptQuote(manifest, span.documentId, span.id) !== null)
+    .map(span => compact(span.quote!)).filter(text => text.includes(frame)));
+  return grounded;
 }
 
 /** 完整槽位已证明的标签位置可复用于标题；仍按完整frame映射回原始引用偏移。 */
@@ -817,7 +928,18 @@ function resolvedSlotHeadingRange(candidate: ObservationCandidate, manifest: Sou
 type GroundedSlotRelation = 'same' | 'distinct' | 'complementary' | 'unknown';
 function groundedSlotRelation(left: DirectOriginalGroundedSlot, right: DirectOriginalGroundedSlot): GroundedSlotRelation {
   if (left.parent !== right.parent) return 'distinct';
-  const frame = alignDirectOriginalFrames(left.frame, right.frame);
+  let frame = alignDirectOriginalFrames(left.frame, right.frame);
+  if (!frame) {
+    const contexts = [...new Set([...(groundedSlotContexts.get(left) ?? []), ...(groundedSlotContexts.get(right) ?? [])])]
+      .filter(text => text.includes(left.frame) && text.includes(right.frame));
+    const alignments = contexts.map(text => {
+      const a = uniqueReferenceRange(text, left.frame), b = uniqueReferenceRange(text, right.frame);
+      return a && b ? { sourceText: text, leftOffset: a.compactStart, rightOffset: b.compactStart } : null;
+    });
+    // 所有实际共同全文都须给出一致相对位置；不挑选有利版本、也不拼接两段摘录。
+    if (alignments.length && alignments.every(value => value && alignments[0]
+      && value.leftOffset - value.rightOffset === alignments[0].leftOffset - alignments[0].rightOffset)) frame = alignments[0]!;
+  }
   if (!frame) return 'unknown';
   const move = (ranges: GroundedSlotRange[], offset: number) => ranges.map((range) =>
     ({ start: range.start + offset, end: range.end + offset }));
@@ -837,12 +959,23 @@ function groundedSlotRelation(left: DirectOriginalGroundedSlot, right: DirectOri
   const dimensions = [row, column, ...axes];
   // 一个有实际坐标的维度已互斥，就不可能是同一单元格；另一维度缺失不抹掉这个证明。
   if (dimensions.includes('disjoint')) return 'distinct';
+  const leftLine = groundedSlotLines.get(left), rightLine = groundedSlotLines.get(right);
+  const lines = leftLine && rightLine ? compare([leftLine], [rightLine]) : 'unknown';
+  if (lines === 'disjoint') return 'distinct';
+  // 分量各自经过原值、类型和真实范围核验。百分比与文字时长也可占据同一行不同位置；
+  // 不把两个结果因为共用行标签而当成重复，也不靠值或名称相近判断互补。
+  const complementary = left.component && right.component
+    && compare(left.component.ranges, right.component.ranges) === 'disjoint';
+  const compatibleAxes = [...axisKinds].every(kind => {
+    const a = left.axes.find(axis => axis.kind === kind), b = right.axes.find(axis => axis.kind === kind);
+    return a && b ? compare(a.ranges, b.ranges) === 'same' : kind === 'unit';
+  });
+  if (row === 'same' && column === 'same' && compatibleAxes && complementary) return 'complementary';
   if (dimensions.some((value) => value !== 'same')) return 'unknown';
-  if (!left.component || !right.component) return 'same';
+  if (!left.component || !right.component) return lines === 'same' ? 'same' : 'unknown';
   const component = compare(left.component.ranges, right.component.ranges);
   if (component === 'same') return 'same';
-  if (component === 'disjoint' && new Set([left.component.kind, right.component.kind]).size === 2
-    && [left.component.kind, right.component.kind].every((kind) => ['quantitative', 'qualitative'].includes(kind))) return 'complementary';
+  if (component === 'disjoint') return 'complementary';
   return 'unknown';
 }
 
@@ -1217,6 +1350,28 @@ export function directOriginalLegacyFieldCanUpgradeToGroundedSlot(incoming: Reso
   const next = verifiedDirectBindings.get(incoming)!;
   const old = verifiedDirectBindings.get(existing)!;
   const grounded = next.structuredSlot;
+  if (grounded?.rowPosition && old.structuredSlot && !old.structuredSlot.rowPosition
+    && grounded.kind === 'table_cell' && old.structuredSlot.kind === 'table_cell'
+    && !grounded.component && !old.structuredSlot.component && next.trustedFindingSources && old.trustedFindingSources) {
+    const aligned = alignDirectOriginalFrames(grounded.frame, old.structuredSlot.frame);
+    const move = (ranges: GroundedSlotRange[], offset: number) => ranges.map(range => ({ start: range.start + offset, end: range.end + offset }));
+    if (!aligned || grounded.parent !== old.structuredSlot.parent
+      || digest(move(grounded.row, aligned.leftOffset)) !== digest(move(old.structuredSlot.row, aligned.rightOffset))
+      || digest(move(grounded.column, aligned.leftOffset)) !== digest(move(old.structuredSlot.column, aligned.rightOffset))
+      || digest(grounded.axes.map(axis => ({ kind: axis.kind, ranges: move(axis.ranges, aligned.leftOffset) })))
+        !== digest(old.structuredSlot.axes.map(axis => ({ kind: axis.kind, ranges: move(axis.ranges, aligned.rightOffset) })))) return false;
+    const previous = uniqueDirectOriginalSlots(old.slots);
+    // 旧窄引用须确实涵盖新行。仅正式 P03 一对一同字段回执可补行位置；
+    // 一般判重不能凭包含关系选行，保存层还冻结原名称和全部医疗字段。
+    return previous.length === 1 && previous[0]!.parent === grounded.parent
+      && (() => {
+        const frame = alignDirectOriginalFrames(grounded.frame, previous[0]!.sourceText);
+        return Boolean(frame && (previous[0]!.start + frame.rightOffset > frame.leftOffset
+            || previous[0]!.end + frame.rightOffset < frame.leftOffset + grounded.frame.length)
+          && grounded.rowPosition!.start + frame.leftOffset >= previous[0]!.start + frame.rightOffset
+          && grounded.rowPosition!.end + frame.leftOffset <= previous[0]!.end + frame.rightOffset);
+      })();
+  }
   if (!grounded || old.structuredSlot || !next.trustedFindingSources || !old.trustedFindingSources
     || old.headings.some((heading) => !heading.trusted)) return false;
   const previousSlots = uniqueDirectOriginalSlots(old.slots);
@@ -1315,7 +1470,8 @@ export function directOriginalFieldsProvenDistinct(left: ResolvedReportSourceBin
   const rightSlot = verifiedDirectBindings.get(right)!.structuredSlot;
   if (leftSlot && rightSlot) {
     const relation = groundedSlotRelation(leftSlot, rightSlot);
-    return relation === 'distinct' || relation === 'complementary';
+    return relation === 'distinct' || relation === 'complementary'
+      || relation === 'unknown' && directOriginalSourceSlotsProvenDisjoint(left, right);
   }
   if (directOriginalSourceSlotsProvenDisjoint(left, right)) return true;
   // 新槽位不能让没有行列证明的旧整行自动变为另一个字段。

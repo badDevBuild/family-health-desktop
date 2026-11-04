@@ -3,6 +3,7 @@ export { containsEditorialInstruction, containsProcessNarrative, presentAssessme
 export { documentedPlanEvidence, inspectDocumentedPlanEvidence, DOCUMENTED_PLAN_NEUTRAL_TITLE } from './documented-plan-evidence.js';
 export type { DocumentedPlanEvidenceCheck } from './documented-plan-evidence.js';
 export { reviewedSourceInstructionEvidence } from './reviewed-source-instruction.js';
+export * from './source-instruction-coverage.js';
 import { actionStatusSchema } from './action-status.js';
 import { clinicalContextSchema } from './clinical-context.js';
 import { memberEvidenceRefSchema } from './member-v2.js';
@@ -92,6 +93,10 @@ export const observationSourceBindingSchema = z.object({
     contextEvidence: z.array(evidenceRefSchema).min(1).max(1),
     rowEvidence: z.array(evidenceRefSchema).min(1).max(6),
     columnEvidence: z.array(evidenceRefSchema).max(6),
+    // 重复测量行没有独立标签时，以完整上下文的逐字前缀和整行定位，不用行号或候选顺序。
+    rowPosition: z.object({ before: z.string(), row: z.string().min(1), after: z.string() }).strict().optional(),
+    // 重复列头也须逐字定位，不能按候选次序或结果值选择某一列。
+    columnPosition: z.object({ before: z.string(), label: z.string().min(1), after: z.string() }).strict().optional(),
     axes: z.array(z.object({
       kind: z.enum(['time', 'laterality', 'body_site', 'frequency', 'method', 'unit']),
       evidence: z.array(evidenceRefSchema).min(1).max(6)
@@ -572,7 +577,26 @@ export const reportReadingLedgerSchema = z.object({
   }).strict()),
   unrepresentedSources: z.array(z.object({ sourceSpanId: idSchema, pageSourceSpanId: idSchema,
     role: z.enum(['finding','instruction']), clarity: z.enum(['clear','uncertain']) }).strict()),
-  gapPageSourceSpanIds: z.array(idSchema)
+  gapPageSourceSpanIds: z.array(idSchema),
+  modelReviews: z.array(z.object({
+    policy: z.literal('model_semantics_v1'), readingHash: z.string().regex(/^[a-f0-9]{64}$/u),
+    inputHash: z.string().regex(/^[a-f0-9]{64}$/u), outputHash: z.string().regex(/^[a-f0-9]{64}$/u),
+    threadId: idSchema, turnId: idSchema, transmissionId: idSchema,
+    targetIds: z.array(idSchema).min(1)
+  }).strict()).optional(),
+  blindPolarityReviews: z.array(z.object({ pageSourceSpanId: idSchema,
+    inputHash: z.string().regex(/^[a-f0-9]{64}$/u), outputHash: z.string().regex(/^[a-f0-9]{64}$/u),
+    threadId: idSchema, turnId: idSchema, transmissionId: idSchema, complete: z.boolean(),
+    failedCandidateKeys: z.array(z.string()) }).strict()).optional(),
+  visualReviews: z.array(z.object({
+    phase: z.enum(['before', 'after']), pageSourceSpanId: idSchema,
+    inputHash: z.string().regex(/^[a-f0-9]{64}$/u), outputHash: z.string().regex(/^[a-f0-9]{64}$/u),
+    threadId: idSchema, turnId: idSchema, transmissionId: idSchema, complete: z.boolean(),
+    candidateVerdicts: z.array(z.object({ id: idSchema, verdict: z.enum(['verified', 'mismatch', 'unreadable']) }).strict()),
+    excerptVerdicts: z.array(z.object({ id: idSchema, sourceSpanId: idSchema.nullable(),
+      verdict: z.enum(['verified', 'mismatch', 'unreadable']) }).strict()),
+    missingItems: z.array(z.object({ location: z.string(), printedText: z.string() }).strict())
+  }).strict()).optional()
 }).strict().refine(ledger => ledger.scope !== 'selected_pages' || ledger.baseAuditId !== undefined
   && ledger.totalOriginalPages !== undefined && ledger.totalOriginalPages >= ledger.pages.length,
   'REPORT_READING_LEDGER_SCOPE_INVALID');
@@ -805,7 +829,8 @@ export const jobSummarySchema = z.object({
   assessmentOutcome: jobAssessmentOutcomeSchema.nullable().optional(),
   updatedAt: utcTimestampSchema,
   canCancel: z.boolean(),
-  canRetry: z.boolean()
+  canRetry: z.boolean(),
+  recoveryConfirmation: z.object({ attemptId: idSchema, requestCount: z.number().int().positive() }).strict().nullable().optional()
 }).strict();
 
 export type JobSummary = z.infer<typeof jobSummarySchema>;
@@ -815,6 +840,11 @@ export const jobActionInputSchema = z.object({
 }).strict();
 
 export type JobActionInput = z.infer<typeof jobActionInputSchema>;
+
+export const jobRetryInputSchema = jobActionInputSchema.extend({
+  unknownRequestRecovery: z.object({ attemptId: idSchema }).strict().optional()
+}).strict();
+export type JobRetryInput = z.infer<typeof jobRetryInputSchema>;
 
 export const setQueuePausedInputSchema = z.object({
   paused: z.boolean()
@@ -1080,6 +1110,10 @@ export const processNowInputSchema = z.object({
   confirmedDataRecipient: z.literal('OpenAI/Codex'),
   documentIds: z.array(idSchema).min(1).max(100).optional(),
   readingScope: z.literal('unresolved_pages').optional(),
+  supplementPages: z.array(z.object({ documentId: idSchema,
+    pageNumbers: z.array(z.number().int().min(1).max(1_500)).min(1).max(1_500)
+      .refine(pages => new Set(pages).size === pages.length, '补读页码不能重复')
+  }).strict()).min(1).max(100).optional(),
   assessmentPersonId: idSchema.refine((value) => !/\s/u.test(value), '成员标识不能包含空白').optional(),
   expectedAssessmentDataRevision: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   purpose: z.literal('date_correction').optional(),
@@ -1087,7 +1121,11 @@ export const processNowInputSchema = z.object({
   expectedDateCorrectionDataRevision: z.string().regex(/^[a-f0-9]{64}$/).optional()
 }).strict().refine(input => input.readingScope === undefined || input.documentIds !== undefined
   && input.assessmentPersonId === undefined && input.purpose === undefined, {
-  message: '问题页补读只适用于明确选中的已保存报告', path: ['readingScope']
+  message: '问题页补读只适用于明确选中的报告', path: ['readingScope']
+}).refine(input => input.supplementPages === undefined || input.readingScope === 'unresolved_pages'
+  && new Set(input.supplementPages.map(item => item.documentId)).size === input.supplementPages.length
+  && input.supplementPages.every(item => input.documentIds?.includes(item.documentId)), {
+  message: '补读页码必须对应本次明确选中的问题报告', path: ['supplementPages']
 }).refine((input) => (input.assessmentPersonId === undefined) === (input.expectedAssessmentDataRevision === undefined), {
   message: '指定成员综合必须同时提交已确认的资料版本', path: ['expectedAssessmentDataRevision']
 }).refine((input) => input.documentIds === undefined

@@ -1,6 +1,7 @@
-import { containsProcessNarrative, documentedPlanEvidence, reviewedSourceInstructionEvidence } from '@contracts';
+import { containsProcessNarrative, documentedPlanEvidence } from '@contracts';
 import type { ActionItem, BodySystemId, HealthAction, HealthEventV2, InboxItem, LifestylePlanV2, MemberEvidenceRef, MemberAssessmentSnapshotV3 } from '@contracts';
 import { assessmentOverviewText } from './assessment-overview-text.js';
+import { reviewedReportPlanEvidence } from './reviewed-report-plan.js';
 
 export type MemberQuestionPrompt = { questionId: string; snapshotId: string; question: string };
 
@@ -130,8 +131,13 @@ export function reportPlanSource(action: Pick<HealthAction, 'kind' | 'timingBasi
   & Partial<Pick<HealthAction, 'id' | 'sourceInstructionObservationId'>>,
   evidence: MemberEvidenceRef[], dates: Record<string, string>, snapshot?: MemberAssessmentSnapshotV3 | null): string | null {
   const matched = action.sourceInstructionObservationId
-    ? action.id && snapshot ? reviewedSourceInstructionEvidence(action as HealthAction, snapshot) : []
+    ? action.id && snapshot ? reviewedReportPlanEvidence(action as HealthAction, snapshot) : []
     : documentedPlanEvidence(action, evidence);
+  if (action.sourceInstructionObservationId && snapshot?.sourceInstructionCoverage) {
+    const sourceDates = matched.map(source =>
+      (source.eventId ? dates[source.eventId] : undefined) ?? (source.documentId ? dates[source.documentId] : undefined));
+    if (sourceDates.some(date => !date) || new Set(sourceDates).size !== 1) return null;
+  }
   const sources = matched.filter((source) =>
     Boolean((source.eventId ? dates[source.eventId] : undefined) ?? (source.documentId ? dates[source.documentId] : undefined)));
   return sources.length > 0 ? reportAdviceSource(sources, dates) : null;

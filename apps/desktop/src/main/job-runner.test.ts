@@ -54,6 +54,12 @@ afterEach(() => {
 
 describe('ProcessingJobRunner 旧记录续跑兼容（显式旧提取替身）', () => {
   beforeEach(() => {
+    // 本文件明确重放旧综合回执；新模型策略的真实接线由 direct-original-job-runner 覆盖。
+    const process = MemberAssessmentPipeline.prototype.process;
+    vi.spyOn(MemberAssessmentPipeline.prototype, 'process').mockImplementation(function (this: MemberAssessmentPipeline, ...args) {
+      (this as unknown as { reviewPolicy: 'legacy' | 'model' }).reviewPolicy = 'legacy';
+      return process.apply(this, args);
+    });
     // 本文件保留旧队列、取消、授权及恢复记录的合成回归。只有测试显式替换旧提取器；
     // 生产 runner 始终调用 DirectOriginalExtractionPipeline，新入口另有真实接线集成测试。
     vi.spyOn(DirectOriginalExtractionPipeline.prototype, 'process').mockImplementation(function (this: DirectOriginalExtractionPipeline, documentId) {
@@ -304,6 +310,121 @@ describe('ProcessingJobRunner 旧记录续跑兼容（显式旧提取替身）',
     } finally { service.close(); }
   });
 
+  it('未知429只记录真实请求失败，未派发成员可从原任务恢复且不消耗他人预算', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'family-health-runner-unknown-limit-')); roots.push(root);
+    const service = new PersonalWorkspaceService(root, '合成等待隔离', () => new Date('2026-09-22T00:00:00Z'));
+    try {
+      const persons = ['合成甲', '合成乙'].map(displayName => service.createMember({ displayName, relation: '家人', birthYear: null }));
+      for (const [index, personId] of persons.entries()) await service.importFiles([{
+        path: `/tmp/合成等待${index}.txt`, bytes: Buffer.from('2026-09-17 LDL-C 4.2 mmol/L') }], personId);
+      service.processNow({ accountState: connectedState, consentVersion: 1 });
+      let markBoth!: () => void; const both = new Promise<void>(resolve => { markBoth = resolve; });
+      let markFailed!: () => void; const failed = new Promise<void>(resolve => { markFailed = resolve; });
+      const scopes: string[] = []; const enterRequestRecovery = vi.fn();
+      let recovering = false; let actualSends = 0;
+      const runtime = { getState: () => connectedState, refreshAccount: async () => connectedState, enterRequestRecovery,
+        runStructuredTurn: async (input: { prompt: string; runScope: { jobId: string };
+          assertRequestAllowed: () => void; onRequestFailure: (error: unknown) => void }) => {
+          if (!recovering) {
+            scopes.push(input.runScope.jobId);
+            if (scopes.length === 1) {
+              actualSends += 1; await both;
+              const error = new CodexTurnFailure({ code: 'CODEX_REQUEST_LIMITED_UNKNOWN', httpStatus: 429 });
+              input.onRequestFailure(error); markFailed(); throw error;
+            }
+            markBoth(); await failed;
+          }
+          input.assertRequestAllowed(); actualSends += 1;
+          const source = parsePromptValue<{ documentId: string }>(input.prompt, 'SOURCE_PACKAGE');
+          return { threadId: 'synthetic-peer', turnId: source.documentId, output: extractionForDocument(service, source.documentId) };
+        } } as unknown as CodexRuntimeManager;
+      vi.spyOn(MemberAssessmentPipeline.prototype, 'process').mockImplementation(async personId => publishedAssessmentFor(service, personId));
+      const runner = new ProcessingJobRunner(runtime); await runner.runAvailableJobs(service.store);
+      const jobs = service.store.listStoredJobs();
+      expect(actualSends).toBe(1);
+      expect(jobs.find(job => job.id === scopes[0])).toMatchObject({ status: 'failed' });
+      const peer = jobs.find(job => job.id === scopes[1])!;
+      expect(peer).toMatchObject({ status: 'waiting_user', dispatchDeferred: true });
+      expect(peer.statusText).toContain('尚未发送');
+      const db = new Database(service.store.databasePath, { readonly: true });
+      try {
+        const rows = db.prepare('SELECT checkpoint_json FROM jobs').all() as Array<{ checkpoint_json: string }>;
+        expect(rows.every(row => !JSON.parse(row.checkpoint_json).modelBusyRetry)).toBe(true);
+        const attempt = db.prepare('SELECT error_code FROM job_attempts WHERE job_id=? ORDER BY rowid DESC LIMIT 1').get(peer.id);
+        expect(attempt).toMatchObject({ error_code: 'CODEX_REQUEST_DISPATCH_PAUSED' });
+      } finally { db.close(); }
+      recovering = true; service.store.retryFailedJob(peer.id, undefined,
+        stableHash({ provider: 'codex-chatgpt', displayLabel: connectedState.displayLabel }));
+      await runner.runAvailableJobs(service.store);
+      expect(enterRequestRecovery).toHaveBeenCalled();
+      expect(service.store.listStoredJobs().find(job => job.id === peer.id)).toMatchObject({ status: 'succeeded', completedUnits: 1 });
+      expect(service.store.listStoredJobs()).toHaveLength(2);
+      expect(service.store.listAcceptedObservations()).toHaveLength(1);
+    } finally { service.close(); }
+  });
+
+  it('真实429后普通轮询和新执行器都不领取原先排队成员，显式恢复才继续', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'family-health-runner-persistent-dispatch-')); roots.push(root);
+    const service = new PersonalWorkspaceService(root, '合成持久派发暂停');
+    try {
+      for (const index of [0, 1]) {
+        const personId = service.createMember({ displayName: `合成成员${index}`, relation: '家人', birthYear: null });
+        await service.importFiles([{ path: `/tmp/合成派发${index}.txt`, bytes: Buffer.from('2026-09-17 LDL-C 4.2 mmol/L') }], personId);
+      }
+      service.processNow({ accountState: connectedState, consentVersion: 1 });
+      const runtime = { getState: () => connectedState, refreshAccount: async () => connectedState,
+        runStructuredTurn: vi.fn(async () => { throw new CodexTurnFailure({ code: 'CODEX_REQUEST_LIMITED_UNKNOWN', httpStatus: 429 }); })
+      } as unknown as CodexRuntimeManager;
+      const runner = new ProcessingJobRunner(runtime, undefined, { memberJobs: 1 });
+      await runner.runAvailableJobs(service.store);
+      const peer = service.store.listStoredJobs().find(job => job.status === 'queued')!;
+      expect(peer).toMatchObject({ dispatchDeferred: true });
+      expect(peer.statusText).toContain('尚未发送');
+      await runner.runAvailableJobs(service.store);
+      await new ProcessingJobRunner(runtime).runAvailableJobs(service.store);
+      expect(runtime.runStructuredTurn).toHaveBeenCalledTimes(1);
+      const db = new Database(service.store.databasePath, { readonly: true });
+      try { expect(db.prepare('SELECT count(*) AS n FROM job_attempts WHERE job_id=?').get(peer.id)).toEqual({ n: 0 }); }
+      finally { db.close(); }
+      expect(() => service.store.retryFailedJob(peer.id, undefined, 'other-account')).toThrow('JOB_AUTH_ACCOUNT_CHANGED');
+      service.store.retryFailedJob(peer.id, undefined, stableHash({ provider: 'codex-chatgpt', displayLabel: connectedState.displayLabel }));
+      expect(service.store.listStoredJobs().find(job => job.id === peer.id)?.dispatchDeferred).toBe(false);
+    } finally { service.close(); }
+  });
+
+  it('受限恢复优先处理已有读取断点且逐份完成，普通资料集合不扩大', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'family-health-runner-cached-first-')); roots.push(root);
+    const service = new PersonalWorkspaceService(root, '合成断点优先');
+    try {
+      const personId = service.ensurePrimaryMember({ displayName: '合成成员', relation: '本人' });
+      for (const index of [0, 1, 2]) await service.importFiles([{
+        path: `/tmp/合成断点${index}.txt`, bytes: Buffer.from(`2026-09-17 LDL-C ${index + 1}.2 mmol/L`) }], personId);
+      service.processNow({ accountState: connectedState, consentVersion: 1 });
+      const fingerprint = stableHash({ provider: 'codex-chatgpt', displayLabel: connectedState.displayLabel });
+      const job = service.store.claimNextQueuedJob('synthetic-before-limit', fingerprint)!;
+      const attemptId = service.store.startJobAttempt(job.id, 'synthetic', 'gpt-6.1-sol', 'medium');
+      service.store.finishJob(job.id, 'failed');
+      service.store.finishJobAttempt({ attemptId, status: 'failed', errorCode: 'CODEX_REQUEST_LIMITED_UNKNOWN' });
+      service.store.retryFailedJob(job.id);
+      const cachedId = job.documentIds[2]!;
+      vi.spyOn(service.store, 'getJobReadingResumeDocumentIds').mockReturnValue([cachedId]);
+      vi.spyOn(MemberAssessmentPipeline.prototype, 'process').mockImplementation(async id => publishedAssessmentFor(service, id));
+      const order: string[] = []; let active = 0; let maximum = 0;
+      const runtime = { getState: () => connectedState, enterRequestRecovery: vi.fn(),
+        runStructuredTurn: async (input: { prompt: string }) => {
+          const source = parsePromptValue<{ documentId: string }>(input.prompt, 'SOURCE_PACKAGE');
+          order.push(source.documentId); active += 1; maximum = Math.max(maximum, active);
+          await new Promise<void>(resolve => setImmediate(resolve)); active -= 1;
+          return { threadId: 'synthetic-cached-first', turnId: source.documentId, output: extractionForDocument(service, source.documentId) };
+        } } as unknown as CodexRuntimeManager;
+      await new ProcessingJobRunner(runtime).runAvailableJobs(service.store);
+      expect(order).toEqual([cachedId, ...job.documentIds.filter(id => id !== cachedId)]);
+      expect(maximum).toBe(1);
+      expect(service.store.listStoredJobs()).toHaveLength(1);
+      expect(service.store.listStoredJobs()[0]).toMatchObject({ status: 'succeeded', completedUnits: 3 });
+    } finally { service.close(); }
+  });
+
   it('关闭执行器后迟到的模型回执不再访问已经关闭的工作区', async () => {
     const root = mkdtempSync(join(tmpdir(), 'family-health-runner-close-generation-')); roots.push(root);
     const service = new PersonalWorkspaceService(root, '合成关闭代际', () => new Date('2026-09-22T00:00:00Z'));
@@ -381,6 +502,7 @@ describe('ProcessingJobRunner 旧记录续跑兼容（显式旧提取替身）',
       promptVersion: MEMBER_ASSESSMENT_PROMPT_VERSION, rulesVersion: MEMBER_ASSESSMENT_RULES_VERSION,
       modelId: 'synthetic-model', reasoningEffort: 'medium', validationMode: 'local_only',
       reviewedTargetIds: [], heldTargetIds: [], limitations: [], evidenceCatalog: [],
+      sourceInstructionCoverage: { version: 1, requests: [], results: [] },
       processingPlan: { strategy: 'full', trigger: 'none', partitionCount: 0 }, knowledgeVerifications: [],
       overview: { id: 'overview', headline: '合成综合', summary: '合成回执，不产生医学结论。',
         claimIds: [], actionIds: [], limitations: [] }, systems: [], claims: [], actions: [], questions: [], knowledgeSources: []
@@ -592,7 +714,8 @@ describe('ProcessingJobRunner 旧记录续跑兼容（显式旧提取替身）',
       service.processNow(assessmentOnlyOptions(service, personId));
       const extract = vi.mocked(DirectOriginalExtractionPipeline.prototype.process);
       let validCandidate: MemberAssessmentCandidateV3 | null = null;
-      const turns = vi.fn(async (input: { prompt: string }) => {
+      const turns = vi.fn(async (input: { prompt: string; resumeOnly?: boolean }) => {
+        if (input.resumeOnly) throw new Error('CODEX_REVIEW_REPARTITION_REQUIRED');
         expect(input.prompt).not.toContain('合成待处理秘密');
         expect(input.prompt).not.toContain(otherDocumentId);
         expect(input.prompt).not.toContain(pendingDocumentId);
@@ -630,7 +753,8 @@ describe('ProcessingJobRunner 旧记录续跑兼容（显式旧提取替身）',
       });
       const runtime = { getState: () => connectedState, runStructuredTurn: turns } as unknown as CodexRuntimeManager;
       await new ProcessingJobRunner(runtime).runAvailableJobs(service.store);
-      expect(turns).toHaveBeenCalledTimes(phase === 'P02' ? 1 : 2);
+      expect(turns.mock.calls.filter(([turn]) => !turn.resumeOnly)).toHaveLength(phase === 'P02' ? 1 : 2);
+      expect(turns.mock.calls.filter(([turn]) => turn.resumeOnly)).toHaveLength(phase === 'P04' ? 1 : 0);
       expect(extract).not.toHaveBeenCalled();
       expect(recordedTurnUsage(service.store.databasePath).attemptedTurnRequests)
         .toMatchObject({ P01: 0, P02: 1, P03: phase === 'P03' ? 1 : 0, P04: phase === 'P04' ? 1 : 0 });
@@ -827,7 +951,8 @@ describe('ProcessingJobRunner 旧记录续跑兼容（显式旧提取替身）',
     } finally { service.close(); }
   });
 
-  it.each(['CODEX_MODEL_BUSY', 'CODEX_CONNECTION_FAILED', 'SQLITE_CORRUPT', 'ENOSPC', 'SQLITE_FULL'])('只为模型繁忙有限重试，不吞 %s 失败', async (code) => {
+  it.each(['CODEX_MODEL_BUSY', 'CODEX_CONNECTION_FAILED', 'SQLITE_CORRUPT', 'ENOSPC', 'SQLITE_FULL',
+    'CODEX_RUNTIME_EXITED', 'CODEX_STDOUT_CLOSED', 'CODEX_RPC_FRAME_TOO_LARGE', 'CODEX_RUNTIME_TRANSPORT_CLOSED'])('只为模型繁忙有限重试，不吞 %s 失败', async (code) => {
     const root = mkdtempSync(join(tmpdir(), 'family-health-runner-busy-budget-'));
     roots.push(root);
     let now = new Date('2026-10-13T00:00:00Z').getTime();
@@ -837,11 +962,15 @@ describe('ProcessingJobRunner 旧记录续跑兼容（显式旧提取替身）',
       await service.importFiles([{ path: '/tmp/合成预算报告.txt', bytes: Buffer.from('2026-09-17 LDL-C 4.2 mmol/L') }], personId);
       service.processNow({ accountState: connectedState, consentVersion: 1 });
       const jobId = service.store.listStoredJobs()[0]!.id;
+      let runtimeState = connectedState;
       const analysis = vi.spyOn(MemberAssessmentPipeline.prototype, 'process').mockImplementation(async () => {
         service.store.updateJobStage(jobId, 'analyze');
+        if (['CODEX_RUNTIME_EXITED', 'CODEX_STDOUT_CLOSED', 'CODEX_RPC_FRAME_TOO_LARGE', 'CODEX_RUNTIME_TRANSPORT_CLOSED'].includes(code)) {
+          runtimeState = { ...connectedState, status: 'error' };
+        }
         throw code.startsWith('CODEX_') ? new CodexTurnFailure({ code }) : new Error(code);
       });
-      const runtime = { getState: () => connectedState, runStructuredTurn: async (input: { prompt: string }) => {
+      const runtime = { getState: () => runtimeState, runStructuredTurn: async (input: { prompt: string }) => {
         const source = parsePromptValue<{ documentId: string }>(input.prompt, 'SOURCE_PACKAGE');
         return { threadId: 'synthetic-extract', turnId: source.documentId, output: extractionForDocument(service, source.documentId) };
       } } as unknown as CodexRuntimeManager;
@@ -1474,12 +1603,23 @@ describe('ProcessingJobRunner 旧记录续跑兼容（显式旧提取替身）',
     expect(service.store.listOpenExtractionReviewIssues()).toHaveLength(1);
     service.processNow({ accountState: connectedState, consentVersion: 1, documentIds: [documentId] });
     let extractionCalls = 0;
+    let scopeReviewCalls = 0;
     const runtime = {
       getState: () => connectedState,
       runStructuredTurn: async (input: { prompt: string }) => {
         if (input.prompt.includes('SOURCE_PACKAGE=')) {
           extractionCalls += 1;
           return { threadId: 'repair-thread', turnId: 'repair-turn', output: result('32') };
+        }
+        if (input.prompt.includes('\nREVIEW_REQUEST=')) {
+          scopeReviewCalls++;
+          const request = parsePromptValue<{ targets: string[]; personId: string; inputSignature: string }>(
+            input.prompt, 'REVIEW_REQUEST', 'SOURCE_CONTEXT');
+          expect(input.prompt).toContain('PREVIOUS_CANDIDATE_NOT_VERIFIED');
+          return { threadId: 'scope-review-thread', turnId: 'scope-review-turn', output: {
+            schemaVersion: 1, personId, inputSignature: request.inputSignature,
+            results: request.targets.map(targetId => ({ targetId, verdict: 'pass', reason: '合成缺口与已有结果均核对。', replacement: null }))
+          } };
         }
         const request = parsePromptValue<AssessmentRequestV3>(input.prompt, 'ASSESSMENT_REQUEST', 'MEMBER_EVIDENCE_PACKAGE');
         const evidence = parsePromptValue<MemberEvidencePackageV3>(input.prompt, 'MEMBER_EVIDENCE_PACKAGE');
@@ -1488,6 +1628,7 @@ describe('ProcessingJobRunner 旧记录续跑兼容（显式旧提取替身）',
     } as unknown as CodexRuntimeManager;
     await new ProcessingJobRunner(runtime).runAvailableJobs(service.store);
     expect(extractionCalls).toBe(1);
+    expect(scopeReviewCalls).toBe(1);
     expect(service.store.listAcceptedObservations(personId)).toHaveLength(2);
     // 无法定位到原文结果的旧误候选不能仅因项目名相同而被结清。
     expect(service.store.listOpenExtractionReviewIssues()).toHaveLength(1);

@@ -12,6 +12,7 @@ import type { CodexRuntimeManager } from './codex-runtime.js';
 import { expandMemberEvidence } from './member-evidence-transport.js';
 import { encodeDirectOriginalReading, encodeDirectOriginalRepair } from './direct-original-wire.js';
 import { decodeDirectOriginalInput } from './direct-original-input.js';
+import { unchangedOriginalReview } from './model-review.fixture.js';
 
 const directories: string[] = [];
 const services: PersonalWorkspaceService[] = [];
@@ -32,7 +33,7 @@ function serviceFixture() {
 }
 function promptValue<T>(prompt: string, key: string, nextKey?: string): T {
   const value = prompt.split(`${key}=`)[1]!;
-  return JSON.parse(nextKey ? value.split(`\n${nextKey}=`)[0]! : value) as T;
+  return JSON.parse(nextKey ? value.split('\n')[0]! : value) as T;
 }
 
 // 仅合成模型替身：来源是测试输入全文，不查询或修改正式报告。队列/准备/存储/综合均用真实入口。
@@ -79,7 +80,7 @@ function reviewFor(prompt: string) {
     prompt, 'REVIEW_REQUEST', 'SOURCE_CONTEXT');
   // 本合成原件确实没给临床日期/参考范围。核对的是缺失断言，而非重复生成 P02。
   expect(request.targets).toContain('claim_result');
-  expect(request.reasons).toContain('limitation_source_consistency:claim_result');
+  expect(request.reasons).toContain('complete_model_review');
   return { schemaVersion: 1, personId: request.personId, inputSignature: request.inputSignature,
     results: request.targets.map((targetId) => ({ targetId, verdict: 'pass',
       reason: '合成来源中的缺失断言核对通过。', replacement: null })) };
@@ -97,7 +98,8 @@ function runtimeFixture(onTurn?: (input: { prompt: string }) => void,
     const review = input.prompt.includes('\nREVIEW_REQUEST=');
     stages.push(original ? 'P01' : repair ? 'P03' : review ? 'P04' : 'P02');
     if (repair) {
-      const request = decodeDirectOriginalInput('REPAIR_REQUEST', promptValue(input.prompt, 'REPAIR_REQUEST', 'ORIGINAL_SOURCE_PACKAGE')) as {
+      const wire = promptValue<{ inputVersion: string }>(input.prompt, 'REPAIR_REQUEST', 'ORIGINAL_SOURCE_PACKAGE');
+      const request = decodeDirectOriginalInput('REPAIR_REQUEST', wire) as {
         documentId: string; originalReadingHash: string; targets: Array<{targetId:string}>; issues: string[];
       };
       return { threadId: `synthetic-thread-${stages.length}`, turnId: `synthetic-turn-${stages.length}`,
@@ -162,7 +164,7 @@ describe('无旧警告的显式维护走完整执行与保存链路', () => {
       return reading;
     });
     await new ProcessingJobRunner(run.runtime).runAvailableJobs(service.store);
-    expect(run.stages).toEqual(['P01', 'P02', 'P04']);
+    expect(run.stages).toEqual(['P01', 'P03', 'P02', 'P04']);
     expect(service.store.getFactRevision(personId)).toBe(revision);
     expect(service.store.listOpenExtractionReviewIssues()).toHaveLength(0);
     const db = new Database(service.store.databasePath, { readonly: true });
@@ -190,7 +192,7 @@ describe('无旧警告的显式维护走完整执行与保存链路', () => {
     const errors = diagnostics.prepare('SELECT error_code FROM job_attempts WHERE job_id=?').all(job.id);
     diagnostics.close();
     expect(service.store.listStoredJobs().find(item => item.id === job.id)?.stage, JSON.stringify(errors)).toBe('publish');
-    expect(run.stages).toEqual(['P01', 'P02', 'P04']);
+    expect(run.stages).toEqual(['P01', 'P03', 'P02', 'P04']);
     expect(service.store.listStoredJobs().find(item => item.id === job.id)?.stage).toBe('publish');
     expect(service.store.listAcceptedObservations(personId)).toHaveLength(2);
     const openIssues = service.store.listOpenExtractionReviewIssues();
@@ -227,11 +229,11 @@ describe('无旧警告的显式维护走完整执行与保存链路', () => {
     const errors = diagnostics.prepare('SELECT error_code FROM job_attempts WHERE job_id=?').all(job.id);
     diagnostics.close();
     expect(service.store.listStoredJobs().find(item => item.id === job.id), JSON.stringify(errors)).toMatchObject({ status: 'failed', stage: 'analyze' });
-    expect(run.stages).toEqual(['P01']);
+    expect(run.stages).toEqual(['P01', 'P03']);
     failAssessment = false;
     service.store.retryFailedJob(job.id);
     await runner.runAvailableJobs(service.store);
-    expect(run.stages).toEqual(['P01', 'P02', 'P04']);
+    expect(run.stages).toEqual(['P01', 'P03', 'P02', 'P04']);
   });
 
   it('维护回包无法读取时只记录真实新缺口，原事实保留且无需伪造旧警告', async () => {
@@ -326,7 +328,7 @@ describe('正常队列使用原件直读，而不是旧OCR流水线', () => {
       personId, { accountState: account, consentVersion: 1 });
     const { runtime, stages } = runtimeFixture();
     await new ProcessingJobRunner(runtime).runAvailableJobs(service.store);
-    expect(stages).toEqual(['P01', 'P02', 'P04']);
+    expect(stages).toEqual(['P01', 'P03', 'P02', 'P04']);
     expect(service.store.listStoredJobs().find((job) => job.id === interruptedJob.id))
       .toMatchObject({ status: 'completed_with_issues', completedUnits: 1 });
     expect(service.store.listAcceptedObservations(personId)).toHaveLength(1);
@@ -351,7 +353,7 @@ describe('正常队列使用原件直读，而不是旧OCR流水线', () => {
     const database = new Database(service.store.databasePath, { readonly: true });
     const attempts = database.prepare('SELECT error_code FROM job_attempts ORDER BY rowid').all();
     database.close();
-    expect(stages, JSON.stringify(attempts)).toEqual(['P01', 'P01', 'P02', 'P04']);
+    expect(stages, JSON.stringify(attempts)).toEqual(['P01', 'P03', 'P01', 'P03', 'P02', 'P04']);
     expect(service.store.listStoredJobs().every((job) => job.status === 'succeeded' && job.completedUnits === 1)).toBe(true);
     expect(service.store.listAcceptedObservations(personId)).toHaveLength(2);
     expect(service.store.listMemberAssessmentSnapshots(personId, true)).toHaveLength(1);
@@ -380,7 +382,7 @@ describe('正常队列使用原件直读，而不是旧OCR流水线', () => {
     });
     await runner.runAvailableJobs(service.store);
     expect(cancelled).toBe(true);
-    expect(stages).toEqual(['P01', 'P02', 'P04']);
+    expect(stages).toEqual(['P01', 'P03', 'P02', 'P04']);
     expect(service.store.listStoredJobs().find((job) => job.id === deferredJobId)?.status).toBe('succeeded');
     expect(service.store.listStoredJobs().find((job) => job.id === cancelledJobId)?.status).toBe('cancelled');
     expect(service.store.listAcceptedObservations(personId)).toHaveLength(1);
@@ -400,7 +402,6 @@ describe('正常队列使用原件直读，而不是旧OCR流水线', () => {
     ], personId, binding?.id ?? null);
     service.processNow({ accountState: account, consentVersion: 1 });
     let problemDocumentId = ''; let cleanDocumentId = ''; let assessmentCalls = 0; let reviewCalls = 0;
-    let badReading: DirectOriginalReadingResult | null = null;
     const runtime = { getState: () => account, runStructuredTurn: async (input: { prompt: string; allowWebSearch?: boolean }) => {
       if (input.prompt.startsWith('# DIRECT_ORIGINAL_P01\n')) {
         const source = promptValue<{ documentId: string; nativeText: string; units: Array<{ sourceSpanId: string }> }>(input.prompt, 'ORIGINAL_SOURCE_PACKAGE');
@@ -412,14 +413,13 @@ describe('正常队列使用原件直读，而不是旧OCR流水线', () => {
           output.sourceExcerpts.push({ localKey: 'e_subject', pageSourceSpanId: source.units[0]!.sourceSpanId,
             quote, role: 'identity', clarity: 'clear' });
           output.extraction.subject = { reportedName: '另一合成成员', confidence: 'explicit', evidence: [{ sourceSpanId: 'e_subject', quote }] };
-          badReading = output;
         } else cleanDocumentId = source.documentId;
         return { threadId: `synthetic-original-${source.documentId}`, turnId: `synthetic-original-${source.documentId}`,
           output: encodeDirectOriginalReading(output) };
       }
       if (input.prompt.startsWith('# DIRECT_ORIGINAL_P03\n')) {
-        expect(problem).toBe('identity'); expect(badReading).not.toBeNull();
-        const request = decodeDirectOriginalInput('REPAIR_REQUEST', promptValue(input.prompt, 'REPAIR_REQUEST', 'ORIGINAL_SOURCE_PACKAGE')) as {
+        const wire = promptValue<{ inputVersion: string }>(input.prompt, 'REPAIR_REQUEST', 'ORIGINAL_SOURCE_PACKAGE');
+        const request = decodeDirectOriginalInput('REPAIR_REQUEST', wire) as {
           documentId: string; originalReadingHash: string; targets: Array<{ targetId: string }> };
         return { threadId: 'synthetic-identity-review', turnId: 'synthetic-identity-review', output: encodeDirectOriginalRepair({
           schemaVersion: 1, documentId: request.documentId, originalReadingHash: request.originalReadingHash,
@@ -472,7 +472,7 @@ describe('正常队列使用原件直读，而不是旧OCR流水线', () => {
         return { threadId: `synthetic-selected-${output.documentId}`, turnId: `synthetic-selected-${output.documentId}`,
           output: encodeDirectOriginalReading(output) };
       }
-      expect(input.prompt.startsWith('# DIRECT_ORIGINAL_P03\n')).toBe(false);
+      if (input.prompt.startsWith('# DIRECT_ORIGINAL_P03\n')) { stages.push('P03'); return unchangedOriginalReview(input.prompt); }
       if (input.prompt.includes('\nREVIEW_REQUEST=')) {
         stages.push('P04');
         return { threadId: 'synthetic-selected-review', turnId: 'synthetic-selected-review', output: reviewFor(input.prompt) };
@@ -488,7 +488,7 @@ describe('正常队列使用原件直读，而不是旧OCR流水线', () => {
       return { threadId: 'synthetic-selected-assessment', turnId: 'synthetic-selected-assessment', output };
     } } as unknown as CodexRuntimeManager;
     await new ProcessingJobRunner(runtime).runAvailableJobs(service.store);
-    expect(stages).toEqual(['P01', 'P01', 'P02', 'P04']);
+    expect(stages).toEqual(['P01', 'P03', 'P01', 'P03', 'P02', 'P04']);
     expect(service.store.listStoredJobs()).toHaveLength(1);
     const diagnosticDatabase = new Database(service.store.databasePath, { readonly: true });
     let attemptDiagnostics: unknown;
@@ -528,7 +528,7 @@ describe('正常队列使用原件直读，而不是旧OCR流水线', () => {
       if (input.prompt.startsWith('# DIRECT_ORIGINAL_P01\n')) expect(input.prompt).toContain('完整报告末行');
     });
     await new ProcessingJobRunner(runtime).runAvailableJobs(service.store);
-    expect(stages).toEqual(['P01', 'P02', 'P04']);
+    expect(stages).toEqual(['P01', 'P03', 'P02', 'P04']);
     expect(service.store.listStoredJobs()[0], JSON.stringify(service.store.listOpenExtractionReviewIssues().map((issue) => issue.reasonCodes)))
       .toMatchObject({ status: 'succeeded', completedUnits: 1 });
     expect(service.store.listAcceptedObservations(personId)).toHaveLength(1);
@@ -557,7 +557,7 @@ describe('正常队列使用原件直读，而不是旧OCR流水线', () => {
     expect(service.store.listAcceptedObservations(personId)).toEqual([]);
     const second = runtimeFixture();
     await new ProcessingJobRunner(second.runtime).runAvailableJobs(service.store);
-    expect(second.stages).toEqual(['P01', 'P02', 'P04']);
+    expect(second.stages).toEqual(['P01', 'P03', 'P02', 'P04']);
     expect(service.store.listStoredJobs()).toHaveLength(1);
     expect(service.store.listStoredJobs()[0]?.status).toBe('succeeded');
     const database = new Database(service.store.databasePath, { readonly: true });

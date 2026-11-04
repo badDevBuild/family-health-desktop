@@ -21,12 +21,14 @@ export function ReadingHealthMap({ systems, onSelectSystem, compact = false }: {
   return <section className={`reading-health-map${compact ? ' reading-health-map--compact' : ''}`} aria-label="身体情况速览">
     <div className="reading-health-map__heading"><span className="eyebrow">身体情况速览</span><p>按已有检查看，不用一个分数概括身体。</p></div>
     <div className={`reading-health-map__groups${groups.length === 4 ? ' reading-health-map__groups--four' : ''}`}>{groups.map((group) => {
+      const members = <ul>{group.members.map((system) => <li key={system.id}>{onSelectSystem
+        ? <button onClick={() => onSelectSystem(system.id)} aria-label={`查看${system.shortName}：${group.title}`}>{system.shortName}<span aria-hidden="true">›</span></button>
+        : <span className="reading-health-map__system">{system.shortName}</span>}</li>)}</ul>;
       return <section className={`reading-health-map__group is-${group.id}`} key={group.id} aria-label={group.title}>
-        <h3><i aria-hidden="true" />{group.title}</h3>
-        <p>{group.description}</p>
-        <ul>{group.members.map((system) => <li key={system.id}>{onSelectSystem
-          ? <button onClick={() => onSelectSystem(system.id)} aria-label={`查看${system.shortName}：${group.title}`}>{system.shortName}<span aria-hidden="true">›</span></button>
-          : <span className="reading-health-map__system">{system.shortName}</span>}</li>)}</ul>
+        {compact && group.id === 'limited' ? <details>
+          <summary>{group.title} · {group.members.length} 个系统</summary>
+          <p>{group.description}</p>{members}
+        </details> : <><h3><i aria-hidden="true" />{group.title}</h3><p>{group.description}</p>{members}</>}
       </section>;
     })}</div>
   </section>;

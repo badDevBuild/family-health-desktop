@@ -15,8 +15,20 @@ function fixture(): DirectOriginalReadingResult {
 describe('原页结果盘点与候选对账', () => {
   it('完整盘点保持不变，不生成或更改检查结果', () => {
     const reading = fixture(); const before = structuredClone(reading);
-    expect(inspectDirectOriginalCoverage(reading)).toEqual({ issues: [], pageIds: [], classifiedSourceKeys: new Set() });
+    expect(inspectDirectOriginalCoverage(reading)).toEqual({ issues: [], pageIds: [], classifiedSourceKeys: new Set(), diagnostics: [] });
     expect(reading).toEqual(before);
+  });
+  it('修补后的候选和清单引用不同，给出精确清单位置并保持待核，不能只因文本相同放行', () => {
+    const reading = fixture();
+    reading.sourceExcerpts.push({ ...reading.sourceExcerpts[0]!, localKey: 'new-result' });
+    reading.extraction.candidates[0]!.evidence = [{ sourceSpanId: 'new-result', quote: null }];
+    const before = structuredClone(reading);
+    expect(inspectDirectOriginalCoverage(reading)).toMatchObject({ pageIds: ['page-a'], diagnostics: [{
+      targetId: 'page-a', fieldPath: 'resultInventory[0]', sourceSpanId: 'result-a',
+      reasonCode: 'direct_original_result_inventory_unaccounted' }] });
+    expect(reading).toEqual(before);
+    reading.pageReadings[0]!.resultInventory![0]!.sourceSpanId = 'new-result';
+    expect(inspectDirectOriginalCoverage(reading).issues).toEqual([]);
   });
   it.each(['missing', 'empty', 'no-candidate', 'unrelated-candidate', 'foreign-page', 'title', 'duplicate'] as const)(
     '%s 不能用页面已读或别的结果代替完整性', (kind) => {

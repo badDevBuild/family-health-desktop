@@ -1,5 +1,5 @@
 import type { MemberAssessmentCandidateV3 } from '@contracts';
-import { containsEditorialInstruction, containsProcessNarrative } from '@contracts';
+import { containsEditorialInstruction, containsProcessNarrative, healthActionTextFields } from '@contracts';
 
 export { presentAssessmentText } from '@contracts';
 
@@ -26,9 +26,7 @@ export function findProcessNarrativeIssues(candidate: MemberAssessmentCandidateV
     inspect(claim.id, 'changeAssessment.reason', claim.changeAssessment?.reason ?? null);
   }
   for (const action of candidate.actions) {
-    for (const field of ['title', 'why', 'firstStep', 'timing', 'reviewPlan', 'caution'] as const) {
-      inspect(action.id, field, action[field]);
-    }
+    for (const { field, text } of healthActionTextFields(action)) inspect(action.id, field, text);
   }
   for (const question of candidate.questions) {
     inspect(question.id, 'question', question.question);

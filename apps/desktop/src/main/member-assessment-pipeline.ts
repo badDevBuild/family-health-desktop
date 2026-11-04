@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import {
-  clinicalFocusedReviewV1Schema, memberAssessmentCandidateV3Schema, memberAssessmentRepairV1Schema,
+  memberAssessmentCandidateV3Schema, memberAssessmentRepairV1Schema,
   inspectDocumentedPlanEvidence, DOCUMENTED_PLAN_NEUTRAL_TITLE,
+  reconcileSourceInstructions, sourceInstructionActionMatches,
   type AssessmentRequestV3, type AssessmentRepairReplacement, type AssessmentRepairRequestV1,
   type ClinicalFocusedReviewV1, type MemberAssessmentCandidateV3,
   type MemberAssessmentSnapshotV3, type MemberEvidencePackageV3, type MemberEvidenceRef
@@ -16,12 +17,14 @@ import { applyFocusedReview, routeFocusedReview } from './clinical-review-router
 import { buildIndependentHabitEvidencePermission, findIndependentHabitRepairCandidateIds, hasSubstantiveActionRewrite,
   isIndependentHabitRepairReplacement, findChangedHabitPremiseReviewIds } from './assessment-independent-habit-repair.js';
 import { hasSurvivingSystemSupport, inspectAssessmentReviewBoundary, type AssessmentReviewBoundaryReason,
-  type ActionDependencyRebinding, type RebuiltSystemStatusRestoration } from './assessment-review-boundary.js';
+  type ActionDependencyRebinding, type AssessmentDateEvidence, type RebuiltSystemStatusRestoration } from './assessment-review-boundary.js';
 import { buildAssessmentEvidenceResolutions, sameAssessmentFactLocation,
   type AssessmentEvidenceResolution } from './assessment-evidence-resolution.js';
 import { bindAssessmentSourceInstructions } from './assessment-source-instructions.js';
 import { assessmentLimitationConsistencyTargets, assessmentLimitationPreparationIssues, assessmentReviewNodeHash, filterAssessmentReviewIssues, partitionAssessmentReviewIssues } from './assessment-semantic-review.js';
+import { assessmentConclusionConsistencyTargets } from './assessment-conclusion-consistency.js';
 import { AssessmentReviewAuditCollector } from './assessment-review-audit.js';
+import { createCompleteFocusedReviewer, FocusedReviewCoverageRecoveryError } from './assessment-review-coverage.js';
 import { buildAssessmentSourceInstructionReviewContext, buildMemberAssessmentInput } from './member-assessment-input.js';
 import { assertAssessmentPromptFits, isAssessmentContextLimit, aliasMemberEvidenceReferences } from './member-evidence-transport.js';
 import { buildMemberAnalysisPackage, createMemberAnalysisTransport } from './member-analysis-package.js';
@@ -31,23 +34,31 @@ import {
   pruneUnreferencedInvalidKnowledge, pruneUnusedCatalogKnowledge, routeKnowledgeAttributionReview
 } from './assessment-knowledge.js';
 import { ASSESSMENT_PRESENTATION_VERSION } from './assessment-presentation.js';
-import { prepareFinalAggregateRecovery, finalAggregateReplacementPreserved } from './assessment-aggregate-recovery.js';
+import { prepareFinalAggregateRecovery, inspectFinalAggregateReplacement } from './assessment-aggregate-recovery.js';
 import { getCodexTurnFailureDetails } from './codex-turn-failure.js';
 import { runCheckpointedAssessmentTurn } from './assessment-turn-checkpoint.js';
-import { resolveAssessmentKnowledgeContent, type OfficialKnowledgeReceipt, type OfficialKnowledgeTransport } from './official-knowledge-retrieval.js';
-import { buildP02Prompt, buildP03Prompt, buildP04Prompt } from './prompts/lean.js';
+import { resolveAssessmentKnowledgeContent, knowledgeAvailabilityPreparationIssues, type OfficialKnowledgeReceipt, type OfficialKnowledgeTransport } from './official-knowledge-retrieval.js';
+import { buildP02Prompt, buildP03Prompt, buildComparisonCompletionPrompt, buildSourceInstructionCompletionPrompt } from './prompts/lean.js';
+import { appendSourceInstructions, missingSourceInstructions, sourceInstructionAdditionId,
+  sourceInstructionAdditionSchema, sourceInstructionCompletionGroups } from './assessment-source-instruction-completion.js';
+import { unresolvedScopeReviewTargets, unresolvedScopeReviewContext } from './assessment-unresolved-scope.js';
 import { MEMBER_ASSESSMENT_PROMPT_VERSION, MEMBER_ASSESSMENT_RULES_VERSION } from './prompts/index.js';
 import { assessmentComparisonCoverage, assessmentPriorityTopicKeys, findMissingAssessmentComparisons } from './assessment-comparisons.js';
+import { appendComparisonClaims, comparisonAdditionId, comparisonAdditionSchema,
+  missingComparisonRequests } from './assessment-comparison-continuity.js';
+import { applyModelAssessmentReview, validateModelReviewedAssessment } from './assessment-model-review.js';
 
 export const TARGETED_REPAIR_PROMPT_VERSION = 'targeted-repair-v1';
-export const FOCUSED_REVIEW_PROMPT_VERSION = 'focused-review-v2';
+export const FOCUSED_REVIEW_PROMPT_VERSION = 'focused-review-v3';
 
 interface StructuredRuntime {
   runStructuredTurn(input: {
     prompt: string;
     outputSchema: Record<string, unknown>;
+    resumeOnly?: boolean;
     allowWebSearch?: boolean;
     timeoutMs?: number;
+    onCompletedResponse?: (response: { threadId: string; turnId: string; rawOutput: string }) => void;
   }): Promise<{ threadId: string; turnId: string; output: unknown }>;
 }
 
@@ -111,7 +122,6 @@ export type MemberAssessmentPipelineResult = AssessmentExecutionBinding & (
 export type MemberAssessmentExecutionResult = MemberAssessmentPipelineResult & Required<AssessmentExecutionBinding>;
 
 const candidateOutputSchema = z.toJSONSchema(memberAssessmentCandidateV3Schema, { target: 'draft-7' }) as Record<string, unknown>;
-const reviewOutputSchema = z.toJSONSchema(clinicalFocusedReviewV1Schema, { target: 'draft-7' }) as Record<string, unknown>;
 const repairOutputSchema = z.toJSONSchema(memberAssessmentRepairV1Schema, { target: 'draft-7' }) as Record<string, unknown>;
 
 const repairSchemaFieldNames = new Set<string>();
@@ -140,10 +150,17 @@ function safeRepairSchemaIssues(error: z.ZodError): { schemaIssues: AssessmentRe
 }
 
 /** 仅处理本次新候选；正文与时间已证明时，标题单独降为中性名称，不恢复历史隔离节点。 */
-function normalizeNewDocumentedPlanTitles(candidate: MemberAssessmentCandidateV3, catalog: readonly MemberEvidenceRef[]): MemberAssessmentCandidateV3 {
+function normalizeNewDocumentedPlanTitles(candidate: MemberAssessmentCandidateV3, catalog: readonly MemberEvidenceRef[],
+  facts: MemberEvidencePackageV3['facts']): MemberAssessmentCandidateV3 {
+  const binding = bindAssessmentSourceInstructions(candidate, facts, catalog);
   return { ...candidate, actions: candidate.actions.map((action) => {
-    if (action.sourceInstructionObservationId !== undefined) return action;
-    const proof = inspectDocumentedPlanEvidence(action, catalog);
+    const fact = facts.find(item => item.observationId === action.sourceInstructionObservationId);
+    // 已接纳文本事实保留完整原句；来源摘录中的栏目外壳不能让正确指示失去标题归一资格。
+    // 仅在正式绑定成功且正文未改时，用完整原句检查标题，实际证据与原句均不改写。
+    const titleCatalog = fact && binding.boundActionIds.includes(action.id) && action.firstStep === fact.rawValue
+      ? catalog.map(ref => fact.evidenceIds.includes(ref.id) && ref.observationId === fact.observationId
+        && ref.documentId === fact.documentId ? { ...ref, quote: fact.rawValue } : ref) : catalog;
+    const proof = inspectDocumentedPlanEvidence(action, titleCatalog);
     return proof.required && proof.unsupportedField === null && !proof.titleSupported
       ? { ...action, title: DOCUMENTED_PLAN_NEUTRAL_TITLE } : action;
   }) };
@@ -204,26 +221,12 @@ export function focusedReviewBoundaryPreserved(
   rebuiltSystemStatusRestorations: readonly RebuiltSystemStatusRestoration[] = [],
   actionDependencyRebindings: readonly ActionDependencyRebinding[] = [],
   evidenceResolutions: readonly AssessmentEvidenceResolution[] = [],
-  evidenceResolutionTargetIds: readonly string[] = []
+  evidenceResolutionTargetIds: readonly string[] = [],
+  dateEvidence?: AssessmentDateEvidence
 ): boolean {
   return inspectAssessmentReviewBoundary(original, reviewed, targetId, evidenceCatalog, referenceDate,
     suppliedKnowledgeIds, rebuiltSystemStatusRestorations, actionDependencyRebindings, evidenceResolutions,
-    evidenceResolutionTargetIds).preserved;
-}
-
-/** 漏回执只生成本地隔离项；重复、未知目标及错输入仍整份拒绝，绝不伪造模型pass。 */
-export function completeFocusedReviewCoverage(candidate: MemberAssessmentCandidateV3,
-  review: ClinicalFocusedReviewV1, targetIds: readonly string[]): { review: ClinicalFocusedReviewV1; missingIds: string[] } {
-  if (review.personId !== candidate.personId || review.inputSignature !== candidate.inputSignature) {
-    throw new Error('FOCUSED_REVIEW_SCOPE_MISMATCH');
-  }
-  const ids = review.results.map((result) => result.targetId);
-  if (new Set(targetIds).size !== targetIds.length || new Set(ids).size !== ids.length
-    || ids.some((id) => !targetIds.includes(id))) throw new Error('FOCUSED_REVIEW_COVERAGE_MISMATCH');
-  const missingIds = targetIds.filter((id) => !ids.includes(id));
-  return { missingIds, review: { ...review, results: [...review.results, ...missingIds.map((targetId) => ({
-    targetId, verdict: 'hold' as const, reason: 'review_receipt_missing', replacement: null
-  }))] } };
+    evidenceResolutionTargetIds, dateEvidence).preserved;
 }
 
 /** 同一次复核包含可能被主张变更影响的全部可见依赖，不在复核后另猜一版建议。 */
@@ -440,7 +443,7 @@ function isolatableTargets(candidate: MemberAssessmentCandidateV3, issues: strin
     'documented_plan_instruction_not_proven', 'documented_plan_timing_not_proven', 'documented_plan_title_not_supported',
     'criteria_not_proven', 'criteria_wrong_status', 'diagnostic_fields_without_status', 'high_impact_claim_untyped',
     'diagnostic_fields_incomplete', 'claim_system_outside_scope', 'action_system_outside_scope',
-    'action_personal_evidence_required', 'direct_medication_change', 'unsourced_probability',
+    'action_personal_evidence_required', 'unsourced_probability',
     'unknown_claim', 'process_narrative', 'historical_current_contradiction', 'unknown_normal_contradiction',
     'diagnostic_title_contradiction', 'missing_exam_scope',
     'lifestyle_metadata_incomplete', 'general_lifestyle_not_low_risk', 'independent_habit_dependency_repair_required',
@@ -540,7 +543,8 @@ export function finalizeAssessmentLocalIssues(original: MemberAssessmentCandidat
 /** 关联主张只用于核对问句前提，不增加 P04 对这些主张的替换权限。 */
 export function focusedReviewSourceContext(candidate: MemberAssessmentCandidateV3, targetIds: readonly string[],
   evidencePackage: MemberEvidencePackageV3, analysisReferenceDate: string,
-  retrievedKnowledge: readonly OfficialKnowledgeReceipt[] = []) {
+  retrievedKnowledge: readonly OfficialKnowledgeReceipt[] = [],
+  options: { allowActionDependencyRebinding?: boolean } = {}) {
   const targets = new Set(targetIds);
   const questions = candidate.questions.filter((question) => targets.has(question.id));
   const aggregates = [candidate.overview, ...candidate.systems].filter((node) => targets.has(node.id));
@@ -548,8 +552,14 @@ export function focusedReviewSourceContext(candidate: MemberAssessmentCandidateV
   const actions = candidate.actions.filter((action) => targets.has(action.id) || aggregateActionIds.has(action.id));
   const relatedClaimIds = new Set([...aggregates.flatMap((node) => node.claimIds),
     ...questions.flatMap((question) => question.relatedClaimIds), ...actions.flatMap((action) => action.claimIds)]);
-  const relevantClaims = candidate.claims.filter((claim) => targets.has(claim.id) || relatedClaimIds.has(claim.id));
+  // 主复核显式提供同候选的其他只读前提及完整支持/反证，供模型证明遗漏的跨系统依赖。
+  // 后置 pass/hold 复核不扩大闭包，不凭系统名或关键词猜测应建立的关系。
+  const allowAdditionalClaims = options.allowActionDependencyRebinding === true
+    && candidate.personId === evidencePackage.identity.personId && actions.some((action) => targets.has(action.id));
+  const relevantClaims = candidate.claims.filter((claim) => targets.has(claim.id) || relatedClaimIds.has(claim.id)
+    || allowAdditionalClaims);
   const relevantEvidenceIds = new Set([
+    ...(evidencePackage.reportBackground ?? []).flatMap(background => background.evidenceIds),
     ...relevantClaims.flatMap((claim) => [...claim.evidenceIds, ...claim.counterEvidenceIds]),
     ...actions.flatMap((action) => action.evidenceIds),
     ...questions.flatMap((question) => question.evidenceIds)
@@ -569,20 +579,31 @@ export function focusedReviewSourceContext(candidate: MemberAssessmentCandidateV
       clinicalDate: fact.clinicalDate,
       ...(fact.effectiveTime ? { effectiveTime: fact.effectiveTime } : {}),
       ...(fact.sourceTime ? { sourceTime: fact.sourceTime } : {}) }));
+  const factContexts = evidencePackage.facts.filter((fact) => relevantObservationIds.has(fact.observationId))
+    .map((fact) => ({ observationId: fact.observationId, documentId: fact.documentId,
+      provenance: 'accepted_report_observation' as const,
+      originalName: fact.originalName, rawValue: fact.rawValue, qualifier: fact.qualifier, unit: fact.unit,
+      specimen: fact.specimen, method: fact.method, bodySite: fact.bodySite,
+      clinicalContext: fact.clinicalContext ?? null,
+      evidenceIds: fact.evidenceIds.filter((id) => relevantEvidenceIds.has(id)) }));
+  const sources = evidencePackage.evidenceCatalog.filter((source) => relevantEvidenceIds.has(source.id));
   return {
-    evidenceCatalog: evidencePackage.evidenceCatalog.filter((source) => relevantEvidenceIds.has(source.id)),
-    factTimes,
+    identity: evidencePackage.identity,
+    ...(evidencePackage.reportBackground?.length ? { reportBackground: evidencePackage.reportBackground } : {}),
+    evidenceCatalog: sources,
+    factTimes, factContexts,
     readOnlyClaims: relevantClaims.filter((claim) => !targets.has(claim.id)),
     readOnlyActions: actions.filter((action) => !targets.has(action.id)),
     knowledge: evidencePackage.knowledge,
     criteriaSets: evidencePackage.criteriaSets,
     sourceInstructions: buildAssessmentSourceInstructionReviewContext(candidate, [...targets], evidencePackage),
+    unresolvedScope: unresolvedScopeReviewContext(candidate, [...targets], evidencePackage),
     ...(retrievedKnowledge.length ? { retrievedKnowledge: retrievedKnowledge.map((source) => ({
-      sourceId: source.sourceId, url: source.url, finalUrl: source.finalUrl, content: source.content.slice(0, 24_000),
+      sourceId: source.sourceId, url: source.url, finalUrl: source.finalUrl, content: source.content,
       contentFormat: source.contentFormat, contentScope: source.contentScope,
-      contentRange: { start: 0, end: Math.min(source.content.length, 24_000), total: source.content.length,
-        partial: source.content.length > 24_000 },
-      providedContentHash: stableHash(source.content.slice(0, 24_000)),
+      // 检索层已限制完整正文大小；P04超预算按目标及依赖分包，不再截掉指南后半段。
+      contentRange: { start: 0, end: source.content.length, total: source.content.length, partial: false },
+      providedContentHash: stableHash(source.content),
       contentHash: source.contentHash, checkedAt: source.checkedAt, toolReceiptId: source.toolReceiptId
     })) } : {}),
     analysisReferenceDate
@@ -677,37 +698,60 @@ export class MemberAssessmentPipeline {
     private readonly transmissionDocumentId?: string,
     private readonly modelId = 'codex-account-default',
     private readonly reasoningEffort = 'medium',
-    private readonly analysisReferenceDate = new Date().toISOString().slice(0, 10),
+    private analysisReferenceDate = new Date().toISOString().slice(0, 10),
     private readonly webSearchAllowed = true,
-    private readonly knowledgeTransport?: OfficialKnowledgeTransport
+    private readonly knowledgeTransport?: OfficialKnowledgeTransport,
+    // 旧流程仅供旧请求重放兼容；实际任务入口显式选择一次模型复核。
+    private readonly reviewPolicy: 'legacy' | 'model' = 'legacy'
   ) {}
 
   private async runTurn(stage: string, input: Parameters<StructuredRuntime['runStructuredTurn']>[0], inputSignature: string,
     onActualSend: () => void) {
-    if (!this.executionGuard || !this.transmissionDocumentId) { onActualSend(); return this.runtime.runStructuredTurn(input); }
+    if (!this.executionGuard || !this.transmissionDocumentId) {
+      // 无任务绑定就没有可核实的旧请求；不得把查询模式交给无恢复上下文的调用方。
+      if (input.resumeOnly) throw new Error('CODEX_REVIEW_REPARTITION_REQUIRED');
+      onActualSend();
+      return this.runtime.runStructuredTurn(input);
+    }
     const guard = this.executionGuard;
     const documentId = this.transmissionDocumentId;
+    const { resumeOnly, ...modelInput } = input;
     const signature = stableHash({ version: 1, stage, inputSignature,
       consentId: guard.consentId, jobId: guard.jobId, modelId: this.modelId,
       reasoningEffort: this.reasoningEffort, promptVersion: MEMBER_ASSESSMENT_PROMPT_VERSION,
-      rulesVersion: MEMBER_ASSESSMENT_RULES_VERSION, input });
+      rulesVersion: MEMBER_ASSESSMENT_RULES_VERSION, input: modelInput });
+    if (stage === 'member_assessment') this.store.assertAssessmentStartCheckpoint(guard, documentId, signature);
     return runCheckpointedAssessmentTurn({ signature,
+      ...(resumeOnly === undefined ? {} : { resumeOnly }),
       assertActive: () => this.store.assertJobExecutionActive(guard, documentId),
       read: () => this.store.getAssessmentTurnCheckpoint(guard, documentId, signature),
       save: (output) => this.store.saveAssessmentTurnCheckpoint({ guard, documentId, signature, output }),
-      run: () => { onActualSend(); return this.transmitTurn(stage, input); } });
+      run: () => {
+        // 只读恢复不创建发送记录，也不重复统计已保存回包的调用量。
+        if (input.resumeOnly) return this.runtime.runStructuredTurn({ ...input,
+          onCompletedResponse: response => this.store.archiveAssessmentResponse({ ...response, guard, documentId,
+            transmissionId: null, stage, inputSignature, requestSignature: signature,
+            promptHash: stableHash(input.prompt), outputSchema: input.outputSchema }) });
+        onActualSend();
+        return this.transmitTurn(stage, input, inputSignature, signature);
+      } });
   }
 
-  private async transmitTurn(stage: string, input: Parameters<StructuredRuntime['runStructuredTurn']>[0]) {
+  private async transmitTurn(stage: string, input: Parameters<StructuredRuntime['runStructuredTurn']>[0],
+    inputSignature: string, requestSignature: string) {
     if (!this.executionGuard || !this.transmissionDocumentId) return this.runtime.runStructuredTurn(input);
     this.store.assertJobExecutionActive(this.executionGuard, this.transmissionDocumentId);
     const transmissionId = this.store.beginAiTransmission({
       guard: this.executionGuard, documentId: this.transmissionDocumentId, stage
     });
     try {
-      const result = await this.runtime.runStructuredTurn(input);
+      const result = await this.runtime.runStructuredTurn({ ...input,
+        onCompletedResponse: response => this.store.archiveAssessmentResponse({ ...response,
+          guard: this.executionGuard!, documentId: this.transmissionDocumentId!, transmissionId, stage,
+          inputSignature, requestSignature, promptHash: stableHash(input.prompt), outputSchema: input.outputSchema }) });
       this.store.assertJobExecutionActive(this.executionGuard, this.transmissionDocumentId);
-      this.store.finishAiTransmission(transmissionId, 'completed');
+      this.store.finishAssessmentTransmission({ guard: this.executionGuard, documentId: this.transmissionDocumentId,
+        transmissionId, inputSignature, ...result });
       return result;
     } catch (error) {
       // 工作区可能已关闭或任务已撤权；清理失败不能制造迟到写入，也不覆盖真实传输异常。
@@ -720,6 +764,7 @@ export class MemberAssessmentPipeline {
   }
 
   async process(personId: string): Promise<MemberAssessmentExecutionResult> {
+    if (this.executionGuard) this.analysisReferenceDate = this.store.getAssessmentReferenceDate(this.executionGuard, this.analysisReferenceDate);
     const built = buildMemberAssessmentInput(this.store, personId, {
       modelId: this.modelId, reasoningEffort: this.reasoningEffort,
       analysisReferenceDate: this.analysisReferenceDate, webSearchAllowed: this.webSearchAllowed
@@ -797,6 +842,7 @@ export class MemberAssessmentPipeline {
         throw error;
       }
     };
+    const runCompleteReview = createCompleteFocusedReviewer((input) => runCountedTurn('focused_review', input));
     const validationInputFor = (scopeRequest: AssessmentRequestV3, scopePackage: MemberEvidencePackageV3) => ({
       personId, inputSignature: scopeRequest.inputSignature, mode: scopeRequest.mode,
       requestedSystemIds: scopeRequest.requestedSystemIds,
@@ -809,14 +855,15 @@ export class MemberAssessmentPipeline {
       original: MemberAssessmentCandidateV3,
       scopeRequest: AssessmentRequestV3,
       scopePackage: MemberEvidencePackageV3,
-      phase: 'before_review' | 'after_review' = 'before_review'
+      phase: 'before_review' | 'after_review' = 'before_review',
+      knowledgeFailures: readonly { sourceId: string; code: string }[] = []
     ): Promise<{ candidate: MemberAssessmentCandidateV3 | null; heldTargetIds: string[]; rebuiltNodeIds: string[]; reason: string | null }> => {
       const validationInput = validationInputFor(scopeRequest, scopePackage);
       const initial = pruneUnreferencedInvalidKnowledge(
         canonicalizeAssessmentKnowledge(normalizeAssessmentStructuralFields(original), scopePackage), scopePackage.knowledge);
       let candidate = normalizeNewDocumentedPlanTitles(phase === 'before_review'
         ? bindAssessmentSourceInstructions(initial, scopePackage.facts, scopePackage.evidenceCatalog).candidate : initial,
-      scopePackage.evidenceCatalog);
+      scopePackage.evidenceCatalog, scopePackage.facts);
       let heldTargetIds: string[] = [];
       let rebuiltNodeIds: string[] = [];
       const pendingHabits = new Map<string, MemberAssessmentCandidateV3['actions'][number]>();
@@ -827,6 +874,12 @@ export class MemberAssessmentPipeline {
           candidate.actions.find((action) => action.id === id)?.firstStep
           !== binding.candidate.actions.find((action) => action.id === id)?.firstStep)
           .map((id) => `source_instruction:${id}:source_text_changed`)];
+        for (const expected of scopePackage.sourceInstructionRequests ?? []) {
+          const actions = candidate.actions.filter(action => action.sourceInstructionObservationId === expected.observationId);
+          for (const action of actions) if (actions.length !== 1 || !sourceInstructionActionMatches(action, expected)) {
+            bindingIssues.push(`source_instruction:${action.id}:historical_source_fields_changed`);
+          }
+        }
         const checked = filterAssessmentReviewIssues(candidate, [...validation.issues, ...bindingIssues],
           semanticReviewReceipts, scopePackage.evidenceCatalog);
         const issues = phase === 'before_review'
@@ -891,9 +944,10 @@ export class MemberAssessmentPipeline {
       for (let pass = 0; pass <= maxRepairTurns; pass += 1) {
         let validation = validateCandidate();
         // 与现有局部修复合并，一次补齐本轮全部重点主题；不追加无上限的质量重试。
-        if (phase === 'before_review' && pass === 0 && repairTurns === 0) {
+        if (phase === 'before_review' && pass === 0 && repairTurns < maxRepairTurns) {
           validation = { ...validation, issues: [...validation.issues, ...findMissingAssessmentComparisons(candidate),
-            ...assessmentLimitationPreparationIssues(candidate, scopePackage.evidenceCatalog)] };
+            ...assessmentLimitationPreparationIssues(candidate, scopePackage.evidenceCatalog),
+            ...knowledgeAvailabilityPreparationIssues(candidate, knowledgeFailures)] };
         }
         if (validation.issues.length === 0) return { candidate, heldTargetIds, rebuiltNodeIds, reason: null };
         // 身份、系统范围或重复 ID 不是可自由改写的局部错误。
@@ -941,7 +995,8 @@ export class MemberAssessmentPipeline {
         });
         repairTurns += 1;
         const repaired = await runCountedTurn('assessment_repair', {
-          prompt: buildP03Prompt(transportedRequest, repairTransport.packet,
+          prompt: buildP03Prompt({ ...transportedRequest, ...(knowledgeFailures.length
+            ? { knowledgeReadFailures: repairTransport.aliasCandidate(knowledgeFailures) } : {}) }, repairTransport.packet,
             repairTransport.aliasCandidate(targetIds.map((id) => ({ targetId: id, ...assessmentRepairNode(candidate, id)! })))),
           outputSchema: repairOutputSchema, allowWebSearch: false
         });
@@ -1000,7 +1055,7 @@ export class MemberAssessmentPipeline {
           if (pendingHabits.size > 0 && repairTurns < maxRepairTurns) continue;
         } else {
           // 先核对 P03 修改范围，再对允许修改的新候选标题归一，不能掩盖越权改写。
-          candidate = normalizeNewDocumentedPlanTitles(repairedCandidate, scopePackage.evidenceCatalog);
+          candidate = normalizeNewDocumentedPlanTitles(repairedCandidate, scopePackage.evidenceCatalog, scopePackage.facts);
         }
         // 独立改写必须实质撤去失效前提；只删引用/改标签不算修复。通过后仍交给唯一 P04。
         const invalidHabitRepairs: string[] = [];
@@ -1066,15 +1121,53 @@ export class MemberAssessmentPipeline {
     const parsed = memberAssessmentCandidateV3Schema.safeParse(
       transport.restoreOutput(generated.output));
     if (!parsed.success) return reject('assessment_schema_invalid');
-    const originalPriorityTopics = assessmentPriorityTopicKeys(parsed.data);
+    const comparisonRequests = evidencePackage.comparisonRequests ?? [];
+    const originalPriorityTopics = [...new Set([...assessmentPriorityTopicKeys(parsed.data),
+      ...comparisonRequests.map((item) => item.topicKey)])];
     reviewAudit = new AssessmentReviewAuditCollector(personId, request.inputSignature, parsed.data, { ...generated, stage: 'p02' });
-    const validated = await validateAndRepair(parsed.data, analysisRequest, analysisPackage);
-    if (!validated.candidate) return reject(validated.reason ?? 'assessment_validation_failed');
-    let candidate = validated.candidate;
+    let initialCandidate = parsed.data;
+    const sourceInstructionRequests = evidencePackage.sourceInstructionRequests ?? [];
+    const missingInstructions = missingSourceInstructions(initialCandidate, sourceInstructionRequests);
+    if (missingInstructions.length) {
+      // 一次有界补齐阶段占共享P03预算的一次；每组完整回包沿既有签名断点复用。
+      repairTurns += 1;
+      for (const group of sourceInstructionCompletionGroups(missingInstructions)) {
+        const schema = sourceInstructionAdditionSchema(personId, request.inputSignature, group.length);
+        const completed = await runCountedTurn('assessment_repair', {
+          prompt: buildSourceInstructionCompletionPrompt(transport.aliasCandidate({ personId,
+            inputSignature: request.inputSignature,
+            targets: group.map(item => ({ ...item, targetId: sourceInstructionAdditionId(item) })) }), transport.packet),
+          outputSchema: z.toJSONSchema(schema, { target: 'draft-7' }) as Record<string, unknown>, allowWebSearch: false
+        });
+        const addition = schema.safeParse(transport.restoreOutput(completed.output));
+        if (!addition.success) return reject('source_instruction_completion_schema_invalid');
+        const combined = appendSourceInstructions(initialCandidate, addition.data.actions, group, evidencePackage);
+        if (!combined) return reject('source_instruction_completion_scope_invalid');
+        reviewAudit.registerGenerated(combined, addition.data.actions.map(action => action.id), { ...completed, stage: 'p03' });
+        initialCandidate = combined;
+      }
+    }
+    const missingComparisons = missingComparisonRequests(initialCandidate, comparisonRequests, evidencePackage.evidenceCatalog);
+    if (missingComparisons.length) {
+      // 与普通 P03 共享两次预算；仅一次补齐缺失主题，完整请求断点负责恢复时复用回包。
+      repairTurns += 1;
+      const schema = comparisonAdditionSchema(personId, request.inputSignature, missingComparisons.length);
+      const completed = await runCountedTurn('assessment_repair', {
+        prompt: buildComparisonCompletionPrompt(transport.aliasCandidate({ personId, inputSignature: request.inputSignature,
+          targets: missingComparisons.map((item) => ({ ...item, targetId: comparisonAdditionId(item) })) }), transport.packet),
+        outputSchema: z.toJSONSchema(schema, { target: 'draft-7' }) as Record<string, unknown>, allowWebSearch: false
+      });
+      const addition = schema.safeParse(transport.restoreOutput(completed.output));
+      if (!addition.success) return reject('comparison_completion_schema_invalid');
+      const combined = appendComparisonClaims(initialCandidate, addition.data.claims, missingComparisons, evidencePackage);
+      if (!combined) return reject('comparison_completion_scope_invalid');
+      reviewAudit.registerGenerated(combined, addition.data.claims.map((claim) => claim.id), { ...completed, stage: 'p03' });
+      initialCandidate = combined;
+    }
     // 只按本次已授权联网范围读取实际使用的官方公共知识页；不发送患者查询或报告原文。
     // 网页正文是外部待核对材料，不因 HTTP 成功就取得临床支持或发布权限。
-    const retrievedKnowledge = this.executionGuard && this.transmissionDocumentId && request.webSearchAllowed
-      ? (await resolveAssessmentKnowledgeContent(candidate, { assertActive: assertInputStillAuthorized,
+    const knowledgeResult = this.executionGuard && this.transmissionDocumentId && request.webSearchAllowed
+      ? (await resolveAssessmentKnowledgeContent(canonicalizeAssessmentKnowledge(initialCandidate, analysisPackage), { assertActive: assertInputStillAuthorized,
         ...(this.knowledgeTransport ? { transport: this.knowledgeTransport } : {}),
         cacheRead: async (key) => this.store.getAssessmentTurnCheckpoint(this.executionGuard!, this.transmissionDocumentId!,
           stableHash({ kind: 'official_knowledge_content', key, inputSignature: request.inputSignature })) as OfficialKnowledgeReceipt | null,
@@ -1083,12 +1176,51 @@ export class MemberAssessmentPipeline {
           signature: stableHash({ kind: 'official_knowledge_content', key, inputSignature: request.inputSignature }), output }),
         onDiagnostic: (diagnostic) => this.store.saveAssessmentKnowledgeRetrievalDiagnostic({
           guard: this.executionGuard!, documentId: this.transmissionDocumentId!,
-          inputSignature: request.inputSignature, ...diagnostic }) })).retrieved
-      : [];
-    let heldTargetIds = [...validated.heldTargetIds];
-    let rebuiltNodeIds = [...validated.rebuiltNodeIds];
+          inputSignature: request.inputSignature, ...diagnostic }) }))
+      : { retrieved: [], failures: [] };
+    const retrievedKnowledge = knowledgeResult.retrieved;
+    let candidate = initialCandidate;
+    let heldTargetIds: string[] = [];
+    let rebuiltNodeIds: string[] = [];
     let reviewedTargetIds: string[] = [];
     let validationMode: MemberAssessmentSnapshotV3['validationMode'] = 'local_only';
+    if (this.reviewPolicy === 'model') {
+      candidate = canonicalizeAssessmentKnowledge(normalizeAssessmentStructuralFields(candidate), evidencePackage);
+      const technicalIssues = validateModelReviewedAssessment(candidate, evidencePackage, request);
+      if (technicalIssues.length) return reject(technicalIssues[0]!);
+      const targets = [candidate.overview.id, ...candidate.systems.map(node => node.id),
+        ...candidate.claims.map(node => node.id), ...candidate.actions.map(node => node.id),
+        ...candidate.questions.map(node => node.id), ...candidate.knowledgeSources.map(node => node.id)];
+      this.onStage?.('review_derived');
+      const original = candidate;
+      const reviewed = await runCompleteReview({ request: { personId, inputSignature: request.inputSignature,
+        targets, reviewPolicy: 'model_semantics_v1', finalDependencyGraph: true,
+        knowledgeOnlyTargetIds: candidate.knowledgeSources.map(node => node.id),
+        reasons: ['complete_model_review', 'source_instruction_coverage', 'unresolved_source_scope'] },
+        sourceContext: focusedReviewSourceContext(candidate, targets, evidencePackage, request.analysisReferenceDate, retrievedKnowledge),
+        targetNodes: targets.map(id => ({ id, node: targetNode(candidate, id) }))
+      }).catch((error: unknown) => { throw error instanceof FocusedReviewCoverageRecoveryError ? error.cause : error; });
+      if (!reviewed.ok) return reject(reviewed.reason);
+      for (const receipt of reviewed.receipts) reviewAudit.record(original, 'p04',
+        { ...receipt.response, stage: 'p04' }, receipt.results, receipt.requestedTargetIds);
+      const applied = applyModelAssessmentReview(original, reviewed.review, targets);
+      if (!applied) return reject('model_review_result_incomplete');
+      const finalIssues = validateModelReviewedAssessment(applied.candidate, evidencePackage, request);
+      if (finalIssues.length) return reject(finalIssues[0]!);
+      candidate = applied.candidate;
+      heldTargetIds = applied.heldTargetIds;
+      reviewedTargetIds = targets.filter(id => !original.knowledgeSources.some(source => source.id === id));
+      validationMode = 'local_and_focused_review';
+      for (const id of reviewedTargetIds) {
+        const hash = assessmentReviewNodeHash(candidate, id);
+        if (hash) semanticReviewReceipts.set(id, hash);
+      }
+    } else {
+    const validated = await validateAndRepair(initialCandidate, analysisRequest, analysisPackage, 'before_review', knowledgeResult.failures);
+    if (!validated.candidate) return reject(validated.reason ?? 'assessment_validation_failed');
+    candidate = validated.candidate;
+    heldTargetIds = [...validated.heldTargetIds];
+    rebuiltNodeIds = [...validated.rebuiltNodeIds];
     // 只保留本批 P02 原已有的关注状态；来源隔离仍先回退中性，不能从历史快照或剩余条数猜状态。
     // 主 P04 可以基于最终存活支持明确恢复同一个状态，正常类状态不在此权限内。
     const rebuiltSystemStatusRestorations: RebuiltSystemStatusRestoration[] = candidate.systems.flatMap((system) => {
@@ -1112,52 +1244,53 @@ export class MemberAssessmentPipeline {
     // 文字规则认出“诊断”也不代表病史主体和限定已被证明；来源归因统一由同次模型复核。
     const documentedClaimIds = candidate.claims.filter((claim) => claim.diagnosticStatus === 'documented').map((claim) => claim.id);
     const limitationTargetIds = assessmentLimitationConsistencyTargets(candidate);
+    const conclusionConsistencyTargetIds = assessmentConclusionConsistencyTargets(candidate);
     // 无历史的范围说明沿既有风险路由；真正的变化判断并入同一次复核，不逐主题增开调用。
     const comparisonTargetIds = candidate.claims.filter((claim) => claim.changeAssessment
       && claim.changeAssessment.direction !== 'first_record').map((claim) => claim.id);
     const clinicalTargetIds = focusedReviewDependencyClosure(candidate,
       [...new Set([...route.targetIds, ...knowledgeClinicalTargetIds, ...independentHabitTargets,
         ...semanticRoute.targetIds, ...boundInstructionIds, ...documentedClaimIds, ...limitationTargetIds, ...comparisonTargetIds,
+        ...conclusionConsistencyTargetIds,
+        ...unresolvedScopeReviewTargets(candidate, evidencePackage),
         ...rebuiltSystemStatusRestorations.map((item) => item.targetId)])]);
     const targetIds = [...new Set([...clinicalTargetIds, ...knowledgeRoute.targetIds])];
     const knowledgeOnlyTargetIds = knowledgeRoute.targetIds.filter((id) => !clinicalTargetIds.includes(id));
     if (targetIds.length > 0) {
       this.onStage?.('review_derived');
       const targetNodes = targetIds.map((id) => ({ id, node: targetNode(candidate, id) }));
-      const sourceContext = focusedReviewSourceContext(candidate, targetIds, evidencePackage, request.analysisReferenceDate, retrievedKnowledge);
+      const sourceContext = focusedReviewSourceContext(candidate, targetIds, evidencePackage, request.analysisReferenceDate,
+        retrievedKnowledge, { allowActionDependencyRebinding: true });
       const offeredActionDependencyRebindings = buildActionDependencyRebindings(candidate, clinicalTargetIds,
         sourceContext, evidencePackage.evidenceCatalog);
-      const reviewed = await runCountedTurn('focused_review', {
-        prompt: buildP04Prompt({ personId, inputSignature: request.inputSignature, targets: targetIds,
+      const reviewed = await runCompleteReview({
+        request: { personId, inputSignature: request.inputSignature, targets: targetIds,
           knowledgeOnlyTargetIds, finalDependencyGraph: true, rebuiltSystemStatusRestorations,
           actionDependencyRebindings: offeredActionDependencyRebindings.map((permission) => ({ targetId: permission.targetId,
             allowedClaimIds: permission.claims.map((claim) => claim.id) })),
           reasons: [...route.reasons, ...knowledgeRoute.reasons,
             ...comparisonTargetIds.map((id) => `longitudinal_interpretation:${id}`),
+            ...conclusionConsistencyTargetIds.map((id) => `dependency_conclusion_consistency:${id}`),
             ...limitationTargetIds.map((id) => `limitation_source_consistency:${id}`),
             ...semanticRoute.semanticIssues.map((issue) => `semantic_review:${issue}`),
             ...documentedClaimIds.map((id) => `documented_attribution_review:${id}`),
             ...boundInstructionIds.map((id) => `source_instruction_role_review:${id}`),
             ...independentHabitTargets.map((id) => `independent_habit_basis_review:${id}`),
-            ...knowledgeClinicalTargetIds.map((id) => `knowledge_dependent_clinical_review:${id}`)] }, sourceContext, targetNodes),
-        outputSchema: reviewOutputSchema, allowWebSearch: false
+            ...knowledgeClinicalTargetIds.map((id) => `knowledge_dependent_clinical_review:${id}`)] }, sourceContext, targetNodes
+      }).catch((error: unknown) => {
+        // 保留原传输、取消及撤权错误分类，供任务正常断点恢复。
+        throw error instanceof FocusedReviewCoverageRecoveryError ? error.cause : error;
       });
-      const reviewParsed = clinicalFocusedReviewV1Schema.safeParse(reviewed.output);
-      if (!reviewParsed.success) return reject('focused_review_schema_invalid');
+      if (!reviewed.ok) return reject(reviewed.reason);
+      const reviewParsed = { data: reviewed.review };
       const receivedReviewResults = reviewParsed.data.results;
       const evidenceResolutionTargetIds = receivedReviewResults.filter((result) =>
         (result.evidenceResolutionProofs?.length ?? 0) > 0).map((result) => result.targetId);
-      let missingReviewIds: string[];
-      try {
-        const coverage = completeFocusedReviewCoverage(candidate, reviewParsed.data, targetIds);
-        missingReviewIds = coverage.missingIds;
-        reviewParsed.data.results = coverage.review.results;
-      } catch (error) { return reject(error instanceof Error ? error.message : 'focused_review_invalid'); }
       const originalCandidate = candidate;
       let actionDependencyRebindings: ActionDependencyRebinding[] = [];
       let evidenceResolutions: AssessmentEvidenceResolution[] = [];
-      reviewAudit.record(originalCandidate, 'p04', { ...reviewed, stage: 'p04' }, receivedReviewResults, targetIds);
-      reviewAudit.localReasons(missingReviewIds, ['review_receipt_missing']);
+      for (const receipt of reviewed.receipts) reviewAudit.record(originalCandidate, 'p04',
+        { ...receipt.response, stage: 'p04' }, receipt.results, receipt.requestedTargetIds);
       // 仅追加固定技术类别；不保存模型解释、患者正文或具体前提内容，也不回填旧任务。
       const boundaryReasons = new Map<string, Set<FocusedReviewBoundaryReason>>();
       const recordBoundaryReasons = (id: string, ...reasons: FocusedReviewBoundaryReason[]) => {
@@ -1171,7 +1304,7 @@ export class MemberAssessmentPipeline {
         recordBoundaryReasons(id, ...(phase ? [phase] : []), ...inspectAssessmentReviewBoundary(originalCandidate,
           value, id, evidencePackage.evidenceCatalog, request.analysisReferenceDate,
           evidencePackage.knowledge.map((source) => source.id), rebuiltSystemStatusRestorations, actionDependencyRebindings,
-          evidenceResolutions, evidenceResolutionTargetIds).reasonCodes);
+          evidenceResolutions, evidenceResolutionTargetIds, evidencePackage).reasonCodes);
       };
       const boundaryDiagnostics = (id: string) => boundaryReasons.get(id)?.size
         ? { boundaryReasonCodes: [...boundaryReasons.get(id)!] } : {};
@@ -1212,7 +1345,7 @@ export class MemberAssessmentPipeline {
       heldTargetIds = [...new Set([...heldTargetIds, ...applied.heldTargetIds])];
       rebuiltNodeIds = [...new Set([...rebuiltNodeIds, ...applied.rebuiltNodeIds])];
       for (const result of reviewParsed.data.results) if (result.verdict === 'hold') recordBoundaryReasons(result.targetId,
-        missingReviewIds.includes(result.targetId) ? 'review_receipt_missing' : 'reviewer_hold');
+        'reviewer_hold');
       for (const id of applied.heldTargetIds) {
         const before = originalCandidate.actions.find((action) => action.id === id);
         const question = originalCandidate.questions.find((node) => node.id === id);
@@ -1234,7 +1367,7 @@ export class MemberAssessmentPipeline {
         }
       }
       // 来源审查不能显示成临床重点复核，也不能把撤下引用记录成隔离个人内容。
-      reviewedTargetIds = clinicalTargetIds.filter((id) => !missingReviewIds.includes(id));
+      reviewedTargetIds = clinicalTargetIds;
       validationMode = clinicalTargetIds.length > 0 ? 'local_and_focused_review' : 'local_only';
       const priorReasons = new Set(route.reasons);
       const explicitlyHeldClaims = new Set(reviewParsed.data.results.filter((result) => result.verdict === 'hold'
@@ -1257,7 +1390,7 @@ export class MemberAssessmentPipeline {
       const preservedBoundary = (value: MemberAssessmentCandidateV3, id: string) => clinicalTargetIds.includes(id)
         && (focusedReviewBoundaryPreserved(originalCandidate, value, id, evidencePackage.evidenceCatalog, request.analysisReferenceDate,
           evidencePackage.knowledge.map((source) => source.id), rebuiltSystemStatusRestorations, actionDependencyRebindings,
-          evidenceResolutions, evidenceResolutionTargetIds)
+          evidenceResolutions, evidenceResolutionTargetIds, evidencePackage)
           || passiveQuestionDependencyCleanup(value, id));
       const changedHighTargets = (value: MemberAssessmentCandidateV3): string[] => {
         const after = routeFocusedReview(value);
@@ -1439,7 +1572,7 @@ export class MemberAssessmentPipeline {
       }
       isolateUnreviewedFinalDependencies();
       // 日常建议正文没改，但前提已被后置校验纠正时，取得一次绑定最终输入的新回执。
-      // 只接受原正文的明确pass；replace/hold/缺回执都不能沿用旧通过，也不递归补核。
+      // 只接受原正文的明确pass；replace/hold不能沿用旧通过，缺回执共用一次有限补核。
       const finalHabitResults = new Map<string, ClinicalFocusedReviewV1['results'][number]>();
       const finalHabitHashes = new Map<string, string>();
       const finalHabitTargets = findChangedHabitPremiseReviewIds(focusedCandidate, candidate,
@@ -1448,31 +1581,27 @@ export class MemberAssessmentPipeline {
       if (finalHabitTargets.length > 0) {
         const finalHabitGraph = structuredClone(candidate);
         try {
-          const supplement = await runCountedTurn('focused_review', {
-            prompt: buildP04Prompt({ personId, inputSignature: request.inputSignature, targets: finalHabitTargets,
+          const supplement = await runCompleteReview({
+            request: { personId, inputSignature: request.inputSignature, targets: finalHabitTargets,
               finalDependencyGraph: true, recoveryMode: 'final_habit_premises',
               reasons: finalHabitTargets.map((id) => `final_habit_premise_review:${id}`) },
-            focusedReviewSourceContext(finalHabitGraph, finalHabitTargets, evidencePackage, request.analysisReferenceDate, retrievedKnowledge),
-            finalHabitTargets.map((id) => ({ id, node: targetNode(finalHabitGraph, id) }))),
-            outputSchema: reviewOutputSchema, allowWebSearch: false
+            sourceContext: focusedReviewSourceContext(finalHabitGraph, finalHabitTargets, evidencePackage, request.analysisReferenceDate, retrievedKnowledge),
+            targetNodes: finalHabitTargets.map((id) => ({ id, node: targetNode(finalHabitGraph, id) }))
           });
-          const fresh = clinicalFocusedReviewV1Schema.safeParse(supplement.output);
-          if (fresh.success && fresh.data.personId === personId && fresh.data.inputSignature === request.inputSignature
-            && fresh.data.results.length === finalHabitTargets.length
-            && new Set(fresh.data.results.map((item) => item.targetId)).size === finalHabitTargets.length
-            && fresh.data.results.every((item) => finalHabitTargets.includes(item.targetId))) {
-            reviewAudit.record(finalHabitGraph, 'p04', { ...supplement, stage: 'p04' }, fresh.data.results);
-            for (const result of fresh.data.results) {
-              finalHabitResults.set(result.targetId, result);
-              const hash = assessmentReviewNodeHash(finalHabitGraph, result.targetId);
-              if (result.verdict === 'pass' && result.replacement === null && !result.evidenceResolutionProofs?.length
-                && hash && hash === assessmentReviewNodeHash(candidate, result.targetId)) {
-                finalHabitHashes.set(result.targetId, hash);
-                semanticReviewReceipts.set(result.targetId, hash);
-              }
+          if (!supplement.ok) return reject(supplement.reason);
+          for (const receipt of supplement.receipts) reviewAudit.record(finalHabitGraph, 'p04',
+            { ...receipt.response, stage: 'p04' }, receipt.results, receipt.requestedTargetIds);
+          for (const result of supplement.review.results) {
+            finalHabitResults.set(result.targetId, result);
+            const hash = assessmentReviewNodeHash(finalHabitGraph, result.targetId);
+            if (result.verdict === 'pass' && result.replacement === null && !result.evidenceResolutionProofs?.length
+              && hash && hash === assessmentReviewNodeHash(candidate, result.targetId)) {
+              finalHabitHashes.set(result.targetId, hash);
+              semanticReviewReceipts.set(result.targetId, hash);
             }
-          } else repairFailureReasons.push('final_habit_review_invalid');
+          }
         } catch (error) {
+          if (error instanceof FocusedReviewCoverageRecoveryError) throw error.cause;
           const code = getCodexTurnFailureDetails(error)?.code;
           if (code !== 'CODEX_MODEL_BUSY' && code !== 'CODEX_CONNECTION_FAILED'
             && !(error instanceof Error && error.message === 'CODEX_TURN_TIMEOUT')) throw error;
@@ -1556,7 +1685,7 @@ export class MemberAssessmentPipeline {
       for (const mainResult of reviewParsed.data.results.filter((item) => clinicalTargetIds.includes(item.targetId))) {
         const result = finalHabitResults.get(mainResult.targetId) ?? mainResult;
         focusedReviewDiagnostics.push({ targetId: result.targetId, verdict: result.verdict,
-          reviewOrigin: missingReviewIds.includes(result.targetId) ? 'local_dependency_guard' : 'model',
+          reviewOrigin: 'model',
           outcome: heldTargetIds.includes(result.targetId) ? dependentActionIds.has(result.targetId) ? 'dependency_held' : 'held'
             : dependentActionIds.has(result.targetId) ? 'dependency_repaired' : 'retained',
           ...(boundaryHeldIds.has(result.targetId) ? { reasonCodes: ['focused_scope_boundary_changed'] }
@@ -1656,66 +1785,63 @@ export class MemberAssessmentPipeline {
           const recoveryTargets = eligibleRewrites.filter((action) => !invalidIds.includes(action.id)).map((action) => action.id);
           if (recoveryTargets.length > 0) {
             const recoveryKnowledgeReview = routeKnowledgeAttributionReview(recoveryCandidate, evidencePackage.knowledge);
-            const supplement = await runCountedTurn('focused_review', {
-              prompt: buildP04Prompt({ personId, inputSignature: request.inputSignature, targets: recoveryTargets,
+            const supplement = await runCompleteReview({
+              request: { personId, inputSignature: request.inputSignature, targets: recoveryTargets,
                 finalDependencyGraph: true, recoveryMode: 'late_independent_habits',
                 reasons: [...recoveryTargets.map((id) => `independent_habit_basis_review:${id}`),
                   ...recoveryKnowledgeReview.reasons.filter((_reason, index) =>
                     recoveryTargets.includes(recoveryKnowledgeReview.targetIds[index]!))] },
-              focusedReviewSourceContext(recoveryCandidate, recoveryTargets, evidencePackage, request.analysisReferenceDate, retrievedKnowledge),
-              recoveryTargets.map((id) => ({ id, node: targetNode(recoveryCandidate, id) }))),
-              outputSchema: reviewOutputSchema, allowWebSearch: false
+              sourceContext: focusedReviewSourceContext(recoveryCandidate, recoveryTargets, evidencePackage, request.analysisReferenceDate, retrievedKnowledge),
+              targetNodes: recoveryTargets.map((id) => ({ id, node: targetNode(recoveryCandidate, id) }))
             });
-            const supplementalReview = clinicalFocusedReviewV1Schema.safeParse(supplement.output);
-            if (supplementalReview.success && supplementalReview.data.personId === personId
-              && supplementalReview.data.inputSignature === request.inputSignature
-              && supplementalReview.data.results.length === recoveryTargets.length
-              && new Set(supplementalReview.data.results.map((item) => item.targetId)).size === recoveryTargets.length
-              && supplementalReview.data.results.every((item) => recoveryTargets.includes(item.targetId))) {
-              let recoveryApplied: ReturnType<typeof applyFocusedReview> | null = null;
-              try { recoveryApplied = applyFocusedReview(recoveryCandidate, supplementalReview.data, recoveryTargets, { finalDependencyGraph: true }); }
-              catch { repairFailureReasons.push('late_independent_habit_review_invalid'); }
-              if (recoveryApplied) {
-                reviewAudit.record(recoveryCandidate, 'p04', { ...supplement, stage: 'p04' }, supplementalReview.data.results);
-                const acceptedActions = recoveryApplied.candidate.actions.filter((action) => recoveryTargets.includes(action.id)
-                  && isIndependentHabitRepairReplacement(originalCandidate.actions.find((before) => before.id === action.id)!, action,
-                    recoveryEvidenceScopes.get(action.id))
-                  && focusedReviewBoundaryPreserved(recoveryCandidate, recoveryApplied!.candidate, action.id,
-                    evidencePackage.evidenceCatalog, request.analysisReferenceDate, evidencePackage.knowledge.map((source) => source.id)));
-                const checkedCandidate = { ...candidate, actions: [...candidate.actions, ...acceptedActions] };
-                const recoveryReceipts = new Map(semanticReviewReceipts);
-                acceptedActions.forEach((action) => {
-                  const hash = assessmentReviewNodeHash(checkedCandidate, action.id);
-                  if (hash) recoveryReceipts.set(action.id, hash);
-                });
-                const finalIssues = filterAssessmentReviewIssues(checkedCandidate,
-                  validateAssessmentCandidate(checkedCandidate, validationInputFor(analysisRequest, analysisPackage)).issues,
-                  recoveryReceipts, evidencePackage.evidenceCatalog);
-                const finalInvalidIds = isolatableTargets(checkedCandidate, finalIssues)
-                  ?? (finalIssues.length ? recoveryTargets : []);
-                const publishedActions = acceptedActions.filter((action) => !finalInvalidIds.includes(action.id));
-                candidate = { ...candidate, actions: [...candidate.actions, ...publishedActions] };
-                const recoveredIds = new Set(publishedActions.map((action) => action.id));
-                heldTargetIds = heldTargetIds.filter((id) => !recoveredIds.has(id));
-                recoveryDiagnostic.heldTargetIds = recoverableIds.filter((id) => !recoveredIds.has(id));
-                recoveryDiagnostic.remainingIssues = finalIssues;
-                reviewedTargetIds = [...new Set([...reviewedTargetIds, ...recoveryTargets])];
-                publishedActions.forEach((action) => {
-                  const hash = assessmentReviewNodeHash(candidate, action.id);
-                  if (hash) semanticReviewReceipts.set(action.id, hash);
-                });
-                // 同 ID 的最终独立版本有新回执，诊断不能仍称该行动未发布。
-                for (const diagnostic of focusedReviewDiagnostics) if (recoveredIds.has(diagnostic.targetId)) {
-                  diagnostic.outcome = 'dependency_repaired';
-                  delete diagnostic.reasonCodes;
-                }
-                recoveryTargets.filter((id) => !recoveredIds.has(id)).forEach((id) =>
-                  reviewAudit?.localReasons([id], ['late_independent_habit_review_held']));
+            if (!supplement.ok) return reject(supplement.reason);
+            const supplementalReview = { data: supplement.review };
+            let recoveryApplied: ReturnType<typeof applyFocusedReview> | null = null;
+            try { recoveryApplied = applyFocusedReview(recoveryCandidate, supplementalReview.data, recoveryTargets, { finalDependencyGraph: true }); }
+            catch { repairFailureReasons.push('late_independent_habit_review_invalid'); }
+            if (recoveryApplied) {
+              for (const receipt of supplement.receipts) reviewAudit.record(recoveryCandidate, 'p04',
+                { ...receipt.response, stage: 'p04' }, receipt.results, receipt.requestedTargetIds);
+              const acceptedActions = recoveryApplied.candidate.actions.filter((action) => recoveryTargets.includes(action.id)
+                && isIndependentHabitRepairReplacement(originalCandidate.actions.find((before) => before.id === action.id)!, action,
+                  recoveryEvidenceScopes.get(action.id))
+                && focusedReviewBoundaryPreserved(recoveryCandidate, recoveryApplied!.candidate, action.id,
+                  evidencePackage.evidenceCatalog, request.analysisReferenceDate, evidencePackage.knowledge.map((source) => source.id),
+                  [], [], [], [], evidencePackage));
+              const checkedCandidate = { ...candidate, actions: [...candidate.actions, ...acceptedActions] };
+              const recoveryReceipts = new Map(semanticReviewReceipts);
+              acceptedActions.forEach((action) => {
+                const hash = assessmentReviewNodeHash(checkedCandidate, action.id);
+                if (hash) recoveryReceipts.set(action.id, hash);
+              });
+              const finalIssues = filterAssessmentReviewIssues(checkedCandidate,
+                validateAssessmentCandidate(checkedCandidate, validationInputFor(analysisRequest, analysisPackage)).issues,
+                recoveryReceipts, evidencePackage.evidenceCatalog);
+              const finalInvalidIds = isolatableTargets(checkedCandidate, finalIssues)
+                ?? (finalIssues.length ? recoveryTargets : []);
+              const publishedActions = acceptedActions.filter((action) => !finalInvalidIds.includes(action.id));
+              candidate = { ...candidate, actions: [...candidate.actions, ...publishedActions] };
+              const recoveredIds = new Set(publishedActions.map((action) => action.id));
+              heldTargetIds = heldTargetIds.filter((id) => !recoveredIds.has(id));
+              recoveryDiagnostic.heldTargetIds = recoverableIds.filter((id) => !recoveredIds.has(id));
+              recoveryDiagnostic.remainingIssues = finalIssues;
+              reviewedTargetIds = [...new Set([...reviewedTargetIds, ...recoveryTargets])];
+              publishedActions.forEach((action) => {
+                const hash = assessmentReviewNodeHash(candidate, action.id);
+                if (hash) semanticReviewReceipts.set(action.id, hash);
+              });
+              // 同 ID 的最终独立版本有新回执，诊断不能仍称该行动未发布。
+              for (const diagnostic of focusedReviewDiagnostics) if (recoveredIds.has(diagnostic.targetId)) {
+                diagnostic.outcome = 'dependency_repaired';
+                delete diagnostic.reasonCodes;
               }
-            } else repairFailureReasons.push('late_independent_habit_review_invalid');
+              recoveryTargets.filter((id) => !recoveredIds.has(id)).forEach((id) =>
+                reviewAudit?.localReasons([id], ['late_independent_habit_review_held']));
+            }
           }
         } else repairFailureReasons.push(merged.reason ?? 'late_independent_habit_repair_outside_scope');
         } catch (error) {
+          if (error instanceof FocusedReviewCoverageRecoveryError) throw error.cause;
           // 可选补救遇到短时服务故障，只保留这些行动的缺口；取消、撤授权、版本冲突仍中止发布。
           const code = getCodexTurnFailureDetails(error)?.code;
           if (code !== 'CODEX_MODEL_BUSY' && code !== 'CODEX_CONNECTION_FAILED'
@@ -1745,24 +1871,28 @@ export class MemberAssessmentPipeline {
         if (merged.candidate && repairParsed.success && repairChangedOnlyAllowed(aggregateRecovery.baseline, merged.candidate, ids)) {
           reviewAudit.record(aggregateRecovery.baseline, 'p03_after_review', { ...repaired, stage: 'p03' }, repairParsed.data.results, ids);
           const rewritten = merged.candidate;
-          const targets = ids.filter((id) => repairParsed.data.results.some((result) => result.targetId === id && result.verdict === 'replace')
-            && finalAggregateReplacementPreserved(aggregateRecovery, rewritten, id, evidencePackage.evidenceCatalog, request.analysisReferenceDate));
+          const targets = ids.filter((id) => {
+            if (!repairParsed.data.results.some((result) => result.targetId === id && result.verdict === 'replace')) return false;
+            const scope = inspectFinalAggregateReplacement(aggregateRecovery, rewritten, id,
+              evidencePackage.evidenceCatalog, request.analysisReferenceDate);
+            if (!scope.preserved) reviewAudit.localReasons([id], ['final_aggregate_repair_scope_not_preserved', ...scope.reasonCodes]);
+            return scope.preserved;
+          });
           if (targets.length > 0) {
-            const reviewed = await runCountedTurn('focused_review', {
-              prompt: buildP04Prompt({ personId, inputSignature: request.inputSignature, targets,
+            const reviewed = await runCompleteReview({
+              request: { personId, inputSignature: request.inputSignature, targets,
                 finalDependencyGraph: true, recoveryMode: 'final_aggregate_summary',
                 reasons: targets.map((id) => `final_aggregate_summary_review:${id}`) },
-              focusedReviewSourceContext(rewritten, targets, evidencePackage, request.analysisReferenceDate, retrievedKnowledge),
-              targets.map((id) => ({ id, node: targetNode(rewritten, id) }))),
-              outputSchema: reviewOutputSchema, allowWebSearch: false
+              sourceContext: focusedReviewSourceContext(rewritten, targets, evidencePackage, request.analysisReferenceDate, retrievedKnowledge),
+              targetNodes: targets.map((id) => ({ id, node: targetNode(rewritten, id) }))
             });
-            const checked = clinicalFocusedReviewV1Schema.safeParse(reviewed.output);
-            if (checked.success && checked.data.personId === personId && checked.data.inputSignature === request.inputSignature
-              && checked.data.results.length === targets.length && new Set(checked.data.results.map((result) => result.targetId)).size === targets.length
-              && checked.data.results.every((result) => targets.includes(result.targetId)
-                && (result.replacement === null || result.replacement.nodeType === assessmentRepairNode(rewritten, result.targetId)?.nodeType
-                  && result.replacement.value.id === result.targetId))) {
-              reviewAudit.record(rewritten, 'p04', { ...reviewed, stage: 'p04' }, checked.data.results);
+            if (!reviewed.ok) return reject(reviewed.reason);
+            const checked = { data: reviewed.review };
+            if (checked.data.results.every((result) => result.replacement === null
+              || result.replacement.nodeType === assessmentRepairNode(rewritten, result.targetId)?.nodeType
+                && result.replacement.value.id === result.targetId)) {
+              for (const receipt of reviewed.receipts) reviewAudit.record(rewritten, 'p04',
+                { ...receipt.response, stage: 'p04' }, receipt.results, receipt.requestedTargetIds);
               // 不接纳复核时再次重写的摘要，避免用旧回执证明一份新文本或变动后的前提。
               const passed = new Set(checked.data.results.filter((result) => result.verdict === 'pass' && result.replacement === null
                 && !result.evidenceResolutionProofs?.length).map((result) => result.targetId));
@@ -1785,11 +1915,12 @@ export class MemberAssessmentPipeline {
               rebuiltNodeIds = rebuiltNodeIds.filter((id) => !accepted.has(id));
               heldTargetIds = heldTargetIds.filter((id) => !accepted.has(id));
               reviewedTargetIds = [...new Set([...reviewedTargetIds, ...accepted])];
-              reviewAudit.localReasons(ids.filter((id) => !accepted.has(id)), ['final_aggregate_summary_not_accepted']);
+              reviewAudit.localReasons(targets.filter((id) => !accepted.has(id)), ['final_aggregate_summary_not_accepted']);
             } else repairFailureReasons.push('final_aggregate_review_invalid');
-          } else reviewAudit.localReasons(ids, ['final_aggregate_repair_scope_not_preserved']);
+          }
         } else repairFailureReasons.push(merged.reason ?? 'final_aggregate_repair_invalid');
       } catch (error) {
+        if (error instanceof FocusedReviewCoverageRecoveryError) throw error.cause;
         const code = getCodexTurnFailureDetails(error)?.code;
         if (code !== 'CODEX_MODEL_BUSY' && code !== 'CODEX_CONNECTION_FAILED'
           && !(error instanceof Error && error.message === 'CODEX_TURN_TIMEOUT')) throw error;
@@ -1798,7 +1929,16 @@ export class MemberAssessmentPipeline {
         reviewAudit.localReasons(ids, ['final_aggregate_temporarily_unavailable']);
       }
     }
+    }
     const publishCandidate = pruneUnusedCatalogKnowledge(canonicalizeAssessmentKnowledge(candidate, evidencePackage));
+    const reviewAuditRecords = reviewAudit.finalize({ heldTargetIds, rebuiltNodeIds,
+      evidenceCatalog: evidencePackage.evidenceCatalog });
+    const sourceInstructionCoverage = reconcileSourceInstructions({ ...publishCandidate,
+      reviewedTargetIds, heldTargetIds, reviewAuditRecords }, sourceInstructionRequests);
+    if (!sourceInstructionCoverage || sourceInstructionCoverage.results.some(result => result.outcome === 'represented'
+      && semanticReviewReceipts.get(result.actionId) !== assessmentReviewNodeHash(publishCandidate, result.actionId))) {
+      return reject('source_instruction_coverage_incomplete');
+    }
     const snapshot: Omit<MemberAssessmentSnapshotV3, 'id' | 'status' | 'generatedAt'> = {
       ...publishCandidate,
       factRevision: built.factRevision, contextRevision: built.contextRevision,
@@ -1806,9 +1946,9 @@ export class MemberAssessmentPipeline {
       promptVersion: MEMBER_ASSESSMENT_PROMPT_VERSION, rulesVersion: MEMBER_ASSESSMENT_RULES_VERSION,
       modelId: this.modelId, reasoningEffort: this.reasoningEffort, validationMode,
       reviewedTargetIds, heldTargetIds,
+      ...(comparisonRequests.length ? { comparisonRequests } : {}),
       comparisonCoverage: assessmentComparisonCoverage(publishCandidate, originalPriorityTopics),
-      reviewAuditRecords: reviewAudit.finalize({ heldTargetIds, rebuiltNodeIds,
-        evidenceCatalog: evidencePackage.evidenceCatalog }),
+      sourceInstructionCoverage, reviewAuditRecords,
       ...(rebuiltNodeIds.length ? { presentation: {
         version: ASSESSMENT_PRESENTATION_VERSION, rebuiltNodeIds
       } } : {}),
@@ -1829,7 +1969,7 @@ export class MemberAssessmentPipeline {
       const code = error instanceof Error ? error.message : '';
       if (['MEMBER_ASSESSMENT_SCHEMA_INVALID', 'MEMBER_ASSESSMENT_REVIEW_AUDIT_INVALID',
         'MEMBER_ASSESSMENT_HELD_OR_DUPLICATE_NODE', 'MEMBER_ASSESSMENT_REFERENCE_INVALID',
-        'MEMBER_ASSESSMENT_REVIEW_AUDIT_EVIDENCE_MISMATCH'].includes(code)) return reject(code);
+        'MEMBER_ASSESSMENT_REVIEW_AUDIT_EVIDENCE_MISMATCH', 'MEMBER_ASSESSMENT_SOURCE_INSTRUCTION_COVERAGE_INVALID'].includes(code)) return reject(code);
       throw error;
     }
     return {

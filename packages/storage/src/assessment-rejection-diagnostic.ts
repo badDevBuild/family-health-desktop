@@ -2,7 +2,17 @@ import { z } from 'zod';
 
 /** 拒绝路径不保存节点、自由错误或原文；未知类别只归为 unknown_validation_issue。 */
 const codes = [
-  'assessment_schema_invalid', 'focused_review_schema_invalid', 'assessment_validation_failed',
+  'source_instruction_completion_schema_invalid', 'source_instruction_completion_scope_invalid',
+  'source_instruction_coverage_incomplete', 'MEMBER_ASSESSMENT_SOURCE_INSTRUCTION_COVERAGE_INVALID',
+  'assessment_schema_invalid', 'focused_review_schema_invalid', 'focused_review_coverage_incomplete',
+  'focused_review_coverage_dependency_changed', 'assessment_validation_failed',
+  'focused_review_capacity_incomplete', 'focused_review_partition_budget_exhausted',
+  'focused_review_preflight_component_capacity', 'focused_review_preflight_group_budget',
+  'focused_review_updated_dependency_capacity', 'focused_review_reference_outside_input',
+  'model_review_result_incomplete', 'source_instruction_preservation', 'unknown_instruction',
+  'unknown_comparison_evidence', 'system_outside_scope',
+  'focused_review_partition_dependency_changed',
+  'comparison_completion_schema_invalid', 'comparison_completion_scope_invalid',
   'FOCUSED_REVIEW_SCOPE_MISMATCH', 'FOCUSED_REVIEW_COVERAGE_MISMATCH', 'FOCUSED_REVIEW_TARGET_UNKNOWN',
   'FOCUSED_REVIEW_UNEXPECTED_REPLACEMENT', 'FOCUSED_REVIEW_REPLACEMENT_SCOPE_MISMATCH',
   'scope_mismatch', 'system_scope_mismatch', 'reserved_system_id_mismatch', 'duplicate_node_id',

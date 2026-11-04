@@ -84,6 +84,29 @@ describe('成员内容的局部读取与保守去重', () => {
     expect(props.onRefreshAssessment).toHaveBeenCalledTimes(1);
   });
 
+  it('目录和窄屏选择器都按关注程度排序，默认打开关注系统，刷新保留本人选择', async () => {
+    const systems = [
+      { id: 'cardiovascular', shortName: '心血管', status: 'monitor', factCount: 3 },
+      { id: 'digestive', shortName: '消化', status: 'attention', factCount: 3 },
+      { id: 'dermatological', shortName: '皮肤', status: 'no_signal_in_scope', factCount: 3 }
+    ].map(item => ({ ...item, name: item.shortName, summary: '合成结果' })) as BodySystemSummaryV2[];
+    const { bridge, props, view } = mount({ listBodySystems: vi.fn(async () => ({ ok: true as const, data: systems })) });
+    await screen.findByRole('heading', { name: '合成健康概况' });
+    fireEvent.click(screen.getByRole('tab', { name: '身体与指标' }));
+    const directory = await screen.findByRole('navigation', { name: '身体系统目录' });
+    expect(within(directory).getAllByRole('button').map(button => button.textContent))
+      .toEqual([expect.stringContaining('消化'), expect.stringContaining('心血管'), expect.stringContaining('皮肤')]);
+    const select = screen.getByLabelText('选择身体系统') as HTMLSelectElement;
+    expect([...select.options].map(option => option.value)).toEqual(['digestive', 'cardiovascular', 'dermatological']);
+    expect(select.value).toBe('digestive');
+    fireEvent.click(within(directory).getByRole('button', { name: /心血管/ }));
+    await waitFor(() => expect(select.value).toBe('cardiovascular'));
+    view.rerender(<MemberProfileV2 {...props} person={{ ...props.person, dataRevision: 'b'.repeat(64) }} />);
+    await waitFor(() => expect(bridge.listBodySystems).toHaveBeenCalledTimes(2));
+    expect((screen.getByLabelText('选择身体系统') as HTMLSelectElement).value).toBe('cardiovascular');
+    expect(props.onRefreshAssessment).not.toHaveBeenCalled();
+  });
+
   it('档案首页明确区分当前成员的报告上传和手动补充，上传只传当前成员 ID', async () => {
     const { props } = mount();
     await screen.findByRole('heading', { name: '合成健康概况' });
@@ -171,16 +194,13 @@ describe('成员内容的局部读取与保守去重', () => {
     expect(screen.getByRole('tab', { name: '健康总览' }).getAttribute('aria-selected')).toBe('true');
   });
 
-  it('成员中性概况标题和短正文仍有完整展开入口，不靠自动截句生成预览', async () => {
+  it('成员短正文直接完整显示检查条件，不要求额外展开，也不自动截句', async () => {
     const { overview } = mount();
     overview.headline = '整体健康情况';
     overview.overview = '只有2025年记录，不能代表现在；本次未散瞳，不能据此确认屈光状态。';
     await screen.findByRole('heading', { name: overview.headline });
     expect(screen.getByText(overview.overview)).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: '收起完整整体情况' }));
-    expect(screen.queryByText(overview.overview)).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: '展开完整整体情况' }));
-    expect(screen.getByText(overview.overview)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /(收起|展开)完整整体情况/ })).toBeNull();
   });
 
   it('长整体说明收起时首屏保留具体主题与完整适用条件，不只剩计数和地图', async () => {
@@ -258,14 +278,8 @@ describe('成员内容的局部读取与保守去重', () => {
       expect(screen.getByText('已发布解读 · 2026-10-12，需结合当前资料更新。')).toBeTruthy();
     }
     expect(screen.getByText('请结合报告的检查条件理解。')).toBeTruthy();
-    const collapse = screen.getByRole('button', { name: '收起完整整体情况' });
-    expect(collapse.getAttribute('aria-expanded')).toBe('true');
-    fireEvent.click(collapse);
-    expect(screen.queryByText('请结合报告的检查条件理解。')).toBeNull();
-    const expand = screen.getByRole('button', { name: '展开完整整体情况' });
-    expect(expand.getAttribute('aria-expanded')).toBe('false');
-    fireEvent.click(expand);
-    expect(screen.getByText('请结合报告的检查条件理解。')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '收起完整整体情况' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '展开完整整体情况' })).toBeNull();
     expect(screen.queryByText('现在怎样')).toBeNull();
     expect(props.onRefreshAssessment).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('tab', { name: '日常生活' }));
@@ -888,7 +902,8 @@ describe('MemberProfileV2 event organization', () => {
         evidenceIds: [], knowledgeSourceIds: [], diagnosticStatus: null }], actions: [], evidenceCatalog: [], knowledgeSources: []
     } as unknown as MemberAssessmentSnapshotV3;
     render(<MemberAssessmentSystemCard assessment={assessment} systemId="cardiovascular" factCount={2} onOpenEvidence={vi.fn()} />);
-    expect(screen.getByText('报告中的发现')).toBeTruthy();
+    expect(screen.queryByText('这说明什么')).toBeNull();
+    expect(document.querySelector('.reading-claim .reading-section-label')).toBeNull();
     expect(screen.getByRole('heading', { name: '合成检查记录' })).toBeTruthy();
     expect(screen.getByText(text)).toBeTruthy();
     expect(screen.getByText(rationale).parentElement?.textContent).toContain('如何理解');
@@ -1392,5 +1407,72 @@ describe('MemberProfileV2 event organization', () => {
     expect(screen.getByText('我的安排：下周二')).toBeTruthy();
     expect(screen.queryByRole('button', { name: '加入后续事项' })).toBeNull();
     expect(screen.queryByRole('button', { name: '采纳为我的行动' })).toBeNull();
+  });
+
+  it('跨年份的原报告医生建议默认展开最新一次，更早年份折叠保留原话', () => {
+    const assessment = {
+      status: 'current',
+      systems: [{
+        id: 'system:endocrine',
+        systemId: 'endocrine_metabolic',
+        headline: '已有多次复查安排记录',
+        summary: '',
+        claimIds: [],
+        actionIds: ['plan-2026', 'plan-2023'],
+        limitations: []
+      }],
+      claims: [],
+      actions: [
+        {
+          id: 'plan-2026',
+          dedupeKey: 'plan-2026',
+          kind: 'documented_plan',
+          title: '三个月后复查血脂',
+          why: '',
+          firstStep: '复查血脂',
+          timing: '三个月后',
+          reviewPlan: null,
+          caution: null,
+          urgency: 'routine',
+          timingBasis: 'documented',
+          evidenceIds: ['ev-2026'],
+          knowledgeSourceIds: []
+        },
+        {
+          id: 'plan-2023',
+          dedupeKey: 'plan-2023',
+          kind: 'documented_plan',
+          title: '六个月后复查肝功能',
+          why: '',
+          firstStep: '复查肝功能',
+          timing: '六个月后',
+          reviewPlan: null,
+          caution: null,
+          urgency: 'routine',
+          timingBasis: 'documented',
+          evidenceIds: ['ev-2023'],
+          knowledgeSourceIds: []
+        }
+      ],
+      evidenceCatalog: [
+        { id: 'ev-2026', kind: 'clinical_finding', eventId: 'exam-2026', label: '体检报告', locator: '第 1 页', sourceSpanId: 's-26', documentId: 'doc-2026', quote: '医生建议：三个月后复查血脂。' },
+        { id: 'ev-2023', kind: 'clinical_finding', eventId: 'exam-2023', label: '旧体检报告', locator: '第 1 页', sourceSpanId: 's-23', documentId: 'doc-2023', quote: '医生建议：六个月后复查肝功能。' }
+      ],
+      knowledgeSources: []
+    } as unknown as MemberAssessmentSnapshotV3;
+
+    render(<MemberAssessmentSystemCard
+      assessment={assessment}
+      systemId="endocrine_metabolic"
+      factCount={2}
+      sourceDates={{ 'exam-2026': '2026-06-10', 'exam-2023': '2023-05-12' }}
+      onOpenEvidence={vi.fn()}
+    />);
+
+    expect(screen.getByText('复查血脂').closest('details')).toBeNull();
+    const earlierDetails = screen.getByText('更早报告中的医生建议（1条）').closest('details')!;
+    expect(earlierDetails).toBeTruthy();
+    expect(earlierDetails.open).toBe(false);
+    expect(within(earlierDetails).getByText('复查肝功能')).toBeTruthy();
   });
 });

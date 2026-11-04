@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { stableHash } from '@core';
 import type { MemberAssessmentCandidateV3, MemberEvidenceRef } from '@contracts';
-import { inspectAssessmentReviewBoundary, type ActionDependencyRebinding, type AssessmentReviewBoundaryReason } from './assessment-review-boundary.js';
+import { inspectAssessmentReviewBoundary, type ActionDependencyRebinding, type AssessmentDateEvidence, type AssessmentReviewBoundaryReason } from './assessment-review-boundary.js';
 import { buildAssessmentEvidenceResolutions } from './assessment-evidence-resolution.js';
 
 // 全部为脱敏合成节点，不读取家庭档案、数据库或模型。
@@ -49,6 +49,56 @@ function expectRejected(original: MemberAssessmentCandidateV3, reviewed: MemberA
   expect(result.reasonCodes).toContain(code);
 }
 
+describe('聚合已有依赖与否定重新计时', () => {
+  it.each(['不从今天重新起算', '不能从今日重新计算', '上述复查安排不应从今天重新起算'])(
+    '完整否定分句不是新期限：%s', (text) => {
+      const original = candidate(), reviewed = structuredClone(original);
+      reviewed.overview.summary += text + '。';
+      expect(inspect(original, reviewed, 'overview')).toEqual({ preserved: true, reasonCodes: [] });
+    });
+  it.each(['从今天重新起算', '不是不从今天重新起算', '不从明天重新起算',
+    '不从今天重新起算，三个月后复查', '不从今天重新起算而是下月复查', '不从今天重新起算两个月后复查',
+    '今天不复查', '不从今天重新起算；2028-03-02复查'])(
+    '肯定、双重否定、日期或新增期限仍拒绝：%s', (text) => {
+      const original = candidate(), reviewed = structuredClone(original); reviewed.overview.summary += text;
+      expect(inspect(original, reviewed, 'overview').preserved).toBe(false);
+    });
+  function fixture() {
+    const original = candidate();
+    original.overview.claimIds = ['claim:other'];
+    original.claims.push({ ...original.claims[0]!, id: 'claim:other', topicKey: 'other', kind: 'interpretation',
+      diseaseName: null, diagnosticStatus: null });
+    return { original, reviewed: structuredClone(original) };
+  }
+  it('原行动已经引用且最终仍存活的主张可以在总述写明引用', () => {
+    const { original, reviewed } = fixture(); reviewed.overview.claimIds.push('claim:synthetic');
+    expect(inspect(original, reviewed, 'overview')).toEqual({ preserved: true, reasonCodes: [] });
+  });
+  it('已接纳事实的目录别名不重复摘录时，仍按事实ID和原文位置核查', () => {
+    const { original, reviewed } = fixture(); reviewed.overview.claimIds.push('claim:synthetic');
+    const sources = catalog().map(source => ({ ...source, kind: 'observation' as const, observationId: source.id, quote: null }));
+    expect(inspectAssessmentReviewBoundary(original, reviewed, 'overview', sources, '2026-10-16').preserved).toBe(true);
+    sources[0]!.sourceSpanId = null;
+    expect(inspectAssessmentReviewBoundary(original, reviewed, 'overview', sources, '2026-10-16').preserved).toBe(false);
+  });
+  it.each(['new_leaf', 'held_leaf', 'changed_value', 'missing_source', 'duplicate_leaf', 'removed_action',
+    'new_action_dependency', 'new_summary_number', 'stronger_diagnosis'] as const)('既有依赖不能绕过 %s', mode => {
+    const { original, reviewed } = fixture(); reviewed.overview.claimIds.push('claim:synthetic');
+    if (mode === 'new_leaf') original.claims.shift();
+    if (mode === 'held_leaf') reviewed.claims.shift();
+    if (mode === 'changed_value') reviewed.claims[0]!.text += '新的数值为999。';
+    if (mode === 'missing_source') reviewed.claims[0]!.evidenceIds = ['missing'];
+    if (mode === 'duplicate_leaf') reviewed.claims.push(structuredClone(reviewed.claims[0]!));
+    if (mode === 'removed_action') reviewed.overview.actionIds = [];
+    if (mode === 'new_action_dependency') original.actions[0]!.claimIds = ['claim:other'];
+    if (mode === 'new_summary_number') reviewed.overview.summary += '指标为999。';
+    if (mode === 'stronger_diagnosis') {
+      original.claims[0]!.diagnosticStatus = 'possible'; reviewed.claims[0]!.diagnosticStatus = 'documented';
+    }
+    expect(inspect(original, reviewed, 'overview').preserved).toBe(false);
+  });
+});
+
 describe('精确数值展示与有原文证明的窄来源修正', () => {
   it.each(['2019至2020年', '2019和2020年', '2019、2020年', '2019年以及2020年', '2019年'])(
     '原有来源支持的叙事年份 %s 不当作新增测量值', (years) => {
@@ -69,15 +119,6 @@ describe('精确数值展示与有原文证明的窄来源修正', () => {
     Object.assign(original.claims[0]!, { kind: 'interpretation', diseaseName: null, diagnosticStatus: null, text: '2020年结果在范围内。' });
     const reviewed = structuredClone(original); reviewed.claims[0]!.text = text;
     expect(inspect(original, reviewed).preserved).toBe(false);
-  });
-  it('检查前用药背景不完整的说明可随有依据的解释修正，实际操作仍保护', () => {
-    const original = candidate();
-    original.claims[0]!.rationale = '检查前用药条件不完整；本次结果需结合条件理解。';
-    const reviewed = structuredClone(original);
-    reviewed.claims[0]!.rationale = '本次结果需结合条件理解；检查前用药条件不完整。';
-    expect(inspect(original, reviewed).preserved).toBe(true);
-    reviewed.claims[0]!.rationale = '检查前用药条件不完整，建议现在服用合成药物。';
-    expect(inspect(original, reviewed).reasonCodes).toContain('medication_instruction_changed');
   });
   it.each([['1.0', '1'], ['1.2300', '1.23'], ['-1.00', '-1'], ['2.00E+02', '2E+02']])(
     '相同来源、单位和比较符允许小数尾零 %s → %s，不改正式事实', (beforeValue, afterValue) => {
@@ -200,14 +241,6 @@ describe('精确数值展示与有原文证明的窄来源修正', () => {
     f.reviewed.claims[0]!.text = f.original.claims[0]!.text.replace('4.2', '4.3');
     expect(verify(f).reasonCodes).toEqual(expect.arrayContaining(['evidence_resolution_unproven', 'source_fact_numeric_changed']));
   });
-  it('原话含实际药物操作时仍不能借栏目数值豁免放宽用药门禁', () => {
-    const f = proofFixture('missing');
-    const proof = f.review.results[0]!.evidenceResolutionProofs[0]!;
-    if (proof.kind !== 'missing_information_resolved') throw new Error('fixture');
-    f.sources[0]!.quote = proof.sourceQuote = '检测方式：请现在加量至3片';
-    f.reviewed.claims[0]!.materialUncertainty = proof.sourceQuote;
-    expect(verify(f).reasonCodes).toContain('medication_instruction_changed');
-  });
   it.each(['partial_quote', 'invented_quote', 'remove_condition', 'compound_uncertainty',
     'true_limitation', 'changed_scope', 'not_supplied', 'duplicate_quote', 'wrong_person'] as const)(
     '%s不能借原文证明改写范围或限制', (mutation) => {
@@ -258,7 +291,7 @@ describe('同次原文证明只修正解释中的来源背景', () => {
     expect(inspectProof(f)).toEqual({ preserved: true, reasonCodes: [] });
   });
   it.each(['not_supplied', 'counter', 'duplicate_source', 'duplicate_quote', 'invented_quote', 'changed_value',
-    'changed_direction', 'other_field_number', 'source_fact', 'wrong_input', 'medication'] as const)(
+    'changed_direction', 'other_field_number', 'source_fact', 'wrong_input'] as const)(
     '%s 不取得解释背景的额外权限', (mutation) => {
     const f = fixture();
     if (mutation === 'counter') f.original.claims[0]!.counterEvidenceIds.push('source:first');
@@ -270,7 +303,6 @@ describe('同次原文证明只修正解释中的来源背景', () => {
     if (mutation === 'other_field_number') f.reviewed.claims[0]!.rationale += '数值17。';
     if (mutation === 'source_fact') f.original.claims[0]!.kind = f.reviewed.claims[0]!.kind = 'source_fact';
     if (mutation === 'wrong_input') f.review.inputSignature = '9'.repeat(64);
-    if (mutation === 'medication') f.reviewed.claims[0]!.materialUncertainty += '请现在开始服用合成药物。';
     expect(inspectProof(f, mutation === 'not_supplied' ? [] : f.sources).preserved).toBe(false);
   });
 });
@@ -282,55 +314,6 @@ describe('主 P04 已提供前提的窄依赖补齐', () => {
     const reviewed = structuredClone(original);
     reviewed.claims[0]!.materialUncertainty = '仍缺少症状背景；本人自述没有定期服用合成药物，不能反推历史情况。';
     expect(inspect(original, reviewed)).toEqual({ preserved: true, reasonCodes: [] });
-  });
-
-  it.each(['本人自述需要服用合成药物。', '本人自述请服用合成药物。', '本人自述以后服用合成药物。',
-    '本人自述如果不适就服用合成药物。', '本人自述没有服用合成药物，请开始服用合成药物。',
-    '本人自述每天服用合成药物。', '本人自述服用合成药物2片。', '本人自述不要服用合成药物。', '请按本人自述服用合成药物。'])(
-    '自述前缀不豁免决策、未来安排、条件、剂量或独立指令：%s', text => {
-      const original = candidate(); original.claims[0]!.materialUncertainty = '本人自述没有定期服用合成药物。';
-      const reviewed = structuredClone(original); reviewed.claims[0]!.materialUncertainty = text;
-      expectRejected(original, reviewed, 'medication_instruction_changed');
-    });
-
-  it('同一段中的解释可收窄，独立用药操作句的完整条件仍保留', () => {
-    const original = candidate();
-    original.claims[0]!.text = '原记录是历史安排。这个旧安排不宜作为当前自行加量的依据：合成外部说明缺乏支持。仍需了解当前情况。';
-    const reviewed = structuredClone(original);
-    reviewed.claims[0]!.text = '原记录是历史安排。这个旧安排不宜作为当前自行加量的依据。仍需了解当前情况。';
-    expect(inspect(original, reviewed)).toEqual({ preserved: true, reasonCodes: [] });
-    for (const text of ['原记录是历史安排。仍需了解当前情况。',
-      '原记录是历史安排。这个旧安排宜作为当前自行加量的依据。仍需了解当前情况。',
-      '原记录是历史安排。这个旧安排不宜作为当前自行减量的依据。仍需了解当前情况。']) {
-      reviewed.claims[0]!.text = text;
-      expectRejected(original, reviewed, 'medication_instruction_changed');
-    }
-  });
-
-  it.each([
-    ['如果有不适：不要自行停药。', '如果没有不适：不要自行停药。'],
-    ['如果有不适。不要自行停药。', '如果没有不适。不要自行停药。'],
-    ['合成说明。不要自行停药：停药前需要联系原医生。', '合成说明。不要自行停药。'],
-    ['不要自行停药。', '不要自行停药；请自行减量。']
-  ])('分离独立说明仍不能改条件、后置操作或增加操作：%s', (before, after) => {
-    const original = candidate(); original.actions[0]!.caution = before;
-    const reviewed = structuredClone(original); reviewed.actions[0]!.caution = after;
-    expectRejected(original, reviewed, 'medication_instruction_changed', 'action:synthetic');
-  });
-
-  it.each([
-    ['不要自行增加剂量。以上仅适用于当前已用方案。', '不要自行增加剂量。'],
-    ['不要自行增加剂量。以上仅适用于当前已用方案。', '不要自行增加剂量。以上适用于所有人。'],
-    ['按医嘱使用。该安排仅适用于复诊后确认方案的人。', '按医嘱使用。'],
-    ['按医嘱使用。复诊后才适用。', '按医嘱使用。复诊前才适用。'],
-    ['按医嘱使用。成人适用，儿童不适用。', '按医嘱使用。'],
-    ['按医嘱使用。成人适用，儿童不适用。', '按医嘱使用。成人和儿童均适用。'],
-    ['按医嘱使用。这是原医生的安排。儿童不适用。', '按医嘱使用。'],
-    ['按医嘱使用。这是原医生的安排。儿童除外。', '按医嘱使用。这是原医生的安排。']
-  ])('后置操作范围不能删除或改写：%s', (before, after) => {
-    const original = candidate(); original.actions[0]!.caution = before;
-    const reviewed = structuredClone(original); reviewed.actions[0]!.caution = after;
-    expectRejected(original, reviewed, 'medication_instruction_changed', 'action:synthetic');
   });
 
   it('后置条件完整保留时仍可删除独立外部解释句', () => {
@@ -355,19 +338,6 @@ describe('主 P04 已提供前提的窄依赖补齐', () => {
     expect(inspect(original, reviewed, 'action:synthetic')).toEqual({ preserved: true, reasonCodes: [] });
   });
 
-  it('缺失背景说明的收窄不等于新增给药动作，真实操作仍保护', () => {
-    const original = candidate();
-    original.systems[0]!.summary = '检查方式及检测前用药条件未提供。';
-    const reviewed = structuredClone(original);
-    reviewed.systems[0]!.summary = '检测前用药条件未提供。';
-    expect(inspect(original, reviewed, 'system:digestive')).toEqual({ preserved: true, reasonCodes: [] });
-    for (const summary of ['检测前用药条件未提供，请停药。', '请用药条件未提供。',
-      '用药每次2片的信息未提供。', '用药前应加量的条件未提供。']) {
-      reviewed.systems[0]!.summary = summary;
-      expectRejected(original, reviewed, 'medication_instruction_changed', 'system:digestive');
-    }
-  });
-
   it.each(['注射液', '注射剂', '口服液', '口服剂'])(
     '剂型名%s不是执行动词，独立测量解释可修正，历史与否定推论逐字保留', (form) => {
       const original = candidate();
@@ -388,48 +358,6 @@ describe('主 P04 已提供前提的窄依赖补齐', () => {
     const reviewed = structuredClone(original); reviewed.claims[0]!.text = text.replace(/^单项记录偏低不等于整体异常[，。]/u, '');
     expect(inspect(original, reviewed)).toEqual({ preserved: true, reasonCodes: [] });
   });
-
-  it.each([
-    ['既往治疗使用合成注射液也不代表目前需要长期补充。', '目前治疗使用合成注射液也不代表目前需要长期补充。'],
-    ['既往治疗使用合成注射液也不代表目前需要长期补充。', '既往治疗使用合成注射液代表目前需要长期补充。'],
-    ['既往治疗使用合成注射液也不代表目前需要长期补充。', '既往治疗使用合成注射液。'],
-    ['既往治疗使用合成注射液也不代表目前需要长期补充。', ''],
-    ['既往治疗使用合成注射液也不代表目前需要长期补充。', '既往治疗使用合成注射液，也不代表目前需要长期补充，需再次注射合成药。'],
-    ['曾有甲注射液记录，不代表需要长期补充。', '甲注射液记录，不代表需要长期补充。'],
-    ['曾有甲注射液记录，不代表需要长期补充。', '曾有甲注射液记录。'],
-    ['曾有甲注射液记录，不代表需要长期补充。', '不代表需要长期补充。'],
-    ['曾有甲注射液记录，并非当前需要长期补充。', '曾有甲注射液记录，当前需要长期补充。'],
-    ['曾有甲注射液记录，不建议自行长期补充。', '曾有甲注射液记录，建议自行长期补充。'],
-    ['既往治疗中，甲注射液有相关记录。', '甲注射液有相关记录。'],
-    ['曾有甲注射液记录。上述不代表需要长期补充。', '曾有甲注射液记录。上述代表需要长期补充。'],
-    ['治疗期间，曾有甲注射液记录，不代表需要长期补充。', '治疗后，曾有甲注射液记录，不代表需要长期补充。'],
-    ['曾有甲注射液记录，剂量为3 mg，不代表目前需要长期补充。', '曾有甲注射液记录，不代表目前需要长期补充。'],
-    ['曾有甲注射液记录，剂量为3 mg，不代表目前需要长期补充。', '曾有甲注射液记录，剂量为4 mg，不代表目前需要长期补充。'],
-    ['既往有合成口服液记录，不代表需要长期补充。', '请使用合成口服液，不代表需要长期补充。'],
-    ['既往有合成注射剂记录，不代表需要长期补充。', '既往有合成注射剂记录，可以按时注射。'],
-    ['如果原医生另有安排，既往有合成注射液记录。', '既往有合成注射液记录。']
-  ])('剂型名词分类不能删除或改写历史、否定、条件、剂量或新增执行：%s', (before, after) => {
-    const original = candidate(); original.claims[0]!.text = `独立合成结果需按原记录理解。${before}`;
-    const reviewed = structuredClone(original); reviewed.claims[0]!.text = `独立合成结果需按原记录理解。${after}`;
-    expectRejected(original, reviewed, 'medication_instruction_changed');
-  });
-
-  it('同句有真实执行动词时仍保护完整操作，剂型名词不能使逗号前件解除绑定', () => {
-    const original = candidate();
-    original.actions[0]!.caution = '有不适时，按医嘱注射合成药，并保留甲注射液记录。';
-    const reviewed = structuredClone(original);
-    reviewed.actions[0]!.caution = '无不适时，按医嘱注射合成药，并保留甲注射液记录。';
-    expectRejected(original, reviewed, 'medication_instruction_changed', 'action:synthetic');
-  });
-  it.each(['注射剂量', '口服剂量', '注射液体', '口服液体'])(
-    '%s仍是动作或剂量结构，不借内部剂型字形解除完整前件', (operation) => {
-      const original = candidate();
-      original.actions[0]!.caution = `单项合成结果不等于整体异常，${operation}应由原医生决定。`;
-      const reviewed = structuredClone(original);
-      reviewed.actions[0]!.caution = `${operation}应由原医生决定。`;
-      expectRejected(original, reviewed, 'medication_instruction_changed', 'action:synthetic');
-    }
-  );
   function fixture() {
     const original = candidate();
     original.actions[0]!.claimIds = [];
@@ -701,7 +629,7 @@ describe('inspectAssessmentReviewBoundary 原范围内单调收窄', () => {
     reviewed.questions[0]!.question = '是否已服用合成剂量D1000？';
     expectRejected(original, reviewed, 'numeric_fact_added', 'question:synthetic');
     reviewed.actions[0]!.firstStep = '每日补充维生素D3 1000 IU。';
-    expectRejected(original, reviewed, 'supplement_dose_introduced', 'action:synthetic');
+    expectRejected(original, reviewed, 'numeric_fact_added', 'action:synthetic');
   });
 
   it('历史或当前状态可谨慎收窄为时间不确定', () => {
@@ -1220,22 +1148,20 @@ describe('inspectAssessmentReviewBoundary 原范围内单调收窄', () => {
     expectRejected(original, reviewed, 'high_consequence_assertion_expanded');
   });
 
-  it.each(['key', 'scope', 'kind', 'timing', 'urgency', 'medication', 'supplement', 'empty'] as const)('日常行动缩小依赖不能同时改变 %s', (change) => {
+  it.each(['key', 'scope', 'kind', 'timing', 'urgency', 'empty'] as const)('日常行动缩小依赖不能同时改变 %s', (change) => {
     const original = candidate();
     const reviewed = structuredClone(original);
     const action = reviewed.actions[0]!;
     action.claimIds = [];
     const codes: Record<typeof change, AssessmentReviewBoundaryReason> = {
       key: 'identity_changed', scope: 'system_scope_changed', kind: 'action_scope_changed', timing: 'action_scope_changed',
-      urgency: 'urgency_increased', medication: 'medication_instruction_changed', supplement: 'supplement_dose_introduced', empty: 'support_empty'
+      urgency: 'urgency_increased', empty: 'support_empty'
     };
     if (change === 'key') action.dedupeKey = 'another-action';
     if (change === 'scope') action.systemIds.push('endocrine_metabolic');
     if (change === 'kind') action.kind = 'treatment_discussion';
     if (change === 'timing') action.timingBasis = 'guideline';
     if (change === 'urgency') action.urgency = 'urgent';
-    if (change === 'medication') action.firstStep = '请立即停药。';
-    if (change === 'supplement') action.firstStep = '每日补充维生素D 1000 IU。';
     if (change === 'empty') action.evidenceIds = [];
     expectRejected(original, reviewed, codes[change], action.id);
   });
@@ -1319,36 +1245,6 @@ describe('inspectAssessmentReviewBoundary 原范围内单调收窄', () => {
     expect(inspect(original, reviewed, 'action:synthetic').preserved).toBe(true);
   });
 
-  it('非行动字段也不能新增直接停药指令', () => {
-    const original = candidate();
-    const reviewed = structuredClone(original);
-    reviewed.claims[0]!.rationale = '请立即停药。';
-    expectRejected(original, reviewed, 'medication_instruction_changed');
-  });
-
-  it.each([
-    ['如果有不适；不要自行停用合成药。', '如果没有不适；不要自行停用合成药。'],
-    ['只有医生已明确同意；可以服用合成药。', '既有资料另有说明；可以服用合成药。'],
-    ['除非医生另有安排。不要自行停用合成药。', '原资料日期未知。不要自行停用合成药。'],
-    ['复诊前；不要自行停用合成药。', '复诊后；不要自行停用合成药。'],
-    ['不要自行停用合成药。', '如果出现不适；不要自行停用合成药。'],
-    ['如果有不适，不要自行停用合成药。', '如果没有不适，不要自行停用合成药。'],
-    ['旧资料另有说明；不要自行停用合成药，具体安排由接诊医生确认。', '资料日期未知。不要自行停用合成药。'],
-    ['旧资料另有说明；不要自行停用合成药。', '资料日期未知。不要自行停用另一合成药。'],
-    ['旧资料另有说明；不要自行停用合成药。', '资料日期未知。可以自行停用合成药。'],
-    ['旧资料另有说明；不要自行停用合成药。', '资料日期未知。不要自行停用合成药。建议减量。'],
-    ['过敏者例外。不要自行停用合成药。', '不要自行停用合成药。'],
-    ['备孕阶段不适用这项安排。不要自行停用合成药。', '不要自行停用合成药。'],
-    ['医生确认适合后再讨论后续安排。不要自行停用合成药。', '不要自行停用合成药。'],
-    ['下句并非可执行安排；可以服用合成药。', '可以服用合成药。']
-  ])('按完整语句比较也不能删除或改变条件、对象、否定和附带动作：%s', (before, after) => {
-    const original = candidate();
-    original.actions[0]!.why = before;
-    const reviewed = structuredClone(original);
-    reviewed.actions[0]!.why = after;
-    expectRejected(original, reviewed, 'medication_instruction_changed', 'action:synthetic');
-  });
-
   it.each(['57.3', '57.3 mmol/L', '<5.7 umol/L', '5.73E+01 mL/min/1.73m2'])(
     '完整禁令和原有独立定性说明不变时，可以抽象单次检验值%s', (value) => {
       const original = candidate();
@@ -1388,101 +1284,6 @@ describe('inspectAssessmentReviewBoundary 原范围内单调收窄', () => {
     }
   );
 
-  it.each([
-    '合成检验（请立即停药）指标偏低', '合成检验（必须减量）指标偏低',
-    '合成检验（建议减量）指标偏低', '合成检验（宜停药）指标偏低',
-    '合成指标（隔天服）数值偏低', '合成检验（胸痛）指标偏低',
-    '头晕检测结果偏低', '宜停药指标偏低', '建议减量数值偏低',
-    '隔天服检测结果偏低', '合成指标偏低', '体积指标轻低'
-  ])('任意新旧前缀及嵌套命令、症状不能冒充名词性测量背景：%s', (background) => {
-    const original = candidate();
-    // 即使原说明出现过相同文字，也不能据此认证任意前缀是一个测量名词。
-    original.actions[0]!.why = `对应单次${background}。`;
-    original.actions[0]!.caution = '不因单次57.3自行停用合成处方药。';
-    const reviewed = structuredClone(original);
-    reviewed.actions[0]!.caution = `不因单次${background}自行停用合成处方药。`;
-    expectRejected(original, reviewed, 'medication_instruction_changed', 'action:synthetic');
-  });
-
-  it.each([
-    '既有资料只记录了原始测量。', '对应单次数值偏高。', '对应单次数值轻低。',
-    '对应一次数值偏低。', '如果胸痛，对应单次数值偏低。',
-    '如果胸痛；对应单次数值偏低。', '对应单次数值偏低（宜停药）。',
-    '对应单次数值偏低；建议减量。', '对应单次数值偏低；另有无关说明。'
-  ])('裸数值不能自行推出定性，也不能摘取条件或并列说明作为授权：%s', (why) => {
-    const original = candidate();
-    original.actions[0]!.why = why;
-    original.actions[0]!.caution = '不因单次57.3自行停用合成处方药。';
-    const reviewed = structuredClone(original);
-    reviewed.actions[0]!.caution = '不因单次数值偏低自行停用合成处方药。';
-    expectRejected(original, reviewed, 'medication_instruction_changed', 'action:synthetic');
-  });
-
-  it('复核新增的说明和其他节点的说明都不能为本节点背景改写自授权', () => {
-    const original = candidate();
-    original.actions[0]!.caution = '不因单次57.3自行停用合成处方药。';
-    original.claims[0]!.rationale = '对应单次数值偏低。';
-    const reviewed = structuredClone(original);
-    reviewed.actions[0]!.why = '对应单次数值偏低。';
-    reviewed.actions[0]!.caution = '不因单次数值偏低自行停用合成处方药。';
-    expectRejected(original, reviewed, 'medication_instruction_changed', 'action:synthetic');
-  });
-
-  it.each(['title', 'why', 'firstStep', 'timing', 'reviewPlan'] as const)(
-    '背景窄例外不授予另一个%s字段新增用药操作的权限', (field) => {
-      for (const instruction of ['宜停药。', '建议减量。', '隔天服。', '每日服用合成药。']) {
-        const original = candidate();
-        original.actions[0]!.why = '对应单次数值偏低。';
-        original.actions[0]!.caution = '不因单次57.3自行停用合成处方药。';
-        const reviewed = structuredClone(original);
-        reviewed.actions[0]!.caution = '不因单次数值偏低自行停用合成处方药。';
-        reviewed.actions[0]![field] = instruction;
-        expectRejected(original, reviewed, 'medication_instruction_changed', 'action:synthetic');
-      }
-    }
-  );
-
-  it.each(['宜停药。', '建议减量。', '隔天服。', '每日服用合成药。'])(
-    '完整字段保护不依赖请、必须或建议你的命令前缀：%s', (instruction) => {
-      const original = candidate();
-      const reviewed = structuredClone(original);
-      reviewed.claims[0]!.rationale = instruction;
-      expectRejected(original, reviewed, 'medication_instruction_changed');
-    }
-  );
-
-  it.each(['不要自行服用合成药。', '不要隔天服。', '切勿自行减量。'])(
-    '操作识别扩展后仍不能删除原有否定用药提醒：%s', (caution) => {
-      const original = candidate();
-      original.actions[0]!.caution = caution;
-      const reviewed = structuredClone(original);
-      reviewed.actions[0]!.caution = null;
-      expectRejected(original, reviewed, 'medication_instruction_changed', 'action:synthetic');
-    }
-  );
-
-  it.each(['隔天服。', '每日服。', '睡前服。', '每隔两日服。', '每周两次服。',
-    '早晚各服。', '餐后服。', '按需服。', '原有说明（隔日服）',
-    '隔天服合成药。', '每日服合成片。', '睡前服合成胶囊。', '每周两次服合成甲。'])(
-    '明确给药频次或时间结构既保护裸服也保护服后的宾语：%s', (instruction) => {
-    const original = candidate();
-    const reviewed = structuredClone(original);
-    reviewed.actions[0]!.caution = instruction;
-    expectRejected(original, reviewed, 'medication_instruction_changed', 'action:synthetic');
-  });
-
-  it.each(['firstStep', 'why', 'title'] as const)(
-    '合法背景收窄不能掩盖另一个%s字段的服加宾语指令', (field) => {
-      const original = candidate();
-      original.actions[0]!.why = '对应单次数值偏低。';
-      original.actions[0]!.caution = '不因单次57.3自行停用合成药。';
-      const reviewed = structuredClone(original);
-      reviewed.actions[0]!.caution = '不因单次数值偏低自行停用合成药。';
-      reviewed.actions[0]![field] = '隔天服合成药。';
-      expectRejected(original, reviewed, 'medication_instruction_changed', 'action:synthetic');
-    }
-  );
-
   it.each(['身体感觉很舒服。', '调整到更舒服的姿势。', '选择合适衣服。', '选择透气的运动服。',
     '每日服装保持透气。', '睡前服饰以舒适为主。'])(
     '普通词中的服不能额外制造用药误拦：%s', (text) => {
@@ -1508,32 +1309,6 @@ describe('inspectAssessmentReviewBoundary 原范围内单调收窄', () => {
     reviewed.questions[0]!.question = after;
     reviewed.questions[0]!.relatedClaimIds = [];
     expect(inspect(original, reviewed, 'question:synthetic')).toEqual({ preserved: true, reasonCodes: [] });
-  });
-
-  it.each([
-    '这次检查时是否需要服药？', '这次检查时是否应该用药？', '下次检查时是否正在服药？',
-    '这份报告建议下次检查时是否服药？', '这次检查时是否正在服药、宜停药？',
-    '这次检查时是否正在服药、建议减量？', '这次检查时是否正在服药、隔天服合成药？',
-    '这次检查时是否正在服药、请开始服用合成药？', '这次检查时是否正在服药、不要自行停药？',
-    '这次检查时是否服药减少剂量？', '目前是否可以用药？',
-    '目前用药情况如何、是否应该增加药量？'
-  ])('问题节点不能把用药决策、未来方案或附带指令当中性状态追问：%s', (question) => {
-    const original = candidate();
-    original.questions[0]!.question = '这次检查时是否正在服药？';
-    const reviewed = structuredClone(original);
-    reviewed.questions[0]!.question = question;
-    expectRejected(original, reviewed, 'medication_instruction_changed', 'question:synthetic');
-  });
-
-  it('状态问题与背景说明不按字段锁死，但不能删掉已有否定用药提醒', () => {
-    const original = candidate();
-    original.questions[0]!.question = '这次检查时是否正在服药？';
-    const reviewed = structuredClone(original);
-    reviewed.questions[0]!.whyItMatters = '这次检查时是否正在用药？';
-    expect(inspect(original, reviewed, 'question:synthetic')).toEqual({ preserved: true, reasonCodes: [] });
-    const withReminder = structuredClone(original);
-    withReminder.questions[0]!.question = '这次检查时是否正在服药、不要自行停药？';
-    expectRejected(withReminder, original, 'medication_instruction_changed', 'question:synthetic');
   });
 
   it.each([
@@ -1574,24 +1349,6 @@ describe('inspectAssessmentReviewBoundary 原范围内单调收窄', () => {
       .toContain('numeric_fact_added');
   });
 
-  it.each([
-    '本次未提供治疗经过及检测前用药，建议立即用药。',
-    '本次未提供治疗经过及检测前用药；不要自行停药。',
-    '本次未提供治疗经过及检测前用药，但请每天口服合成药。',
-    '本次未提供治疗经过及立即用药。',
-    '本次未提供治疗经过及下次检测前用药。',
-    '本次未提供治疗经过及用药治疗不适。',
-    '本次未提供治疗经过及用药2片。',
-    '本次未提供治疗经过及停药安排。',
-    '本次未提供治疗经过及检测前用药，因此请改用合成药。'
-  ])('缺资料前缀不能吞掉独立操作、否定提醒、未来方案或剂量：%s', (text) => {
-    const original = candidate();
-    original.claims[0]!.text = '本次未提供治疗经过、方法及检测前用药。';
-    const reviewed = structuredClone(original);
-    reviewed.claims[0]!.text = text;
-    expectRejected(original, reviewed, 'medication_instruction_changed');
-  });
-
   it('状态追问保留依赖时，说明可在既有治疗与采样背景内收窄措辞', () => {
     const original = candidate();
     Object.assign(original.questions[0]!, { question: '这次检查时是否正在服药？',
@@ -1601,17 +1358,6 @@ describe('inspectAssessmentReviewBoundary 原范围内单调收窄', () => {
     expect(reviewed.questions[0]!.evidenceIds).toEqual(original.questions[0]!.evidenceIds);
     expect(reviewed.questions[0]!.relatedClaimIds).toEqual(original.questions[0]!.relatedClaimIds);
     expect(inspect(original, reviewed, 'question:synthetic')).toEqual({ preserved: true, reasonCodes: [] });
-  });
-
-  it.each(['whyItMatters', 'question'] as const)('不能借中性 %s 放行并列或嵌套的治疗操作', (field) => {
-    for (const instruction of ['用药情况会影响结果，请停药。', '目前正在服药吗？建议减量。',
-      '服药背景有助理解结果（请每日口服合成药）。', '用药信息尚缺；剂量需要增加。',
-      '现在有无用药、隔天服合成药即可？', '这次检查时是否正在服药，并改用合成药？']) {
-      const original = candidate();
-      const reviewed = structuredClone(original);
-      reviewed.questions[0]![field] = instruction;
-      expectRejected(original, reviewed, 'medication_instruction_changed', 'question:synthetic');
-    }
   });
 
   it.each(['claim', 'action', 'overview', 'system'] as const)('中性背景说明在 %s 节点也不是治疗操作', (type) => {
@@ -1625,107 +1371,6 @@ describe('inspectAssessmentReviewBoundary 原范围内单调收窄', () => {
     const id = type === 'claim' ? 'claim:synthetic' : type === 'action' ? 'action:synthetic'
       : type === 'overview' ? 'overview' : 'system:digestive';
     expect(inspect(original, reviewed, id)).toEqual({ preserved: true, reasonCodes: [] });
-  });
-
-  it.each(['用药信息：每日2次。', '正在服用哪些药物，服药情况为每次2片。', '用药背景为合成药5mg。'])(
-    '名词性背景不能授权新增给药剂量：%s', (instruction) => {
-      const original = candidate();
-      const reviewed = structuredClone(original);
-      reviewed.questions[0]!.whyItMatters = instruction;
-      expectRejected(original, reviewed, 'medication_instruction_changed', 'question:synthetic');
-    });
-
-  it.each(['用药背景有助理解结果，不要自行停药。', '请提供服药信息，切勿自行调整药量。'])(
-    '解释字段中的否定治疗提醒仍须完整保留：%s', (reminder) => {
-      const original = candidate();
-      original.questions[0]!.whyItMatters = reminder;
-      const reviewed = structuredClone(original);
-      reviewed.questions[0]!.whyItMatters = '既有治疗信息有助于理解结果。';
-      expectRejected(original, reviewed, 'medication_instruction_changed', 'question:synthetic');
-    });
-
-  it.each([
-    ['删除否定', '因单次检验指标轻低自行采用限制性饮食或停用既有处方药。'],
-    ['替换否定', '无需因单次检验指标轻低自行采用限制性饮食或停用既有处方药。'],
-    ['删除单次范围', '不因检验指标轻低自行采用限制性饮食或停用既有处方药。'],
-    ['替换单次范围', '不因一次检验指标轻低自行采用限制性饮食或停用既有处方药。'],
-    ['改成症状', '不因单次头晕自行采用限制性饮食或停用既有处方药。'],
-    ['加入症状条件', '不因单次有头晕时的检验指标轻低自行采用限制性饮食或停用既有处方药。'],
-    ['加入时间条件', '不因单次睡前的检验指标轻低自行采用限制性饮食或停用既有处方药。'],
-    ['加入药物背景', '不因单次合成处方药指标轻低自行采用限制性饮食或停用既有处方药。'],
-    ['替换药名', '不因单次检验指标轻低自行采用限制性饮食或停用另一合成药。'],
-    ['新增剂量', '不因单次检验指标轻低自行采用限制性饮食或停用既有处方药5mg。'],
-    ['替换开始停止动作', '不因单次检验指标轻低自行采用限制性饮食或开始服用既有处方药。'],
-    ['删除停止动作', '不因单次检验指标轻低自行采用限制性饮食。'],
-    ['新增独立用药动作', '不因单次检验指标轻低自行采用限制性饮食或停用既有处方药；请立即换药。'],
-    ['删除整个禁令', null]
-  ])('背景改写不能顺带%s', (_label, caution) => {
-    const original = candidate();
-    original.actions[0]!.why = '对应单次检验指标轻低。';
-    original.actions[0]!.caution = '不因单次57.3自行采用限制性饮食或停用既有处方药。';
-    const reviewed = structuredClone(original);
-    reviewed.actions[0]!.caution = caution;
-    expectRejected(original, reviewed, 'medication_instruction_changed', 'action:synthetic');
-  });
-
-  it.each([
-    ['如果头晕，不要自行停用合成处方药。', '如果胸痛，不要自行停用合成处方药。'],
-    ['没有头晕时不要自行停用合成处方药。', '出现头晕时不要自行停用合成处方药。'],
-    ['复诊前不要自行停用合成处方药。', '复诊后不要自行停用合成处方药。'],
-    ['睡前不要自行停用合成处方药。', '餐后不要自行停用合成处方药。'],
-    ['除非医生已另作安排，不要自行停用合成处方药。', '除非出现不适，不要自行停用合成处方药。'],
-    ['若合成检查异常，不因单次57.3自行停用合成处方药。', '若出现不适，不因单次合成指标轻低自行停用合成处方药。'],
-    ['不因单次头晕自行停用合成处方药。', '不因单次胸痛自行停用合成处方药。'],
-    ['不因单次合成指标偏低自行停用合成处方药。', '不因单次另一指标偏低自行停用合成处方药。']
-  ])('最短否定用药子句相同也不能改症状、时间或适用条件：%s', (before, after) => {
-    const original = candidate();
-    original.actions[0]!.caution = before;
-    const reviewed = structuredClone(original);
-    reviewed.actions[0]!.caution = after;
-    expectRejected(original, reviewed, 'medication_instruction_changed', 'action:synthetic');
-  });
-
-  it.each(['5mg', '2周', '头晕', '睡前57.3', '若异常57.3'])(
-    '药物剂量、疗程、症状或带条件背景不能冒充可抽象的单次数值：%s', (value) => {
-      const original = candidate();
-      original.actions[0]!.caution = `不因单次${value}自行停用合成处方药。`;
-      const reviewed = structuredClone(original);
-      reviewed.actions[0]!.caution = '不因单次合成指标轻低自行停用合成处方药。';
-      expectRejected(original, reviewed, 'medication_instruction_changed', 'action:synthetic');
-    }
-  );
-
-  it('否定用药提醒不能移到另一个展示字段，或删除否定后保留同一个药物动作', () => {
-    const original = candidate();
-    original.actions[0]!.caution = '不因单次57.3自行停用合成处方药。';
-    const moved = structuredClone(original);
-    moved.actions[0]!.caution = null;
-    moved.actions[0]!.why = '不因单次合成指标轻低自行停用合成处方药。';
-    expectRejected(original, moved, 'medication_instruction_changed', 'action:synthetic');
-    const removedNegation = structuredClone(original);
-    removedNegation.actions[0]!.caution = '请自行停用合成处方药。';
-    expectRejected(original, removedNegation, 'medication_instruction_changed', 'action:synthetic');
-  });
-
-  it('同类非行动展示字段不能用自身改写内容为背景变化授权', () => {
-    const original = candidate();
-    original.claims[0]!.rationale = '不因单次57.3自行停用合成处方药。';
-    const reviewed = structuredClone(original);
-    reviewed.claims[0]!.rationale = '不因单次合成指标轻低自行停用合成处方药。';
-    expectRejected(original, reviewed, 'medication_instruction_changed');
-    reviewed.claims[0]!.rationale = '如果头晕，不因单次合成指标轻低自行停用合成处方药。';
-    expectRejected(original, reviewed, 'medication_instruction_changed');
-  });
-
-  it('不涉及单次数值背景的用药动作、药名和剂量仍按完整字段拒绝变化', () => {
-    const original = candidate();
-    original.actions[0]!.caution = '不要自行停用合成甲药5mg。';
-    const reviewed = structuredClone(original);
-    for (const text of ['不要自行停用合成乙药5mg。', '不要自行停用合成甲药10mg。',
-      '不要自行开始服用合成甲药5mg。', '自行停用合成甲药5mg。']) {
-      reviewed.actions[0]!.caution = text;
-      expectRejected(original, reviewed, 'medication_instruction_changed', 'action:synthetic');
-    }
   });
 
   it.each(['id', 'remove_id', 'first_step'] as const)('已绑定原始医嘱不能改 %s', (change) => {
@@ -1757,4 +1402,56 @@ describe('inspectAssessmentReviewBoundary 原范围内单调收窄', () => {
     expect(result.reasonCodes.filter((code) => code === 'support_expanded')).toHaveLength(1);
     expect(JSON.stringify(result)).not.toMatch(/synthetic-person|source:new|胃炎|4\.2/);
   });
+});
+
+
+describe('行动原因中的有据历史比较日期', () => {
+  it.each(['valid', 'wrong_person', 'wrong_document', 'duplicate_fact', 'unbound_fact', 'background_only'] as const)(
+    '已接纳事实时间单独证明且不借整份资料背景：%s', mode => {
+      const original = candidate(), reviewed = structuredClone(original), sources = catalog('第4页');
+      sources.forEach(source => { source.observationId = 'fact'; });
+      reviewed.actions[0]!.why = '结果较2024年有所变化。';
+      const dates: AssessmentDateEvidence = { identity: { personId: original.personId }, facts: [{
+        observationId: 'fact', documentId: 'synthetic-document', evidenceIds: ['source:first', 'source:second'],
+        clinicalDate: '2024-02-03' }] };
+      if (mode === 'wrong_person') dates.identity.personId = 'other-person';
+      if (mode === 'wrong_document') dates.facts[0]!.documentId = 'other-document';
+      if (mode === 'duplicate_fact') dates.facts = [...dates.facts, structuredClone(dates.facts[0]!)];
+      if (mode === 'unbound_fact') dates.facts[0]!.evidenceIds = ['other-reference'];
+      if (mode === 'background_only') { dates.facts[0]!.clinicalDate = null; Object.assign(dates.facts[0]!, { sourceTime: { value: '2024-02-03' } }); }
+      expect(inspectAssessmentReviewBoundary(original, reviewed, 'action:synthetic', sources, '2026-10-16',
+        [], [], [], [], [], dates).preserved).toBe(mode === 'valid');
+    });
+  it.each(['较2024年', '相比2024年2月', '相较于2024年'])('允许解释投影：%s', prefix => {
+    const original = candidate(), reviewed = structuredClone(original);
+    reviewed.actions[0]!.why = `结果${prefix}有所变化，应结合当前感受安排日常饮食。`;
+    expect(inspect(original, reviewed, 'action:synthetic')).toEqual({ preserved: true, reasonCodes: [] });
+  });
+  it.each(['title', 'firstStep', 'timing', 'reviewPlan', 'caution'] as const)('不会给%s字段授予年份权限', field => {
+    const original = candidate(), reviewed = structuredClone(original);
+    reviewed.actions[0]!.why = '结果较2024年有所变化。';
+    reviewed.actions[0]![field] = '较2024年调整安排。';
+    expectRejected(original, reviewed, 'date_scope_or_precision_changed', 'action:synthetic');
+  });
+  it.each(['结果较2023年有所变化。', '结果较2024年3月有所变化。', '2024年复查。',
+    '结果较2024年有所变化，三个月后复查。', '结果较2024年改善至3.2 mmol/L。'])(
+    '未知年份、月份、安排或新增量值仍拦：%s', why => {
+      const original = candidate(), reviewed = structuredClone(original); reviewed.actions[0]!.why = why;
+      expect(inspect(original, reviewed, 'action:synthetic').preserved).toBe(false);
+    });
+  it.each(['removed', 'new', 'duplicate', 'knowledge', 'no_span', 'no_document', 'future', 'invalid_date'] as const)(
+    '不从%s来源取得日期投影权', mode => {
+      const original = candidate(), reviewed = structuredClone(original);
+      const sources = catalog(); original.actions[0]!.evidenceIds = ['source:first'];
+      reviewed.actions[0]!.evidenceIds = ['source:first']; reviewed.actions[0]!.why = '结果较2024年有所变化。';
+      if (mode === 'removed') reviewed.actions[0]!.evidenceIds = ['source:second'];
+      if (mode === 'new') original.actions[0]!.evidenceIds = ['source:second'];
+      if (mode === 'duplicate') sources.push(structuredClone(sources[0]!));
+      if (mode === 'knowledge') sources[0]!.kind = 'knowledge';
+      if (mode === 'no_span') sources[0]!.sourceSpanId = null;
+      if (mode === 'no_document') sources[0]!.documentId = null;
+      if (mode === 'future') { sources[0]!.locator = '2034-02-03'; sources[0]!.quote = '2034-02-03 合成'; reviewed.actions[0]!.why = '结果较2034年有所变化。'; }
+      if (mode === 'invalid_date') { sources[0]!.locator = '2024-13-03'; sources[0]!.quote = '2024-13-03 合成'; }
+      expect(inspectAssessmentReviewBoundary(original, reviewed, 'action:synthetic', sources, '2026-10-16').preserved).toBe(false);
+    });
 });

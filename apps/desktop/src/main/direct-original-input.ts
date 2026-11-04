@@ -17,7 +17,7 @@ const extraKeys = Object.freeze({ sourceObjectId: 'so', originalSha256: 'os', to
   comparisonRefs: 'rf', origin: 'or', bindingStatus: 'bt', reasonCodes: 'rc', unavailableSourceRefs: 'ur', reportDate: 'rpd',
   comparisonSourceExcerpts: 'cx', validationDiagnostics: 'vd', reasonCode: 'rcd', fieldPath: 'fp',
   actualRole: 'ar', allowedRoles: 'alr', constraint: 'cst', actualPageStatus: 'aps',
-  validationConstraints: 'vct', constraintRef: 'ctr' });
+  validationConstraints: 'vct', constraintRef: 'ctr', reviewPolicy: 'rpl' });
 export const DIRECT_ORIGINAL_INPUT_KEY_MAP: Readonly<Record<string, string>> = Object.freeze({
   ...DIRECT_ORIGINAL_WIRE_KEY_MAP, ...extraKeys });
 const reverseKeys: Readonly<Record<string, string>> = Object.freeze(Object.fromEntries(

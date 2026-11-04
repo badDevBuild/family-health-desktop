@@ -3,7 +3,7 @@ import { z } from 'zod';
 /** 只允许技术原因、不可逆来源键和时间；不接受网址、标题、网页或患者正文。 */
 export const assessmentKnowledgeRetrievalDiagnosticSchema = z.object({
   inputSignature: z.string().regex(/^[a-f0-9]{64}$/),
-  retrievalVersion: z.enum(['official-https-content-v1', 'official-https-content-v2']),
+  retrievalVersion: z.enum(['official-https-content-v1', 'official-https-content-v2', 'official-https-content-v3']),
   outcomes: z.array(z.object({
     sourceKey: z.string().regex(/^[a-f0-9]{64}$/),
     status: z.enum(['retrieved', 'failed']),

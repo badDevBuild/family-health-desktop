@@ -37,7 +37,6 @@ describe('报告处理结果展示', () => {
     ['stabilizing', '等待文件保存完成', 'neutral'],
     ['queued', '等待处理', 'info'],
     ['processing', '处理中', 'info'],
-    ['completed', '已完成', 'success'],
     ['ignored', '已忽略', 'neutral'],
     ['duplicate', '重复资料', 'neutral'],
     ['blocked', '暂时无法读取', 'alert']
@@ -52,6 +51,16 @@ describe('报告处理结果展示', () => {
     expect(reportProcessingPresentation(report({ status: 'completed' }), []))
       .toEqual({ label: '已完成', tone: 'success', issue: null });
     expect(reportProcessingPresentation(report({ status: 'completed', acceptedFactCount: 2 }), []))
+      .toEqual({ label: '已完成', tone: 'success', issue: null });
+  });
+
+  it('已保存结果但仍有同报告开放缺口时不显示全部完成；其他报告和已解决事项不影响', () => {
+    const item = report({ status: 'completed', acceptedFactCount: 3 });
+    expect(reportProcessingPresentation(item, [review()]))
+      .toEqual({ label: '部分内容未纳入', tone: 'info', issue: '可用结果已保存；仍有内容未纳入，可查看具体说明。' });
+    expect(reportProcessingPresentation({ ...item, acceptedFactCount: 0 }, [review()]).label).toBe('暂无可用结果');
+    expect(reportProcessingPresentation(item, [review({ documentId: 'other-document' }),
+      review({ resolutionStatus: 'resolved' }), review({ kind: 'derived_safety' })]))
       .toEqual({ label: '已完成', tone: 'success', issue: null });
   });
 
@@ -197,9 +206,11 @@ describe('任务处理结果展示', () => {
 
   it.each(['succeeded', 'completed_with_issues'] as const)('%s 必须按独立综合回执区分结果', (status) => {
     expect(jobProcessingPresentation(job({ status, assessmentOutcome: outcome('published') })))
-      .toEqual({ label: '健康看板已更新', tone: 'success' });
+      .toEqual(status === 'completed_with_issues'
+        ? { label: '看板已更新，部分内容未纳入', tone: 'info' } : { label: '健康看板已更新', tone: 'success' });
     expect(jobProcessingPresentation(job({ status, assessmentOutcome: outcome('reused_current') })))
-      .toEqual({ label: '健康看板已更新', tone: 'success' });
+      .toEqual(status === 'completed_with_issues'
+        ? { label: '看板已更新，部分内容未纳入', tone: 'info' } : { label: '健康看板已更新', tone: 'success' });
     expect(jobProcessingPresentation(job({ status, assessmentOutcome: outcome('rejected') })))
       .toEqual({ label: '综合解读未更新', tone: 'info' });
     expect(jobProcessingPresentation(job({ status, assessmentOutcome: outcome('skipped_no_data') })))

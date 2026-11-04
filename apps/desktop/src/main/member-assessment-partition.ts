@@ -24,6 +24,9 @@ function filterEvidencePackage(
   partitionResults: MemberAssessmentCandidateV3[]
 ): MemberEvidencePackageV3 {
   const evidenceIds = new Set(facts.flatMap((fact) => fact.evidenceIds));
+  const observationIds = new Set(facts.map((fact) => fact.observationId));
+  // 同成员报告年龄等背景跨系统可用，分区与聚合都须保留它的原句和日期出处。
+  for (const background of source.reportBackground ?? []) for (const id of background.evidenceIds) evidenceIds.add(id);
   const personalContext = source.personalContext.filter((note) =>
     systemIds.length === 0 || note.systemIds.length === 0 || note.systemIds.some((id) => systemIds.includes(id)));
   for (const note of personalContext) evidenceIds.add(note.evidenceId);
@@ -33,6 +36,10 @@ function filterEvidencePackage(
     requirement.evidenceIds.every((id) => evidenceIds.has(id))));
   return {
     ...source,
+    ...(source.comparisonRequests ? { comparisonRequests: source.comparisonRequests.filter((request) =>
+      [...request.currentObservationIds, ...request.previousObservationIds].every((id) => observationIds.has(id))) } : {}),
+    ...(source.sourceInstructionRequests ? { sourceInstructionRequests: source.sourceInstructionRequests
+      .filter(request => observationIds.has(request.observationId)) } : {}),
     facts,
     evidenceCatalog: source.evidenceCatalog.filter((item) => evidenceIds.has(item.id)),
     trends,
@@ -115,7 +122,8 @@ export function buildMemberAggregatePackage(
   ]));
   const criteriaEvidenceIds = new Set(source.criteriaSets.flatMap((set) =>
     set.verifiedRequirements.flatMap((requirement) => requirement.evidenceIds)));
-  const facts = source.facts.filter((fact) => sharedClinicalSignal(fact)
+  const instructionIds = new Set(source.sourceInstructionRequests?.map(request => request.observationId));
+  const facts = source.facts.filter((fact) => instructionIds.has(fact.observationId) || sharedClinicalSignal(fact)
     || fact.evidenceIds.some((id) => citedEvidenceIds.has(id) || criteriaEvidenceIds.has(id)));
   const directIds = new Set(facts.map((fact) => fact.observationId));
   const documentCounts = new Map<string, { totalFactCount: number; directFactCount: number }>();

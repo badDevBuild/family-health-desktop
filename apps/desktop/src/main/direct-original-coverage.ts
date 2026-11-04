@@ -1,10 +1,12 @@
 import type { DirectOriginalReadingResult } from '@contracts';
+import type { DirectOriginalCandidateDiagnostic } from '@core';
 
 /** 只核对模型原页盘点与真实候选的引用关系；不从图片、项目词典或数值猜缺了什么。 */
-export function inspectDirectOriginalCoverage(reading: DirectOriginalReadingResult): {
-  issues: string[]; pageIds: string[]; classifiedSourceKeys: Set<string>;
+export function inspectDirectOriginalCoverage(reading: DirectOriginalReadingResult, semanticPolicy: 'legacy' | 'model' = 'legacy'): {
+  issues: string[]; pageIds: string[]; classifiedSourceKeys: Set<string>; diagnostics: DirectOriginalCandidateDiagnostic[];
 } {
   const issues = new Set<string>(); const pages = new Set<string>();
+  const diagnostics: DirectOriginalCandidateDiagnostic[] = [];
   const classifiedSourceKeys = new Set<string>();
   const candidates = new Map(reading.extraction.candidates.map((candidate) => [candidate.localKey, candidate]));
   const excerpts = new Map(reading.sourceExcerpts.map((excerpt) => [excerpt.localKey, excerpt]));
@@ -22,11 +24,21 @@ export function inspectDirectOriginalCoverage(reading: DirectOriginalReadingResu
     }
     const entries = new Set<string>();
     if (page.status === 'read' && page.resultInventory.length === 0) fail(page.sourceSpanId, 'direct_original_result_inventory_unaccounted');
-    for (const item of page.resultInventory) {
+    for (const [index, item] of page.resultInventory.entries()) {
       const excerpt = excerpts.get(item.sourceSpanId);
       if (item.classification) {
         const classification = item.classification;
         const duplicate = classification.duplicateSourceSpanId ? excerpts.get(classification.duplicateSourceSpanId) : undefined;
+        if (semanticPolicy === 'model') {
+          // 科普、参考或重复摘要的含义由本轮原图复核决定，仅核对目录和引用实际存在。
+          if (!excerpt || excerpt.pageSourceSpanId !== page.sourceSpanId || item.candidateKeys.length
+            || classifiedSourceKeys.has(item.sourceSpanId)
+            || classification.evidence.some(ref => !excerpts.has(ref.sourceSpanId))
+            || classification.disposition === 'duplicate_summary' && (!duplicate || !claimedResults.has(duplicate.localKey))) {
+            fail(page.sourceSpanId, 'direct_original_inventory_classification_unproven');
+          } else classifiedSourceKeys.add(item.sourceSpanId);
+          continue;
+        }
         const grounded = classification.evidence.every(ref => {
           const context = excerpts.get(ref.sourceSpanId);
           return (context?.pageSourceSpanId === page.sourceSpanId
@@ -69,12 +81,19 @@ export function inspectDirectOriginalCoverage(reading: DirectOriginalReadingResu
       }
       entries.add(identity);
       // 原件不清楚本身仍由页面/候选保留说明，不能以一个无关候选抵消另一个可读项目。
-      if (item.candidateKeys.length === 0 || item.candidateKeys.some((key) => {
+      const unmatched = item.candidateKeys.filter((key) => {
         const candidate = candidates.get(key);
         return !candidate || !(candidate.sourceBinding?.findingEvidence ?? candidate.evidence)
           .some((reference) => reference.sourceSpanId === item.sourceSpanId && reference.sourceRole !== 'duplicate_source');
-      })) fail(page.sourceSpanId, 'direct_original_result_inventory_unaccounted');
+      });
+      if (item.candidateKeys.length === 0 || unmatched.length) {
+        fail(page.sourceSpanId, 'direct_original_result_inventory_unaccounted');
+        diagnostics.push({ targetId: page.sourceSpanId, reasonCode: 'direct_original_result_inventory_unaccounted',
+          fieldPath: `resultInventory[${index}]`, sourceSpanId: item.sourceSpanId,
+          constraint: item.candidateKeys.length === 0 ? '本项尚无对应候选；重新看原页，补入真实结果或保留无法读取原因。'
+            : `本项与最终候选的主要结果出处不一致。相关候选：${unmatched.join('、')}。修正候选引用时须在同一page回包中同步resultInventory；引用复用最终findingEvidence的同一localKey，保留本页其余清单，不按名称或相同数值猜对应。` });
+      }
     }
   }
-  return { issues: [...issues], pageIds: [...pages], classifiedSourceKeys };
+  return { issues: [...issues], pageIds: [...pages], classifiedSourceKeys, diagnostics };
 }

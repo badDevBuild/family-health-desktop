@@ -69,6 +69,24 @@ function fixture(text: string) {
 }
 
 describe('真实保存/重启/追加链的表格槽位', () => {
+  it('同列同值的两次测量由实际结果行区分，相同旧槽位key不能绕过行位置', () => {
+    const f = fixture('合成表\n<R> S C A\n+0.50 -0.75 174\n+0.25 -0.75 168');
+    const candidates = ['+0.50 -0.75 174', '+0.25 -0.75 168'].map((line, index) => {
+      const candidate = f.candidate('本次'); candidate.localKey = `row-${index}`;
+      candidate.value = { kind: 'numeric', rawText: '-0.75', decimal: '-0.75', comparator: 'eq' };
+      candidate.unitRaw = null; candidate.evidence = [f.ref(line)];
+      candidate.sourceBinding = { headingEvidence: [], findingEvidence: candidate.evidence, structuredSlot: {
+        version: 1, kind: 'table_cell', contextEvidence: [f.ref(null)], rowEvidence: [f.ref('<R>')],
+        columnEvidence: [f.ref('C')], axes: [], component: null } };
+      return candidate;
+    });
+    expect(f.publish(candidates)).toMatchObject({ heldCount: 0, duplicateCount: 0 });
+    const original = f.store.listAcceptedObservations(f.person.id); expect(original).toHaveLength(2);
+    f.restart();
+    expect(f.append(candidates)).toMatchObject({ duplicateCount: 2, appendedCount: 0, heldCount: 0 });
+    expect(f.store.listAcceptedObservations(f.person.id)).toEqual(original);
+  });
+
   it('相同名称与相同数值的两列均发布，重启后新来源ID重核不新增重复事实', () => {
     const f = fixture('合成表\n项目 本次 上次\n甲项 5.0 5.0'); const first = f.candidate('本次'); const second = f.candidate('上次');
     first.sourceBinding!.headingEvidence = [f.ref('合成表')]; second.sourceBinding!.headingEvidence = [f.ref('合成表')];

@@ -93,6 +93,29 @@ describe('成员档案 v2 的术语与身体系统规则', () => {
 });
 
 describe('成员档案 v2 的确定性趋势规则', () => {
+  it('同日多次测量不按保存顺序产生连续升降，原始点全部保留', () => {
+    const base = asTrendInput(cardiovascularLongitudinalFixture[0]);
+    const rows = [8, 7, 6].map((value, index) => ({ ...base, id: `repeated-${index}`,
+      clinicalDate: '2026-01-01', rawText: String(value), numericValue: value }));
+    const series = buildMetricSeries(rows)[0]!;
+    expect(series.points).toHaveLength(3);
+    expect(series.trendFacts).toMatchObject({ direction: 'insufficient', usablePointCount: 0,
+      absoluteChange: null, latestChange: null, segmentDirections: [] });
+    expect(series.trendFacts.statement).toContain('同日多条');
+    expect(buildMetricSeries([...rows].reverse())[0]!.trendFacts).toEqual(series.trendFacts);
+  });
+
+  it('同日多个值不任选一个连到其他日期，仍计算其余独立日期', () => {
+    const base = asTrendInput(cardiovascularLongitudinalFixture[0]);
+    const rows = [[2021, 4], [2022, 100], [2022, 1], [2023, 5], [2024, 6]].map(([year, value], index) => ({
+      ...base, id: `dated-${index}`, clinicalDate: `${year}-01-01`, rawText: String(value), numericValue: value!
+    }));
+    const series = buildMetricSeries(rows)[0]!;
+    expect(series.points).toHaveLength(5);
+    expect(series.trendFacts).toMatchObject({ direction: 'increasing', usablePointCount: 3, absoluteChange: 2 });
+    expect(series.trendFacts.reasons.join('')).toContain('同日多条');
+  });
+
   it('把跨年 LDL 别名合并成同一条真实时间序列', () => {
     const series = buildMetricSeries(cardiovascularLongitudinalFixture.map(asTrendInput));
     expect(series).toHaveLength(1);

@@ -233,7 +233,7 @@ describe('可选局部报告维护', () => {
     return screen.findByRole('group', { name: '选择可选维护报告' });
   }
 
-  it('问题页补读绑定发送范围，切换范围撤销确认且不会悄悄降级为整份重读', async () => {
+  it.each([false, true])('问题页补读绑定页码子集（explicit=%s），变化撤销确认且不扩大范围', async explicit => {
     const snapshot = maintenanceSnapshot();
     snapshot.reviews[0]!.readingAudit = { version: 1, totalCandidates: 2, savedCandidates: 1, emptyCandidates: 0,
       pending: [{ localKey: 'unresolved', originalName: '合成待核对项目', reasonCodes: ['source_binding_unresolved'] }],
@@ -250,11 +250,18 @@ describe('可选局部报告维护', () => {
     fireEvent.click(within(dialog).getByRole('checkbox', { name: '只补读问题页（保留其他页结果）' }));
     expect((confirmation as HTMLInputElement).checked).toBe(false);
     expect(within(dialog).getByText(/无法确定问题页时会停止，不会自动改成整份重读/)).toBeTruthy();
+    if (explicit) {
+      fireEvent.click(confirmation);
+      fireEvent.change(within(dialog).getByRole('textbox', { name: '补读页码：合成维护first.pdf' }), { target: { value: '31' } });
+      expect((confirmation as HTMLInputElement).checked).toBe(false);
+    }
+
     expect(processNow).not.toHaveBeenCalled();
     fireEvent.click(confirmation);
     fireEvent.click(within(dialog).getByRole('button', { name: '授权并开始' }));
     await waitFor(() => expect(processNow).toHaveBeenCalledExactlyOnceWith({ documentIds: ['first'],
-      readingScope: 'unresolved_pages', consentVersion: 1, confirmedDataRecipient: 'OpenAI/Codex' }));
+      readingScope: 'unresolved_pages', ...(explicit ? { supplementPages: [{ documentId: 'first', pageNumbers: [31] }] } : {}),
+      consentVersion: 1, confirmedDataRecipient: 'OpenAI/Codex' }));
   });
 
   it('默认折叠且不发请求；跨成员只重读勾选并去重的报告，复用一次范围授权', async () => {
@@ -1908,7 +1915,8 @@ describe('App member display editing', () => {
     fireEvent.click(await screen.findByRole('button', { name: '处理中心' }));
     expect(within(screen.getByRole('region', { name: '本次成员综合结果' })).getByText(label)).toBeTruthy();
     if (status === 'published' || status === 'reused_current') {
-      expect(screen.getByText('健康看板已更新').className).toContain('badge--success');
+      expect(screen.getByText('看板已更新，部分内容未纳入').className).toContain('badge--info');
+      expect(screen.queryByText('健康看板已更新')).toBeNull();
       expect(screen.queryByText('部分完成')).toBeNull();
     }
     fireEvent.click(screen.getByRole('button', { name: '查看详情' }));
@@ -2142,6 +2150,23 @@ describe('App member display editing', () => {
     expect(processNow).not.toHaveBeenCalled();
   });
 
+  it('未知请求恢复先说明范围，确认只传原任务和失败尝试，不重建批次', async () => {
+    const snapshot = createPersonalSnapshot();
+    snapshot.jobs = [{ ...createDemoSnapshot().jobs[0]!, stage: 'extract', status: 'failed',
+      statusText: '请求状态待核实', completedUnits: 4, totalUnits: 8, canCancel: false, canRetry: true,
+      recoveryConfirmation: { attemptId: 'synthetic-attempt', requestCount: 1 } }];
+    const retryJob = vi.fn(async (jobId: string) => ({ ok: true as const, data: { jobId } }));
+    const processNow = vi.fn(); installBridge(snapshot, { retryJob, processNow }); render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: '处理中心' }));
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    const dialog = await screen.findByRole('dialog', { name: '继续这项未完成处理？' });
+    expect(within(dialog).getByText(/可能重复一次未取得回包/)).toBeTruthy();
+    expect(retryJob).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole('button', { name: '确认从断点继续' }));
+    await waitFor(() => expect(retryJob).toHaveBeenCalledExactlyOnceWith(snapshot.jobs[0]!.id, { attemptId: 'synthetic-attempt' }));
+    expect(processNow).not.toHaveBeenCalled();
+  });
+
   it('磁盘空间不足明确说明原因，手动重试保留进度且不另建批次', async () => {
     const snapshot = createPersonalSnapshot();
     const statusText = '本机磁盘空间不足；原件和已完成结果保留。请释放空间后重试，将从保存的进度继续';
@@ -2199,10 +2224,7 @@ describe('App member display editing', () => {
     expect(screen.getByText('血脂比上次降低，仍需留意体重变化。')).toBeTruthy();
     expect(screen.getByText('整体健康情况')).toBeTruthy();
     expect(screen.getByText(snapshot.persons[0]!.assessmentSummary!)).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: '收起完整整体情况' }));
-    expect(screen.queryByText(snapshot.persons[0]!.assessmentSummary!)).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: '展开完整整体情况' }));
-    expect(screen.getByText(snapshot.persons[0]!.assessmentSummary!)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /(收起|展开)完整整体情况/ })).toBeNull();
     expect(screen.getByText('最近检查：2025-12-24')).toBeTruthy();
   });
 

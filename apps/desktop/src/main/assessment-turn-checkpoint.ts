@@ -16,6 +16,7 @@ export async function runCheckpointedAssessmentTurn(input: {
   save: (state: z.infer<typeof checkpointSchema>) => void;
   assertActive: () => void;
   run: () => Promise<TurnResponse>;
+  resumeOnly?: boolean;
 }): Promise<TurnResponse> {
   input.assertActive();
   const raw = input.read();
@@ -33,6 +34,15 @@ export async function runCheckpointedAssessmentTurn(input: {
     }
     input.assertActive();
     return response;
+  }
+  if (input.resumeOnly) {
+    // 只查询旧请求不消耗发送次数，也不覆盖失败断点；有完整回包才保存。
+    const result = await input.run();
+    input.assertActive();
+    if (!result.threadId || !result.turnId || !Object.hasOwn(result, 'output')) throw new Error('ASSESSMENT_TURN_RECEIPT_INVALID');
+    input.save({ version: 1, signature: input.signature, attempts: prior?.attempts ?? 1,
+      phase: 'response_saved', response: result, responseHash: stableHash(result) });
+    return result;
   }
   // 进程在发送后退出时，旧 in_flight 属于终态未知，仍消耗一次传输预算。
   if ((prior?.attempts ?? 0) >= 3) throw new Error('ASSESSMENT_STAGE_TRANSPORT_RETRY_EXHAUSTED');

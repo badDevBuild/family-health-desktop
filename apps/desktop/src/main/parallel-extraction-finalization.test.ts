@@ -122,7 +122,7 @@ function serialGate() {
 }
 function pipeline(f: Fixture, doc: Document, runtime: { runStructuredTurn: ReturnType<typeof vi.fn> }, gate: WithSerializedDirectOriginalFinalization) {
   return new DirectOriginalExtractionPipeline(f.store, runtime, f.guard,
-    { prepareOriginal: doc.prepareOriginal, withSerializedFinalization: gate });
+    { verifyOriginalPages: false, prepareOriginal: doc.prepareOriginal, withSerializedFinalization: gate });
 }
 
 describe('并行原件读取与有序接纳', () => {

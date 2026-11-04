@@ -44,6 +44,18 @@ function instructionPart(prompt: string): string {
 }
 
 describe('pipeline prompts', () => {
+  it('提升路线共享生成修补复核，正常者及已有习惯可主动提升，未知反馈不冒充完成', () => {
+    for (const prompt of [buildP02Prompt({}, {}), buildP03Prompt({ stage: 'assessment' }, {}, []), buildP04Prompt({}, {}, [])]) {
+      expect(prompt).toContain('正常检查也可以有提升目标');
+      expect(prompt).toContain('已有好习惯应巩固或合理进阶');
+      expect(prompt).toContain('没有反馈不能宣称达标、自动升级或采纳计划');
+      expect(prompt).toContain('progression.when');
+      expect(prompt).toContain('reviewSignals');
+      expect(prompt).toContain('儿童围绕成长、玩耍、学习休息和家庭陪伴');
+      expect(prompt).toContain('不把普通成人训练目标直接套用');
+    }
+    expect(buildP03Prompt({ stage: 'extraction' }, {}, [])).not.toContain('healthImprovement');
+  });
   it('纠正方法缺口只引用同次可定位原称，不换编号或撤销其他未知背景', () => {
     const prompt = instructionPart(buildP04Prompt({}, {}, []));
     expect(prompt).toContain('同次已提供且可定位的来源原称或完整方法原话');
@@ -289,7 +301,7 @@ describe('pipeline prompts', () => {
       } }
     ]);
     const review = instructionPart(prompt);
-    expect(prompt).toContain(JSON.stringify(request));
+    expect(JSON.parse(prompt.split('REVIEW_REQUEST=')[1]!.split('\n')[0]!)).toMatchObject(request);
     expect(review).toContain('即使标记 kind=habit、urgency=routine');
     expect(review).toContain('本轮既有一次 P04 中核对重写后的完整文本、独立个人依据、适用条件和时间');
     expect(review).toContain('title、why、firstStep、timing、timingBasis、reviewPlan、caution 及实际个人来源');
@@ -347,11 +359,11 @@ describe('pipeline prompts', () => {
   });
 
   it('版本号与阶段签名保持一致', () => {
-    expect(EXTRACTION_PROMPT_VERSION).toBe('extract-direct-original-v23');
-    expect(ACCEPTANCE_RULES_VERSION).toBe('direct-original-acceptance-v22');
+    expect(EXTRACTION_PROMPT_VERSION).toBe('extract-direct-original-v29');
+    expect(ACCEPTANCE_RULES_VERSION).toBe('direct-original-acceptance-v28');
     expect(DERIVED_PROMPT_VERSION).toBe('derived-v4');
     expect(promptMetaForStage('extract')).toEqual({
-      promptVersion: 'extract-direct-original-v23',
+      promptVersion: 'extract-direct-original-v29',
       rulesVersion: ACCEPTANCE_RULES_VERSION
     });
     expect(promptMetaForStage('analyze')).toEqual({
@@ -393,8 +405,8 @@ describe('pipeline prompts', () => {
     expect(repair).toContain('不生成或猜测永久记录编号');
   });
 
-  it('V3 综合明确使用授权全历史，药物讨论标签不能豁免直接指令', () => {
-    expect(MEMBER_ASSESSMENT_PROMPT_VERSION).toBe('member-assessment-v51');
+  it('V3 综合明确使用授权全历史，复核不再设置专门用药校验', () => {
+    expect(MEMBER_ASSESSMENT_PROMPT_VERSION).toBe('member-assessment-v65');
     const prompt = buildP02Prompt({ newDocumentIds: ['doc-new'] }, { facts: [] });
     expect(prompt).toContain('不能只看 newDocumentIds');
     expect(prompt).toContain('不能用上次分析摘要代替历史事实');
@@ -409,7 +421,7 @@ describe('pipeline prompts', () => {
     const focusedReview = buildP04Prompt({ targets: [] }, {}, {});
     expect(focusedReview).toContain('SOURCE_CONTEXT.factTimes');
     expect(focusedReview).toContain('不得仅 pass 后保留失效 claimIds');
-    expect(focusedReview).toContain('action.type=treatment_discussion');
+    expect(focusedReview).toContain('不执行药物启停、加减量、补充剂剂量的专门规则校验或拦截');
     expect(focusedReview).toContain('SOURCE_CONTEXT.sourceInstructions.sourceTime');
     expect(focusedReview).toContain('不能改为 examined、填入 clinicalDate');
     expect(focusedReview).toContain('clinicalDate 为空不等于已有文档时期不存在');
@@ -438,15 +450,17 @@ describe('pipeline prompts', () => {
       expect(instructions).toContain('recordedAt 只是录入时间');
       expect(instructions).toContain('检查同日自述该状态');
       expect(instructions).toContain('identity.birthYear');
-      expect(instructions).toContain('不能说年龄完全未知');
+      expect(instructions).toContain('birthYear 为空不等于年龄没有来源');
+      expect(instructions).toContain('只有报告日期而没有年龄或出生信息时不能计算年龄');
+      expect(instructions).toContain('同一缺口在同一主题说明一次');
       expect(instructions).toContain('通用检验说明不能冒充某个疾病方向的专门来源');
     }
     expect(buildP03Prompt({}, {}, {})).toContain('process_narrative');
     expect(HEALTH_RUNTIME_PROMPT_V3).toContain('不作新的医生确诊');
     expect(HEALTH_RUNTIME_PROMPT_V3).not.toContain('允许直接写“报告已明确诊断为……”“现有资料符合');
     expect(RUNTIME_PROMPT_VERSION).toBe('health-runtime-v4');
-    expect(ASSESSMENT_VALIDATION_RULES_VERSION).toBe('assessment-validation-v43');
-    expect(MEMBER_ASSESSMENT_RULES_VERSION).toBe(`lean-health-v3.61+${ASSESSMENT_VALIDATION_RULES_VERSION}`);
+    expect(ASSESSMENT_VALIDATION_RULES_VERSION).toBe('assessment-validation-v53');
+    expect(MEMBER_ASSESSMENT_RULES_VERSION).toBe(`lean-health-v3.75+${ASSESSMENT_VALIDATION_RULES_VERSION}`);
   });
 
   it('行动依赖反映真实前提，而非主题相关；同次复核必须闭合最终依赖', () => {

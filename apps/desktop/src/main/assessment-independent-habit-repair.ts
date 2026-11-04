@@ -2,7 +2,7 @@ import type { HealthAction, HealthClaim, MemberAssessmentCandidateV3, MemberEvid
 import { stableHash } from '@core';
 import { assessmentReviewNodeHash } from './assessment-semantic-review.js';
 import {
-  hasDirectMedicationChange, hasHighConsequenceNodeAssertion, hasNumericSupplementDose,
+  hasHighConsequenceNodeAssertion,
   isLocatedPersonalHabitEvidence, isReviewablePersonalizedHabit, visibleAssessmentTextFields
 } from './assessment-validation.js';
 
@@ -16,8 +16,7 @@ export interface IndependentHabitRepairCandidateInput {
 
 function isRoutineHabit(action: HealthAction): boolean {
   return action.kind === 'habit' && action.urgency === 'routine'
-    && !hasDirectMedicationChange(action) && !hasHighConsequenceNodeAssertion(action)
-    && !hasNumericSupplementDose(action);
+    && !hasHighConsequenceNodeAssertion(action);
 }
 
 /** 正文未变而存活前提变动时，只选可重新核对的日常建议，不复用旧通过凭据。 */
@@ -29,7 +28,7 @@ export function findChangedHabitPremiseReviewIds(before: MemberAssessmentCandida
     const originals = before.actions.filter((item) => item.id === action.id);
     if (!passedIds.includes(action.id) || originals.length !== 1 || stableHash(originals[0]) !== stableHash(action)
       || action.sourceInstructionObservationId !== undefined
-      || !isRoutineHabit(action) || !isReviewablePersonalizedHabit(action, action.caution)) return false;
+      || !isRoutineHabit(action) || !isReviewablePersonalizedHabit(action, action.caution, originals[0]!.healthImprovement?.adjustment)) return false;
     const currentHash = assessmentReviewNodeHash(after, action.id), priorHash = assessmentReviewNodeHash(before, action.id);
     if (!currentHash || !priorHash || currentHash === priorHash) return false;
     const claims = action.claimIds.map((id) => after.claims.filter((item) => item.id === id));
@@ -186,7 +185,7 @@ export function isIndependentHabitRepairReplacement(original: HealthAction, repl
   return evidenceIds !== null && isRoutineHabit(original) && isRoutineHabit(replacement)
     && original.sourceInstructionObservationId === undefined
     && replacement.sourceInstructionObservationId === undefined
-    && isReviewablePersonalizedHabit(replacement, original.caution)
+    && isReviewablePersonalizedHabit(replacement, original.caution, original.healthImprovement?.adjustment)
     && original.id === replacement.id && original.kind === replacement.kind
     && original.dedupeKey === replacement.dedupeKey && preservesSystemScope(original, replacement, scope)
     && original.lifestyleDomain === replacement.lifestyleDomain

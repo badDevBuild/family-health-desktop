@@ -45,7 +45,7 @@ describe('成员综合本机目录的整段原件引用', () => {
     const input = { ...reference(), quote };
     const store = { getTrustedDirectOriginalExcerptQuote: vi.fn(() => '另一段完整原文') };
     expect(materializeWholeExcerptMemberCatalog(store, personId, [owner()], [input])).toEqual([input]);
-    expect(store.getTrustedDirectOriginalExcerptQuote).not.toHaveBeenCalled();
+    expect(store.getTrustedDirectOriginalExcerptQuote).toHaveBeenCalledTimes(quote ? 1 : 0);
   });
 
   it.each(['wrong-person', 'wrong-document', 'wrong-observation', 'undeclared-source', 'no-observation', 'no-document', 'no-source', 'knowledge'] as const)('%s不扩大引用范围或借别的事实补全文', (problem) => {

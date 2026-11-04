@@ -28,7 +28,11 @@ import { diagnoseDirectOriginalSubjectSources } from './direct-original-subject-
 import { originalPreparationScheduler } from './original-preparation-scheduler.js';
 import { directOriginalReferenceObligations } from './direct-original-reference-obligations.js';
 import { inspectDirectOriginalCoverage } from './direct-original-coverage.js';
+import { buildVisualPagePrompt, visualPageInput, visualReviewOutputSchema, visualReviewCheckpointSchema, visualPageReviewSchema,
+  validateVisualPageReview, visualReviewDiagnostics, type VisualReviewCheckpoint, type VisualPageReview } from './direct-original-visual-review.js';
 import { diagnoseMissingDateBinding } from './direct-original-date-binding.js';
+import { blindPolarityCheckpointSchema, blindPolaritySchema, blindPolarityPageInput, needsBlindPolarityReview,
+  buildBlindPolarityPrompt, validateBlindPolarityReview, blindPolarityDiagnostics } from './direct-original-blind-polarity.js';
 import { assertNoReadOnlyComparisonReferences, buildDirectOriginalRepairComparison } from './direct-original-comparison.js';
 import { planDirectOriginalRepairPartitions, type DirectOriginalRepairReadOnlyContext,
   type RepairReadOnlyNode, type RepairPartitionRequest } from './direct-original-repair-partitions.js';
@@ -94,6 +98,9 @@ interface ReadingCheckpoint {
   receipt: Receipt;
   excerptReceipts: Record<string, Receipt>;
   repairAttempted: boolean;
+  modelReviewHash?: string | undefined;
+  visualReviews?: Record<string, VisualReviewCheckpoint> | undefined;
+  blindPolarityReviews?: Record<string, z.infer<typeof blindPolarityCheckpointSchema>> | undefined;
   repairRecovery?: z.infer<typeof repairRecoverySchema> | undefined;
   repairPartitionRecovery?: z.infer<typeof partitionRecoverySchema> | undefined;
   incompletePageSourceSpanIds: string[];
@@ -118,6 +125,7 @@ function isStructuredOutputFailure(error: unknown): boolean {
 }
 const hashSchema = z.string().regex(/^[a-f0-9]{64}$/u);
 const sourceRefinementReviewSchema: z.ZodType<DirectOriginalSourceRefinementReview> = z.object({
+  reviewPolicy: z.literal('model_semantics_v1').optional(),
   sourceObjectId: z.string().min(1), originalSha256: hashSchema, factRevision: z.number().int().nonnegative(),
   firstReading: directOriginalReadingResultSchema, repair: directOriginalReadingRepairSchema,
   targets: z.array(z.object({ targetId: z.string().min(1),
@@ -132,6 +140,9 @@ const sourceRefinementReviewSchema: z.ZodType<DirectOriginalSourceRefinementRevi
 const checkpointSchema: z.ZodType<ReadingCheckpoint> = z.object({ checkpointKind: z.literal('direct_original_reading'),
   reading: directOriginalReadingResultSchema, receipt: receiptSchema,
   excerptReceipts: z.record(z.string(), receiptSchema), repairAttempted: z.boolean(), repairRecovery: repairRecoverySchema.optional(),
+  modelReviewHash: hashSchema.optional(),
+  visualReviews: z.record(z.string(), visualReviewCheckpointSchema).optional(),
+  blindPolarityReviews: z.record(z.string(), blindPolarityCheckpointSchema).optional(),
   repairPartitionRecovery: partitionRecoverySchema.optional(),
   incompletePageSourceSpanIds: z.array(z.string()).default([]),
   firstReading: directOriginalReadingResultSchema.optional(), firstTransmissionId: z.string().min(1).optional(),
@@ -317,7 +328,117 @@ export class DirectOriginalExtractionPipeline {
   constructor(private readonly store: WorkspaceStore, private readonly runtime: StructuredRuntime,
     private readonly executionGuard?: JobExecutionGuard,
     private readonly options: { prepareOriginal?: typeof prepareDirectOriginalReport; maxContextBytes?: number;
+      verifyOriginalPages?: boolean;
+      semanticReviewPolicy?: 'legacy' | 'model';
       withSerializedFinalization?: WithSerializedDirectOriginalFinalization } = {}) {}
+
+  private async reviewPages(documentId: string, signature: string, state: ReadingCheckpoint,
+    prepared: PreparedOriginalModelInput, phase: 'before' | 'after'): Promise<VisualPageReview[]> {
+    if (this.options.verifyOriginalPages === false) return [];
+    const results: VisualPageReview[] = [];
+    state.visualReviews ??= {};
+    for (const image of prepared.imageMappings) {
+      this.guard(documentId);
+      const request = visualPageInput(state.reading, prepared, image.sourceSpanId);
+      const prior: VisualReviewCheckpoint | undefined = state.visualReviews[`before:${image.sourceSpanId}`];
+      // 未改动原页的相同完整输入复用已核回执；修改过的页最多再独立核对一次。
+      const key = phase === 'after' && prior?.requestHash === request.inputHash ? `before:${image.sourceSpanId}` : `${phase}:${image.sourceSpanId}`;
+      let saved = state.visualReviews[key];
+      if (saved && saved.requestHash !== request.inputHash) throw new Error('DIRECT_ORIGINAL_VISUAL_REVIEW_SCOPE_CHANGED');
+      if (saved?.rejected) throw new Error(saved.rejected.reason);
+      if (!saved?.response) {
+        if ((saved?.attempts ?? 0) >= 3) throw new Error('DIRECT_ORIGINAL_VISUAL_REVIEW_EXHAUSTED');
+        saved = { requestHash: request.inputHash, attempts: (saved?.attempts ?? 0) + 1 };
+        state.visualReviews[key] = saved;
+        this.saveCheckpoint(documentId, signature, state);
+        const response = await this.runTurn(documentId, 'review_original_page', {
+          prompt: assertDirectOriginalPromptBudget(buildVisualPagePrompt(request), this.options.maxContextBytes),
+          imagePaths: [request.imagePath], outputSchema: visualReviewOutputSchema(request),
+          allowWebSearch: false, timeoutMs: HEALTH_MODEL_TURN_TIMEOUT_MS }, request.inputHash);
+        this.guard(documentId);
+        let output: VisualPageReview;
+        try { output = validateVisualPageReview(response.output, request); }
+        catch {
+          // 完整但越界的回包不是传输失败；保留原回执，重入不得重新发送来掩盖它。
+          saved.rejected = { ...response, reason: 'DIRECT_ORIGINAL_VISUAL_REVIEW_SCOPE_INVALID' };
+          this.saveCheckpoint(documentId, signature, state);
+          throw new Error('DIRECT_ORIGINAL_VISUAL_REVIEW_SCOPE_INVALID');
+        }
+        // stableHash 使用规范字段顺序；重启后的 schema 解码也必须得到同一回执摘要。
+        saved.response = { output, threadId: response.threadId, turnId: response.turnId,
+          transmissionId: response.transmissionId, inputSignature: response.inputSignature };
+        saved.responseHash = stableHash(saved.response);
+        this.saveCheckpoint(documentId, signature, state);
+      }
+      this.store.assertOriginalVisualReceipt({ guard: this.guard(documentId), documentId, ...saved.response!,
+        outputHash: stableHash(saved.response!.output) });
+      results.push(validateVisualPageReview(saved.response!.output, request));
+    }
+    return results;
+  }
+
+  private async reviewPolarity(documentId: string, signature: string, state: ReadingCheckpoint,
+    prepared: PreparedOriginalModelInput, validation: ReturnType<DirectOriginalExtractionPipeline['validate']>) {
+    if (this.options.verifyOriginalPages === false) return;
+    state.blindPolarityReviews ??= {};
+    for (const image of prepared.imageMappings) {
+      if (!needsBlindPolarityReview(state.reading, image.sourceSpanId)) continue;
+      this.guard(documentId);
+      const request = blindPolarityPageInput(prepared, image.sourceSpanId);
+      let saved = state.blindPolarityReviews[image.sourceSpanId];
+      if (saved && saved.requestHash !== request.inputHash) throw new Error('DIRECT_ORIGINAL_BLIND_POLARITY_SCOPE_CHANGED');
+      if (saved?.rejected) throw new Error(saved.rejected.reason);
+      if (!saved?.response) {
+        if ((saved?.attempts ?? 0) >= 3) throw new Error('DIRECT_ORIGINAL_BLIND_POLARITY_EXHAUSTED');
+        saved = { requestHash: request.inputHash, attempts: (saved?.attempts ?? 0) + 1 };
+        state.blindPolarityReviews[image.sourceSpanId] = saved;
+        this.saveCheckpoint(documentId, signature, state);
+        const schema = blindPolaritySchema.extend({ documentId: z.literal(documentId),
+          pageSourceSpanId: z.literal(image.sourceSpanId), inputHash: z.literal(request.inputHash) });
+        const response = await this.runTurn(documentId, 'review_original_page', {
+          prompt: buildBlindPolarityPrompt(request), imagePaths: [request.imagePath],
+          outputSchema: z.toJSONSchema(schema, { target: 'draft-7' }), allowWebSearch: false,
+          timeoutMs: HEALTH_MODEL_TURN_TIMEOUT_MS }, request.inputHash);
+        this.guard(documentId);
+        try { saved.response = { ...response, output: validateBlindPolarityReview(response.output, request) }; }
+        catch {
+          saved.rejected = { ...response, reason: 'DIRECT_ORIGINAL_BLIND_POLARITY_SCOPE_INVALID' };
+          this.saveCheckpoint(documentId, signature, state);
+          throw new Error(saved.rejected.reason);
+        }
+        this.saveCheckpoint(documentId, signature, state);
+      }
+      this.store.assertOriginalVisualReceipt({ guard: this.guard(documentId), documentId, ...saved.response!,
+        outputHash: stableHash(saved.response!.output) });
+      const review = validateBlindPolarityReview(saved.response!.output, request);
+      // 修复前后复用同一个不含候选的真实盲读回执；不为追求一致反复读取原页。
+      this.applyVisualDiagnostic(validation, state.reading, blindPolarityDiagnostics(review, state.reading), image.sourceSpanId);
+    }
+  }
+
+  private applyVisualDiagnostic(validation: ReturnType<DirectOriginalExtractionPipeline['validate']>,
+    reading: DirectOriginalReadingResult, result: ReturnType<typeof visualReviewDiagnostics>, pageId: string) {
+    validation.validationDiagnostics.push(...result.diagnostics);
+    if (result.diagnostics.some(item => item.reasonCode === 'direct_original_visual_metadata_unverified')) {
+      validation.reportIssues.push('direct_original_visual_metadata_unverified');
+    }
+    for (const failure of result.failures) {
+      const existing = validation.candidateFailures.find(item => item.candidate.localKey === failure.candidateKey);
+      if (existing) existing.reasons = [...new Set([...existing.reasons, failure.reason])];
+      else validation.candidateFailures.push({ candidate: reading.extraction.candidates.find(item => item.localKey === failure.candidateKey)!, reasons: [failure.reason] });
+    }
+    if (result.gap) {
+      validation.gapPageIds = [...new Set([...validation.gapPageIds, pageId])];
+      validation.reportIssues = [...new Set([...validation.reportIssues, 'direct_original_visual_coverage_incomplete'])];
+    }
+  }
+
+  private applyVisualReview(validation: ReturnType<DirectOriginalExtractionPipeline['validate']>,
+    reading: DirectOriginalReadingResult, reviews: VisualPageReview[]) {
+    for (const review of reviews) {
+      this.applyVisualDiagnostic(validation, reading, visualReviewDiagnostics(review, reading), review.pageSourceSpanId);
+    }
+  }
 
   private guard(documentId: string): JobExecutionGuard {
     if (!this.executionGuard) throw new Error('DIRECT_ORIGINAL_EXECUTION_GUARD_REQUIRED');
@@ -350,7 +471,14 @@ export class DirectOriginalExtractionPipeline {
       let canonical: DirectOriginalReadingResult | ReturnType<typeof decodeDirectOriginalRepair> | undefined;
       try { canonical = stage === 'repair_extraction' ? decodeDirectOriginalRepair(result.output) : decodeDirectOriginalReading(result.output); }
       catch { /* 不合法回包保留正常传输状态，但不能产生来源补齐证明。 */ }
-      if (canonical) this.store.finishDirectOriginalTransmission({ guard, documentId, transmissionId, inputSignature,
+      if (stage === 'review_original_page') {
+        const visual = visualPageReviewSchema.safeParse(result.output);
+        const polarity = blindPolaritySchema.safeParse(result.output);
+        this.store.finishOriginalVisualTransmission({ guard, documentId, transmissionId, inputSignature,
+          outputHash: stableHash(visual.success ? visual.data : polarity.success ? polarity.data : result.output),
+          threadId: result.threadId, turnId: result.turnId });
+      }
+      else if (canonical) this.store.finishDirectOriginalTransmission({ guard, documentId, transmissionId, inputSignature,
         outputHash: stableHash(canonical), threadId: result.threadId, turnId: result.turnId,
         proofVersion: 'direct-original-source-refinement-v1' });
       else this.store.finishAiTransmission(transmissionId, 'completed');
@@ -384,12 +512,14 @@ export class DirectOriginalExtractionPipeline {
     }
     const mapped = materialize(reading, prepared, bundle.manifest, receipts);
     const originalExtraction = mapped.extraction;
-    const metadataProjection = projectDirectOriginalMetadataFields(originalExtraction.reportMetadata, mapped.manifest, reading.documentId);
+    const modelPolicy = this.options.semanticReviewPolicy === 'model';
+    const metadataProjection = modelPolicy ? { metadata: originalExtraction.reportMetadata ?? null, reviews: [] }
+      : projectDirectOriginalMetadataFields(originalExtraction.reportMetadata, mapped.manifest, reading.documentId);
     const fieldReviews: DirectOriginalFieldAdmissionReview[] = metadataProjection.reviews.length
       ? [{ kind: 'metadata', original: originalExtraction.reportMetadata!, fields: metadataProjection.reviews }] : [];
     mapped.extraction = { ...mapped.extraction, reportMetadata: metadataProjection.metadata,
       candidates: mapped.extraction.candidates.map((candidate) => {
-        const projected = projectDirectOriginalCandidateFields(candidate, mapped.manifest, {
+        const projected = modelPolicy ? { candidate, reviews: [] } : projectDirectOriginalCandidateFields(candidate, mapped.manifest, {
           personConsistent: identityState(reading, bundle) === 'trusted', overwritesUserLockedValue: false,
           reportMetadata: originalExtraction.reportMetadata ?? null });
         if (projected.reviews.length) fieldReviews.push({ kind: 'candidate', original: candidate, fields: projected.reviews });
@@ -398,7 +528,7 @@ export class DirectOriginalExtractionPipeline {
     const state = identityState(reading, bundle);
     const reportIssues = [...pageErrors, ...validateDirectOriginalExtraction(mapped.extraction, mapped.manifest,
       { subjectPolicy: userAssigned ? 'user_assigned' : 'require_source_identity',
-        allowedPrimarySourceSpanIds: [...pageIds] })];
+        allowedPrimarySourceSpanIds: [...pageIds], semanticPolicy: modelPolicy ? 'model' : 'legacy' })];
     for (const pageId of pageIds) if (!reading.pageReadings.some((page) => page.sourceSpanId === pageId)) {
       reportIssues.push('direct_original_page_reading_missing');
     }
@@ -412,7 +542,7 @@ export class DirectOriginalExtractionPipeline {
     if (contradictoryPageIds.size) reportIssues.push('direct_original_page_content_status_conflict');
     if (state !== 'trusted') reportIssues.push(state === 'conflict' ? 'person_conflict' : 'direct_original_subject_source_required');
     const validationDiagnostics: DirectOriginalCandidateDiagnostic[] = userAssigned ? [] : diagnoseDirectOriginalSubjectSources(reading);
-    const dateBindingGaps = reading.extraction.candidates.flatMap(candidate => explicitNoResult(candidate, reading)
+    const dateBindingGaps = modelPolicy ? [] : reading.extraction.candidates.flatMap(candidate => explicitNoResult(candidate, reading)
       ? [] : diagnoseMissingDateBinding(candidate, reading));
     validationDiagnostics.push(...dateBindingGaps);
     reportIssues.push(...dateBindingGaps.map(diagnostic => diagnostic.reasonCode));
@@ -424,13 +554,14 @@ export class DirectOriginalExtractionPipeline {
       }
       if (explicitNoResult(candidate, reading)) return [];
       // 诊断只传字段位置与规则约束；模型原句仍复用目标及目录，不复制全文或永久来源ID。
-      validationDiagnostics.push(...diagnoseDirectOriginalNoResult(candidate, reading));
-      validationDiagnostics.push(...diagnoseDirectOriginalObservationCandidate(mapped.extraction.candidates[index]!, mapped.manifest,
+      if (!modelPolicy) validationDiagnostics.push(...diagnoseDirectOriginalNoResult(candidate, reading));
+      if (!modelPolicy) validationDiagnostics.push(...diagnoseDirectOriginalObservationCandidate(mapped.extraction.candidates[index]!, mapped.manifest,
         { personConsistent: state === 'trusted', overwritesUserLockedValue: false, reportMetadata: mapped.extraction.reportMetadata ?? null })
         .map((diagnostic) => ({ ...diagnostic, ...(diagnostic.sourceSpanId
           ? { sourceSpanId: localSourceIds.get(diagnostic.sourceSpanId) ?? diagnostic.sourceSpanId } : {}) })));
       const accepted = evaluateDirectOriginalObservationCandidate(mapped.extraction.candidates[index]!, mapped.manifest,
-        { personConsistent: state === 'trusted', overwritesUserLockedValue: false, reportMetadata: mapped.extraction.reportMetadata ?? null });
+        { personConsistent: state === 'trusted', overwritesUserLockedValue: false, reportMetadata: mapped.extraction.reportMetadata ?? null,
+          semanticPolicy: modelPolicy ? 'model' : 'legacy' });
       return accepted.decision === 'accept' || accepted.decision === 'accept_with_warnings' ? []
         : [{ candidate, reasons: accepted.reasons }];
     });
@@ -460,9 +591,14 @@ export class DirectOriginalExtractionPipeline {
         const existing = candidateFailures.find((failure) => failure.candidate.localKey === candidate.localKey);
         if (existing) existing.reasons = [...new Set([...existing.reasons, ...held.reasons])];
         else candidateFailures.push({ candidate, reasons: [...new Set(held.reasons)] });
+        if (held.reasons.includes('source_binding_requires_unique_mapping')) {
+          validationDiagnostics.push({ targetId: candidate.localKey, reasonCode: 'source_binding_requires_unique_mapping',
+            fieldPath: 'sourceBinding', constraint: '仅靠字段名或同一页不能证明是不同结果。若本项与对照来自同页不同表格、汇总区或波形读数区，请从原图读取一条实际包含两处完整局部框架及中间原文的连续共同context摘录，并保留各自窄finding与行列位置；不要拼接已有摘录。若是同一格，则修正本轮重复候选的来源，不把整行和单格各当一次检查。无法确认时保持不确定。' });
+        }
       }
     }
-    const coverage = inspectDirectOriginalCoverage(reading);
+    const coverage = inspectDirectOriginalCoverage(reading, modelPolicy ? 'model' : 'legacy');
+    validationDiagnostics.push(...coverage.diagnostics);
     const emptyReadPageIds = reading.pageReadings.filter((page) => page.status === 'read'
       && !(page.resultInventory?.length && page.resultInventory.every(item => coverage.classifiedSourceKeys.has(item.sourceSpanId)))
       && !reading.extraction.candidates.some((candidate) => (candidate.sourceBinding?.findingEvidence ?? candidate.evidence)
@@ -507,6 +643,11 @@ export class DirectOriginalExtractionPipeline {
       if (old && old.nodeType !== nodeType) throw new Error('DIRECT_ORIGINAL_REPAIR_NODE_COLLISION');
       targets.set(targetId, { targetId, nodeType });
     };
+    // 错误页号的摘录即便未被候选引用，也会使整份来源无法映射。必须把摘录本身交回模型纠正，
+    // 不能只补真实页清单后保留这个坏引用，更不能由程序猜它属于哪一页。
+    for (const excerpt of reading.sourceExcerpts) {
+      if (!prepared.manifest.spans.some(page => page.id === excerpt.pageSourceSpanId)) add(excerpt.localKey, 'excerpt');
+    }
     for (const { candidate, reasons } of validation.candidateFailures) {
       add(candidate.localKey, 'candidate');
       const repairSourceAdmission = reasons.some(sourceAdmissionRepairCode);
@@ -546,6 +687,10 @@ export class DirectOriginalExtractionPipeline {
     // 字段级来源失败可能需要从真实原页另读独立摘录，而不只是重命名混合来源。
     // 仅开放诊断点名的当前文件实际原页；现有引用闭包和非目标保护继续生效。
     for (const diagnostic of validation.validationDiagnostics) {
+      if (diagnostic.reasonCode === 'direct_original_visual_metadata_unverified') {
+        if (diagnostic.targetId === 'metadata') add('metadata', 'metadata');
+        if (diagnostic.targetId === 'subject') add('subject', 'subject');
+      }
       if (diagnostic.reasonCode === 'direct_original_clinical_date_binding_missing') {
         add(diagnostic.targetId, 'candidate');
         add('metadata', 'metadata');
@@ -687,14 +832,20 @@ export class DirectOriginalExtractionPipeline {
       let saved = checkpointSchema.safeParse(cached?.output);
       if (cached && !saved.success && cached.output && typeof cached.output === 'object'
         && ('repairRecovery' in cached.output || 'repairPartitionRecovery' in cached.output)) {
-        throw new Error('DIRECT_ORIGINAL_REPAIR_RECOVERY_CHECKPOINT_INVALID');
+        throw new Error('DIRECT_ORIGINAL_REPAIR_RECOVERY_CHECKPOINT_INVALID', {
+          cause: saved.error.issues.map(issue => ({ code: issue.code, path: issue.path })) });
       }
       // 来源位置对账升级不改变canonical读取契约。
       // 同授权、同原件、完整旧P01断点须按新规则重新校验，
       // 真实回执和已用的唯一 P03 不能因升级被重置；更近的损坏断点也不能被旧版掩盖。
-      if (!dateCorrection && !cached && ACCEPTANCE_RULES_VERSION === 'direct-original-acceptance-v22'
-        && EXTRACTION_PROMPT_VERSION === 'extract-direct-original-v23') {
+      if (!dateCorrection && !cached) {
         for (const [previousPrompt, previousVersion] of [
+          ['extract-direct-original-v28', 'direct-original-acceptance-v27'],
+          ['extract-direct-original-v27', 'direct-original-acceptance-v26'],
+          ['extract-direct-original-v26', 'direct-original-acceptance-v25'],
+          ['extract-direct-original-v25', 'direct-original-acceptance-v24'],
+          ['extract-direct-original-v24', 'direct-original-acceptance-v23'],
+          ['extract-direct-original-v23', 'direct-original-acceptance-v22'],
           ['extract-direct-original-v22', 'direct-original-acceptance-v21'],
           ['extract-direct-original-v21', 'direct-original-acceptance-v20'],
           ['extract-direct-original-v20', 'direct-original-acceptance-v19'],
@@ -722,7 +873,9 @@ export class DirectOriginalExtractionPipeline {
           ['extract-direct-original-v3', 'direct-original-acceptance-v4']
         ]) {
           // 五页等补读旧断点必须带同一个 supplement 签名；更老版本没有这一契约。
-          if (supplement && previousPrompt !== 'extract-direct-original-v22') continue;
+          if (supplement && !['extract-direct-original-v22', 'extract-direct-original-v23', 'extract-direct-original-v24',
+            'extract-direct-original-v25', 'extract-direct-original-v26', 'extract-direct-original-v27',
+            'extract-direct-original-v28'].includes(previousPrompt!)) continue;
           const previous = this.store.getExtractionChunkCheckpoint(guard, documentId,
             signatureForRules(previousVersion!, previousPrompt!));
           if (!previous) continue;
@@ -826,7 +979,20 @@ export class DirectOriginalExtractionPipeline {
         bundle = this.store.getDocumentExtractionBundle(documentId);
         let validation = this.validate(state.reading, prepared, bundle, state.excerptReceipts, state.incompletePageSourceSpanIds,
           state.sourceRefinementReview);
+        const modelPolicy = this.options.semanticReviewPolicy === 'model';
+        if (!modelPolicy && !state.repairAttempted) this.applyVisualReview(validation, state.reading,
+          await this.reviewPages(documentId, signature, state, prepared, 'before'));
+        if (!modelPolicy && !state.repairAttempted) await this.reviewPolarity(documentId, signature, state, prepared, validation);
         const targets = this.targets(state.reading, prepared, validation);
+        if (modelPolicy && !state.repairAttempted) {
+          // 一轮完整原图复核：模型直接保留、更正或注明不确定，不再叠加盲读和修后再复核。
+          const required: DirectOriginalRepairTarget[] = [{ targetId: 'subject', nodeType: 'subject' },
+            { targetId: 'metadata', nodeType: 'metadata' },
+            ...state.reading.extraction.candidates.map(item => ({ targetId: item.localKey, nodeType: 'candidate' as const })),
+            ...state.reading.sourceExcerpts.map(item => ({ targetId: item.localKey, nodeType: 'excerpt' as const })),
+            ...state.reading.pageReadings.map(item => ({ targetId: item.sourceSpanId, nodeType: 'page' as const }))];
+          for (const target of required) if (!targets.some(item => item.targetId === target.targetId)) targets.push(target);
+        }
         if (dateCorrection && !state.repairAttempted) {
           // 显式日期替换必须独立看完整原件；干净的P01也不能跳过唯一一次P03。
           const required: DirectOriginalRepairTarget[] = [{ targetId: 'metadata', nodeType: 'metadata' },
@@ -843,6 +1009,7 @@ export class DirectOriginalExtractionPipeline {
               ...validation.fieldReviews.flatMap((review) => review.fields.flatMap((field) => field.reasonCodes)),
               ...(dateCorrection ? ['explicit_date_correction_requires_independent_original_review'] : [])])],
             validationDiagnostics: validation.validationDiagnostics,
+            ...(modelPolicy ? { reviewPolicy: 'model_semantics_v1' } : {}),
             allowedPageSourceSpanIds: prepared.manifest.spans.map((span) => span.id) };
           const targetItems = targets.map((target) => ({ ...target,
             value: target.nodeType === 'candidate' ? state.reading.extraction.candidates.find((candidate) => candidate.localKey === target.targetId)
@@ -855,6 +1022,7 @@ export class DirectOriginalExtractionPipeline {
           // 永久记录 ID、修订及行哈希仅用于主进程强绑定，发送给模型的只有已脱敏的只读目录。
           const refinementContext = state.firstReading && state.firstTransmissionId && state.firstInputSignature
             && comparison.refinementTargets.length > 0 && stableHash(state.firstReading) === originalReadingHash ? {
+              ...(modelPolicy ? { reviewPolicy: 'model_semantics_v1' as const } : {}),
               sourceObjectId: prepared.manifest.sourceObjectId, originalSha256: prepared.originalSha256,
               factRevision: this.store.getFactRevision(bundle.personId), firstReading: structuredClone(state.firstReading),
               targets: structuredClone(targets), allowedPageSourceSpanIds: prepared.manifest.spans.map((span) => span.id),
@@ -862,7 +1030,8 @@ export class DirectOriginalExtractionPipeline {
             } : undefined;
           const fullRepairPrompt = buildDirectOriginalRepairPrompt(request, sourcePackage, targetItems, comparison.context);
           let outcome: RepairOutcome;
-          if (state.repairPartitionRecovery || Buffer.byteLength(fullRepairPrompt, 'utf8') > (this.options.maxContextBytes ?? DIRECT_ORIGINAL_PROMPT_MAX_BYTES)) {
+          if (state.repairPartitionRecovery || this.options.verifyOriginalPages !== false && targets.filter(target => target.nodeType === 'page').length > 1
+            || Buffer.byteLength(fullRepairPrompt, 'utf8') > (this.options.maxContextBytes ?? DIRECT_ORIGINAL_PROMPT_MAX_BYTES)) {
             outcome = await this.repairInPartitions({ documentId, signature, state, prepared, sourcePackage, request,
               context: comparison.context, refinementContext: refinementContext ?? {
                 sourceObjectId: prepared.manifest.sourceObjectId, originalSha256: prepared.originalSha256,
@@ -968,6 +1137,10 @@ export class DirectOriginalExtractionPipeline {
           this.saveCheckpoint(documentId, signature, state);
           }
           bundle = this.store.getDocumentExtractionBundle(documentId);
+          if (modelPolicy && outcome === 'applied') {
+            state.modelReviewHash = stableHash(state.reading);
+            this.saveCheckpoint(documentId, signature, state);
+          }
           validation = this.validate(state.reading, prepared, bundle, state.excerptReceipts, state.incompletePageSourceSpanIds,
             state.sourceRefinementReview);
           if (outcome === 'applied' && validation.reportIssues.length + validation.candidateFailures.length > 0) outcome = 'still_failed';
@@ -979,6 +1152,15 @@ export class DirectOriginalExtractionPipeline {
             acceptedCount: state.reading.extraction.candidates.filter((candidate) => !explicitNoResult(candidate, state.reading)
               && !validation.candidateFailures.some((failure) => failure.candidate.localKey === candidate.localKey)).length, guard });
         }
+        if (modelPolicy && state.modelReviewHash !== stableHash(state.reading)) return this.hold(documentId,
+          'DIRECT_ORIGINAL_MODEL_REVIEW_INCOMPLETE', prepared.manifest.spans.map(span => span.id),
+          state.reading.extraction.candidates, state.receipt);
+        const finalVisualReviews = modelPolicy ? [] : await this.reviewPages(documentId, signature, state, prepared, 'after');
+        this.applyVisualReview(validation, state.reading, finalVisualReviews);
+        if (!modelPolicy) await this.reviewPolarity(documentId, signature, state, prepared, validation);
+        if (validation.reportIssues.includes('direct_original_visual_metadata_unverified')) return this.hold(documentId,
+          'DIRECT_ORIGINAL_VISUAL_METADATA_UNVERIFIED', prepared.manifest.spans.map(span => span.id),
+          state.reading.extraction.candidates, state.receipt);
         if (!validation.mapped) return this.hold(documentId, 'DIRECT_ORIGINAL_SOURCE_SCOPE_INVALID',
           prepared.manifest.spans.map((span) => span.id), state.reading.extraction.candidates, state.receipt);
         if (dateCorrection && !state.dateCorrectionReview) return this.hold(documentId, 'DATE_CORRECTION_INDEPENDENT_REVIEW_REQUIRED',
@@ -987,6 +1169,11 @@ export class DirectOriginalExtractionPipeline {
           directOriginalDateCorrectionReportHoldReason(validation.reportIssues),
           prepared.manifest.spans.map((span) => span.id), state.reading.extraction.candidates, state.receipt,
           undefined, validation.reportIssues);
+        // 未通过原图核对的摘录保留原文，但不再作为可信背景绕过候选接纳。
+        for (const item of finalVisualReviews.flatMap(review => review.excerpts).filter(item => item.verdict !== 'verified')) {
+          const span = validation.mapped.manifest.spans.find(span => span.id === validation.mapped!.ids.get(item.id));
+          if (span?.modelEvidence) { span.readability = 'partial'; span.modelEvidence.clarity = 'uncertain'; }
+        }
         this.guard(documentId);
         this.store.saveDirectOriginalEvidenceForProcessing(validation.mapped.manifest, { executionGuard: guard });
         bundle = this.store.getDocumentExtractionBundle(documentId);
@@ -1005,7 +1192,8 @@ export class DirectOriginalExtractionPipeline {
           if (rejectedKeys.has(candidate.localKey) || explicitNoResult(candidate, state.reading)) return [];
           const mapped = validation.mapped!.extraction.candidates[index]!;
           const accepted = evaluateDirectOriginalObservationCandidate(mapped, bundle.manifest,
-            { personConsistent: true, overwritesUserLockedValue: false, reportMetadata: validation.mapped!.extraction.reportMetadata ?? null });
+            { personConsistent: true, overwritesUserLockedValue: false, reportMetadata: validation.mapped!.extraction.reportMetadata ?? null,
+              semanticPolicy: modelPolicy ? 'model' : 'legacy' });
           if (accepted.decision !== 'accept' && accepted.decision !== 'accept_with_warnings') return [];
           const acceptanceId = this.store.saveAcceptanceDecision({ method: 'auto', actor: 'policy', rulesVersion: ACCEPTANCE_RULES_VERSION,
             inputSignature: stableHash({ documentId, originalSha256: prepared.originalSha256, mapped }),
@@ -1044,7 +1232,36 @@ export class DirectOriginalExtractionPipeline {
               if (!sourceSpanId) throw new Error('REPORT_READING_LEDGER_SOURCE_MISSING');
               return { sourceSpanId, pageSourceSpanId: excerpt.pageSourceSpanId,
                 role: excerpt.role === 'instruction' ? 'instruction' as const : 'finding' as const, clarity: excerpt.clarity };
-            }), gapPageSourceSpanIds: [...validation.gapPageIds]
+            }), gapPageSourceSpanIds: [...validation.gapPageIds],
+            ...(modelPolicy ? { modelReviews: [
+              ...(state.repairPartitionRecovery?.parts.map(part => part.recovery?.response) ?? []),
+              ...(!state.repairPartitionRecovery && state.repairRecovery?.response ? [state.repairRecovery.response] : [])
+            ].flatMap(response => {
+              if (!response) return [];
+              const repair = directOriginalReadingRepairSchema.parse(decodeDirectOriginalRepair(response.output));
+              return [{ policy: 'model_semantics_v1' as const, readingHash: state.modelReviewHash!,
+                inputHash: response.inputSignature, outputHash: stableHash(response.output),
+                threadId: response.threadId, turnId: response.turnId, transmissionId: response.transmissionId,
+                targetIds: repair.results.map(item => item.targetId) }];
+            }) } : {}),
+            ...(state.blindPolarityReviews ? { blindPolarityReviews: Object.values(state.blindPolarityReviews).flatMap(saved => saved.response ? [{
+              pageSourceSpanId: saved.response.output.pageSourceSpanId, inputHash: saved.requestHash,
+              outputHash: stableHash(saved.response.output), threadId: saved.response.threadId,
+              turnId: saved.response.turnId, transmissionId: saved.response.transmissionId,
+              complete: saved.response.output.complete,
+              failedCandidateKeys: blindPolarityDiagnostics(saved.response.output, state.reading).failures.map(item => item.candidateKey)
+            }] : []) } : {}),
+            ...(state.visualReviews ? { visualReviews: Object.entries(state.visualReviews).flatMap(([phasePage, saved]) => saved.response ? [{
+              phase: phasePage.startsWith('before:') ? 'before' as const : 'after' as const,
+              pageSourceSpanId: saved.response.output.pageSourceSpanId, inputHash: saved.requestHash,
+              outputHash: stableHash(saved.response.output), threadId: saved.response.threadId, turnId: saved.response.turnId,
+              transmissionId: saved.response.transmissionId, complete: saved.response.output.complete,
+              candidateVerdicts: saved.response.output.candidates.map(item => ({ id: item.id, verdict: item.verdict })),
+              excerptVerdicts: saved.response.output.excerpts.map(item => ({ id: item.id,
+                sourceSpanId: validation.mapped!.ids.get(item.id) ?? null, verdict: item.verdict })),
+              missingItems: saved.response.output.inventory.filter(item => ['result', 'instruction'].includes(item.disposition) && !item.candidateKeys.length)
+                .map(item => ({ location: item.location, printedText: item.printedText }))
+            }] : []) } : {})
           } };
         const reasonCodes = [...new Set([...validation.reportIssues, ...unresolved.flatMap((item) => item.reasons),
           ...fieldReviews.flatMap((review) => review.fields.map((field) => field.reasonCodes[0]!))])];
@@ -1061,7 +1278,7 @@ export class DirectOriginalExtractionPipeline {
         if (this.store.isDocumentCommitted(documentId)) {
           const result = this.store.appendCommittedFacts({ personId: bundle.personId, documentId, readingAccounting,
             expectedRevision: this.store.getFactRevision(bundle.personId), summary: supplement ? '仅补读已绑定问题页并增量接纳' : '按整份原件直接重读并增量接纳', observations: pairs,
-            reportMetadata: supplement ? null : reportMetadata, reviewUpdate: { issueId: committedIssue?.id ?? null, reconciliationMode: 'source_proven',
+            reportMetadata: supplement ? null : reportMetadata, ...(supplement ? { readingMetadata: reportMetadata } : {}), reviewUpdate: { issueId: committedIssue?.id ?? null, reconciliationMode: 'source_proven',
               remainingCandidates: unresolved.map((item) => item.candidate),
               remainingReasonCodes: reasonCodes, remainingEvidenceRefs: refs, fieldReviews }, executionGuard: guard,
             ...(state.sourceRefinementReview ? { sourceRefinementReview: state.sourceRefinementReview } : {}) });
@@ -1107,6 +1324,7 @@ export class DirectOriginalExtractionPipeline {
     const { documentId, signature, state, prepared, request, context, refinementContext } = input;
     const maxBytes = this.options.maxContextBytes ?? DIRECT_ORIGINAL_PROMPT_MAX_BYTES;
     const packets = planDirectOriginalRepairPartitions({ reading: state.reading, request, context, maxBytes,
+      separatePages: this.options.verifyOriginalPages !== false,
       buildPrompt: (packet, index, total) => buildDirectOriginalRepairPartitionPrompt(packet.request,
         input.sourcePackage, packet.targetItems, packet.context, index, total) });
     const prompts = packets.map((packet, index) => assertDirectOriginalPromptBudget(buildDirectOriginalRepairPartitionPrompt(

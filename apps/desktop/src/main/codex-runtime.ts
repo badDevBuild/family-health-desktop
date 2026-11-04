@@ -8,7 +8,9 @@ import { createHealthThreadStartParams } from './codex-thread-config.js';
 import { HEALTH_MODEL_TURN_MAX_DURATION_MS, HEALTH_MODEL_TURN_TIMEOUT_MS,
   HEALTH_CONNECTION_RECOVERY_TIMEOUT_MS, HEALTH_CONNECTION_RECOVERY_RETRY_LIMIT, HEALTH_STARTUP_RECEIPT_GRACE_MS } from './ai-runtime-policy.js';
 import { restoreCodexOptionalFields, toCodexOutputSchema } from './structured-output-schema.js';
-import { createCodexTurnFailure, getCodexTurnFailureDetails } from './codex-turn-failure.js';
+import { CodexTurnFailure, createCodexTurnFailure, getCodexTurnFailureDetails } from './codex-turn-failure.js';
+import { StructuredOutputBudget } from './codex-output-budget.js';
+import { recordRuntimeLifecycle, safeRuntimeCloseCode } from './codex-runtime-diagnostics.js';
 import { FairModelTurnScheduler, MAX_MODEL_TURN_CONCURRENCY, type ModelTurnRelease } from './model-turn-scheduler.js';
 import type { ReasoningTextDeltaNotification } from '../../../../schemas/codex/0.145.0/ts/v2/ReasoningTextDeltaNotification.js';
 import type { ReasoningSummaryTextDeltaNotification } from '../../../../schemas/codex/0.145.0/ts/v2/ReasoningSummaryTextDeltaNotification.js';
@@ -90,6 +92,7 @@ interface CompletedTurnCapture {
   streamedMessages: TurnItem[];
   completedWebSearchItems: TurnItem[];
   tokenUsage: { inputTokens: number; outputTokens: number; cachedInputTokens: number } | null;
+  interruptionFailure: Error | null;
 }
 
 interface ActiveStructuredRun {
@@ -429,7 +432,11 @@ export class CodexRuntimeManager extends EventEmitter {
     assertRequestAllowed?: () => void;
     /** 名额交给下一位之前同步通知执行器，限流/写满不能让等待者抢先发送。 */
     onRequestFailure?: (error: unknown) => void;
+    /** 仅本机工作区留存真实完整输出；终态及账户已核实，在解析/归一前调用，不传给模型。 */
+    onCompletedResponse?: (response: { threadId: string; turnId: string; rawOutput: string }) => void;
     recovery?: RuntimeTurnRecoveryHooks;
+    /** 只取回旧回包或核实旧状态，绝不启动新轮次；用于未完成复核的容量重分组。 */
+    resumeOnly?: boolean;
   }): Promise<{ threadId: string; turnId: string; output: T; metrics: TurnMetrics }> {
     const startedAtMs = Date.now();
     let cancelled: Error | null = null;
@@ -446,7 +453,7 @@ export class CodexRuntimeManager extends EventEmitter {
       controller.abort(cancelled);
       completion?.cancel(cancelled);
       // 连接退出由进程关闭终止全部轮次，不向已退出的连接追加 RPC。
-      if (run.client && run.turn && cancelled.message !== 'CODEX_RUNTIME_EXITED') {
+      if (run.client && this.client === run.client && run.turn && cancelled.message !== 'CODEX_RUNTIME_EXITED') {
         run.interruptPromise = run.client.request('turn/interrupt', run.turn).then(() => undefined, () => undefined);
       }
     };
@@ -485,6 +492,15 @@ export class CodexRuntimeManager extends EventEmitter {
       // 诊断不替代正常授权和接纳事务；关闭/撤权后不能靠迟到日志写生产库。
       try { input.assertExecutionActive?.(); input.recovery?.diagnostic(event); } catch { /* 保留原始执行/传输错误。 */ }
     };
+    const resumeFailure = (turn: TurnCompleted['turn'], interruption?: Error | null): Error => {
+      const failure = interruption ?? createCodexTurnFailure({ threadId: recoveryState!.threadId!,
+        turnId: turn.id, status: turn.status, error: turn.error });
+      const detail = getCodexTurnFailureDetails(failure);
+      // 查询发现的认证/额度等真实失败照常阻塞，不能借重分组绕过派发暂停。
+      if (detail?.httpStatus !== undefined || detail && !['CODEX_OUTPUT_LIMIT_EXCEEDED',
+        'CODEX_CONNECTION_FAILED', 'CODEX_TURN_FAILED', 'CODEX_TURN_INTERRUPTED'].includes(detail.code)) return failure;
+      return new Error('CODEX_REVIEW_REPARTITION_REQUIRED');
+    };
     const startup = <R>(method: 'thread/start' | 'turn/start', params: unknown,
       extra: Pick<RpcRecoveryOptions, 'receiptFromNotification' | 'onLateResult'> = {}): Promise<R> => {
       const recovery: RpcRecoveryOptions = { lateReplyMs: HEALTH_STARTUP_RECEIPT_GRACE_MS,
@@ -498,12 +514,69 @@ export class CodexRuntimeManager extends EventEmitter {
         ? client.requestWithRecovery<R>(method, params, recovery, this.options.startupRequestTimeoutMs)
         : client.request<R>(method, params, this.options.startupRequestTimeoutMs);
     };
+    if (input.resumeOnly && (!recoveryState || recoveryState.phase === 'superseded'
+      || recoveryState.phase === 'turn_terminal' && recoveryState.terminalStatus !== 'completed')) {
+      throw new Error('CODEX_REVIEW_REPARTITION_REQUIRED');
+    }
+    if (recoveryState?.phase === 'superseded') throw new Error('CODEX_REVIEW_REPARTITION_REQUIRED');
     // 不明发送状态只能读取原 thread 核实；重启或普通重试不能自动变成新 turn/start。
-    const resuming = recoveryState !== null && (['turn_starting', 'turn_running'].includes(recoveryState.phase)
+    let resuming = recoveryState !== null && (['turn_starting', 'turn_running', 'retry_authorized'].includes(recoveryState.phase)
       || recoveryState.phase === 'turn_terminal' && recoveryState.terminalStatus === 'completed');
+    let recoveredTurn: TurnCompleted['turn'] | undefined;
+    if (resuming) {
+      const threadId = recoveryState!.threadId!;
+      diagnostic({ kind: 'state_probe', method: 'thread/read', requestId: null, elapsedMs: 0, count: 0,
+        threadId, turnId: recoveryState!.turnId, failureCode: null });
+      await this.verifyExpectedAccountFingerprint(run.fingerprint, client);
+      run.threadId = threadId;
+      if (recoveryState!.turnId) run.turn = { threadId, turnId: recoveryState!.turnId! };
+      // 查询期间也可能收到真实终态。先订阅，再读状态，避免把已完成轮次误当未知或继续等。
+      completion = this.waitForTurn(threadId, input.timeoutMs ?? this.options.requestTimeoutMs ?? HEALTH_MODEL_TURN_TIMEOUT_MS,
+        { initial: recoveryState, diagnostic,
+          saveConnection: fields => { if (recoveryState) persist({ ...recoveryState, ...fields }); } });
+      void completion.promise.catch(() => undefined);
+      try {
+        const read = await client.request<{ thread: { id: string; turns?: TurnCompleted['turn'][] } }>('thread/read', { threadId, includeTurns: true });
+        const turns = read?.thread?.id === threadId ? read.thread.turns : undefined;
+        if (Array.isArray(turns) && turns.length === 1 && (!recoveryState!.turnId || turns[0]!.id === recoveryState!.turnId)) {
+          recoveredTurn = turns[0];
+        }
+      } catch { /* 读不到原会话不等于服务未接受请求。 */ }
+      recoveredTurn = completion.observedCompletion(recoveryState!.turnId)?.turn ?? recoveredTurn;
+      if (cancelled) throw cancelled;
+      input.assertExecutionActive?.();
+      input.assertRequestAllowed?.();
+      if (!recoveredTurn?.id || !Array.isArray(recoveredTurn.items)
+        || !['inProgress', 'completed', 'failed', 'interrupted'].includes(recoveredTurn.status)) {
+        diagnostic({ kind: 'state_unknown', method: 'thread/read', requestId: null, elapsedMs: 0, count: 0,
+          threadId, turnId: recoveryState!.turnId, failureCode: null });
+        // 仅明确确认过的单次恢复可重发；普通重试、自动唤醒和缺失状态仍然停止。
+        if (recoveryState!.phase !== 'retry_authorized') throw new Error('CODEX_START_STATE_UNKNOWN');
+        if (input.resumeOnly) {
+          // 已先查询原请求；明确恢复授权允许重分组，但未知仍是未知，不能写成 failed。
+          persist({ ...recoveryState!, phase: 'superseded' });
+          diagnostic({ kind: 'state_superseded', method: 'thread/read', requestId: null, elapsedMs: 0, count: 0,
+            threadId, turnId: recoveryState!.turnId, failureCode: null });
+          throw new Error('CODEX_REVIEW_REPARTITION_REQUIRED');
+        }
+        recoveredTurn = undefined;
+        resuming = false;
+      } else if (recoveryState!.phase === 'retry_authorized' && ['failed', 'interrupted'].includes(recoveredTurn.status)) {
+        persist({ ...recoveryState!, phase: 'turn_terminal', turnId: recoveredTurn.id,
+          terminalStatus: recoveredTurn.status as 'failed' | 'interrupted' });
+        if (input.resumeOnly) throw resumeFailure(recoveredTurn);
+        recoveredTurn = undefined;
+        resuming = false;
+      }
+      if (!resuming) {
+        completion.cancel(); completion = null;
+        run.threadId = null; run.turn = null;
+      }
+    }
     let threadId: string;
     if (resuming) threadId = recoveryState!.threadId!;
     else {
+      if (input.resumeOnly) throw new Error('CODEX_REVIEW_REPARTITION_REQUIRED');
       if ((recoveryState?.threadStarts ?? 0) >= 3 || (recoveryState?.turnStarts ?? 0) >= 3) throw new Error('CODEX_START_RECOVERY_EXHAUSTED');
       persist({ version: 1, phase: 'thread_starting', threadStarts: (recoveryState?.threadStarts ?? 0) + 1,
         turnStarts: recoveryState?.turnStarts ?? 0, threadId: null, turnId: null,
@@ -522,7 +595,7 @@ export class CodexRuntimeManager extends EventEmitter {
     if (cancelled) throw cancelled;
     input.assertExecutionActive?.();
     input.assertRequestAllowed?.();
-    completion = this.waitForTurn(
+    completion ??= this.waitForTurn(
       threadId,
       input.timeoutMs ?? this.options.requestTimeoutMs ?? HEALTH_MODEL_TURN_TIMEOUT_MS,
       { initial: resuming ? recoveryState : null, diagnostic,
@@ -535,24 +608,10 @@ export class CodexRuntimeManager extends EventEmitter {
       // 本次耗时不重复计算旧尝试；绝对截止时间仍由持久 turnStartedAt 约束。
       modelStartedAtMs = Date.now();
       if (resuming) {
-        diagnostic({ kind: 'state_probe', method: 'thread/read', requestId: null, elapsedMs: 0, count: 0,
-          threadId, turnId: recoveryState!.turnId, failureCode: null });
-        let turn: TurnCompleted['turn'] | undefined;
-        try {
-          // 独立新建的 thread 只能拥有本请求这一轮；不从相似正文或其他 thread 猜结果。
-          const read = await client.request<{ thread: { id: string; turns?: TurnCompleted['turn'][] } }>('thread/read', { threadId, includeTurns: true });
-          const turns = read?.thread?.id === threadId ? read.thread.turns : undefined;
-          if (Array.isArray(turns) && turns.length === 1
-            && (!recoveryState!.turnId || turns[0]!.id === recoveryState!.turnId)) turn = turns[0];
-        } catch { /* ephemeral 已丢失或回执不可读不能证明请求未被服务接受。 */ }
-        if (!turn?.id || !Array.isArray(turn.items) || !['inProgress','completed','failed','interrupted'].includes(turn.status)) {
-          diagnostic({ kind: 'state_unknown', method: 'thread/read', requestId: null, elapsedMs: 0, count: 0,
-            threadId, turnId: recoveryState!.turnId, failureCode: null });
-          throw new Error('CODEX_START_STATE_UNKNOWN');
-        }
+        const turn = recoveredTurn!;
         started = { turn: { id: turn.id } };
-        completion.setTurnId(turn.id);
         if (turn.status !== 'inProgress') completion.acceptSnapshot({ threadId, turn });
+        completion.setTurnId(turn.id);
       } else {
       persist({ ...recoveryState!, phase: 'turn_starting', turnStarts: recoveryState!.turnStarts + 1,
         turnStartedAt: new Date(modelStartedAtMs).toISOString(), connectionErrorCount: 0, connectionRecoveryStartedAt: null });
@@ -610,6 +669,8 @@ export class CodexRuntimeManager extends EventEmitter {
       const notification = capture.notification;
       if (['completed','failed','interrupted'].includes(notification.turn.status)) persist({ ...recoveryState!,
         phase: 'turn_terminal', terminalStatus: notification.turn.status as 'completed' | 'failed' | 'interrupted' });
+      if (input.resumeOnly && notification.turn.status !== 'completed') throw resumeFailure(notification.turn, capture.interruptionFailure);
+      if (capture.interruptionFailure && notification.turn.status !== 'completed') throw capture.interruptionFailure;
       if (notification.turn.status !== 'completed') throw createCodexTurnFailure({
         threadId: notification.threadId, turnId: notification.turn.id,
         status: notification.turn.status, error: notification.turn.error
@@ -621,8 +682,10 @@ export class CodexRuntimeManager extends EventEmitter {
         ?? latestAgentMessage(notification.turn.items, 'unphased')
         ?? latestAgentMessage(capture.completedMessages, 'unphased')
         // 完成条目缺失时，只用已有final_answer阶段证据的增量；不拼不同item，不按JSON长相猜测。
-        ?? latestAgentMessage(capture.streamedMessages, 'final_answer');
+        ?? (capture.interruptionFailure?.message === 'CODEX_STRUCTURED_OUTPUT_LIMIT_EXCEEDED'
+          ? undefined : latestAgentMessage(capture.streamedMessages, 'final_answer'));
       if (!message?.text) throw new Error('CODEX_STRUCTURED_OUTPUT_MISSING');
+      input.onCompletedResponse?.({ threadId: notification.threadId, turnId: notification.turn.id, rawOutput: message.text });
       let parsedOutput: unknown;
       try {
         parsedOutput = JSON.parse(message.text);
@@ -630,7 +693,7 @@ export class CodexRuntimeManager extends EventEmitter {
         // 仅把明确的模型返回格式错误交给有限恢复；不泄露正文，也不吞其他执行错误。
         throw new Error('CODEX_STRUCTURED_OUTPUT_INVALID');
       }
-      successfullyCompleted = true;
+      successfullyCompleted = !input.resumeOnly;
       return {
         threadId: notification.threadId, turnId: notification.turn.id,
         output: restoreCodexOptionalFields(parsedOutput, input.outputSchema) as T,
@@ -673,6 +736,11 @@ export class CodexRuntimeManager extends EventEmitter {
     await Promise.all(runs.map((run) => run.interruptPromise));
   }
 
+  /** 原任务恢复先单路探测；随后仍由真实成功窗口逐步升档。 */
+  enterRequestRecovery(): void {
+    this.turnScheduler.beginRecovery();
+  }
+
   shutdown(): void {
     this.clearPendingLogin();
     for (const run of this.activeRuns.values()) run.cancel(new Error('CODEX_RUNTIME_EXITED'));
@@ -699,6 +767,21 @@ export class CodexRuntimeManager extends EventEmitter {
     if (client.getMaxListeners() !== 0) client.setMaxListeners(Math.max(client.getMaxListeners(),
       CODEX_MAX_CONCURRENT_STRUCTURED_TURNS + 4));
     this.client = client;
+    let closeCode: string | null = null;
+    const loseClient = (code: string, label: string) => {
+      if (this.client !== client) return;
+      // 先解绑已关闭的传输，取消轮次时不能向它追加 interrupt。
+      this.client = null;
+      for (const run of this.activeRuns.values()) run.cancel(new CodexTurnFailure({ code,
+        ...(run.threadId ? { threadId: run.threadId } : {}), ...(run.turn ? { turnId: run.turn.turnId } : {}) }));
+      this.turnScheduler.resetCooldown();
+      this.setState({ ...this.state, status: 'error', displayLabel: label });
+    };
+    client.on('closed', (error: unknown) => {
+      closeCode = safeRuntimeCloseCode(error);
+      recordRuntimeLifecycle(this.options.codexHome, 'closed', closeCode);
+      loseClient(closeCode, 'Codex 运行连接已关闭');
+    });
     this.rateLimitRefreshBurst = null;
     this.rateLimitUpdateGeneration = 0;
     client.on('account/login/completed', (notification: { loginId?: string | null; success?: boolean; error?: string | null }) => {
@@ -718,19 +801,13 @@ export class CodexRuntimeManager extends EventEmitter {
       // rolling 通知可缺窗口或带 null，不能用它覆盖完整额度；沿正常同账户路径 fresh read。
       this.refreshRateLimitsAfterNotification(client, notification);
     });
-    client.on('processExit', () => {
-      if (this.client !== client) return;
-      for (const run of this.activeRuns.values()) run.cancel(new Error('CODEX_RUNTIME_EXITED'));
-      this.turnScheduler.resetCooldown();
-      this.client = null;
-      this.setState({ ...this.state, status: 'error', displayLabel: 'Codex 运行时已退出' });
+    client.on('processExit', (detail?: { code?: unknown; signal?: unknown }) => {
+      recordRuntimeLifecycle(this.options.codexHome, 'exit', closeCode, detail);
+      loseClient(closeCode ?? 'CODEX_RUNTIME_EXITED', 'Codex 运行时已退出');
     });
     client.on('processError', () => {
-      if (this.client !== client) return;
-      for (const run of this.activeRuns.values()) run.cancel(new Error('CODEX_RUNTIME_EXITED'));
-      this.turnScheduler.resetCooldown();
-      this.client = null;
-      this.setState({ ...this.state, status: 'error', displayLabel: 'Codex 运行时启动失败' });
+      recordRuntimeLifecycle(this.options.codexHome, 'spawn_error', closeCode);
+      loseClient(closeCode ?? 'CODEX_RUNTIME_EXITED', 'Codex 运行时启动失败');
     });
     await client.initialize();
     if (this.client !== client) throw new Error('CODEX_RUNTIME_EXITED');
@@ -743,13 +820,15 @@ export class CodexRuntimeManager extends EventEmitter {
     saveConnection(fields: Pick<RuntimeTurnRecovery, 'connectionErrorCount' | 'connectionRecoveryStartedAt'>): void;
   }): {
     promise: Promise<CompletedTurnCapture>; setTurnId(turnId: string): void; cancel(reason?: Error): void;
-    acceptSnapshot(notification: TurnCompleted): void
+    acceptSnapshot(notification: TurnCompleted): void;
+    observedCompletion(turnId: string | null): TurnCompleted | undefined
   } {
     let expectedTurnId: string | null = null;
     let settled = false;
+    let interruptionFailure: Error | null = null;
+    let reconcilingFailure = false;
     const startedAtMs = Date.now();
     const earlyCompletions = new Map<string, TurnCompleted>();
-    const earlyErrors = new Map<string, Error>();
     const earlyProgressAt = new Map<string, number>();
     const lifecycleProgress = new Set<string>();
     let resolvePromise!: (value: CompletedTurnCapture) => void;
@@ -774,12 +853,15 @@ export class CodexRuntimeManager extends EventEmitter {
     const streamedMessageText = new Map<string, Map<string, string>>();
     const streamedMessagePhase = new Map<string, Map<string, string | null>>();
     const streamedMessageOrder = new Map<string, string[]>();
+    const outputBudgets = new Map<string, StructuredOutputBudget>();
+    const reportedOutputLimits = new Set<string>();
     if (!this.client) {
       return {
         promise: Promise.reject(new Error('CODEX_RUNTIME_UNAVAILABLE')),
         setTurnId: () => undefined,
         cancel: () => undefined,
-        acceptSnapshot: () => undefined
+        acceptSnapshot: () => undefined,
+        observedCompletion: () => undefined
       };
     }
     const client = this.client;
@@ -794,7 +876,7 @@ export class CodexRuntimeManager extends EventEmitter {
       });
       return { notification, completedMessages: completed, streamedMessages: streamed,
         completedWebSearchItems: [...(completedWebSearchItems.get(turnId)?.values() ?? [])],
-        tokenUsage: tokenUsageByTurn.get(turnId) ?? null };
+        tokenUsage: tokenUsageByTurn.get(turnId) ?? null, interruptionFailure };
     };
     const promise = new Promise<CompletedTurnCapture>((resolve, reject) => {
       resolvePromise = resolve;
@@ -823,6 +905,32 @@ export class CodexRuntimeManager extends EventEmitter {
       const timeout = () => fail(expectedTurnId
         ? createCodexTurnFailure({ threadId, turnId: expectedTurnId, status: 'timeout', error: null })
         : new Error('CODEX_TURN_TIMEOUT'), true);
+      const reconcileFailure = async (error: Error) => {
+        if (settled || reconcilingFailure || !expectedTurnId) return;
+        reconcilingFailure = true;
+        interruptionFailure = error;
+        const turnId = expectedTurnId;
+        const probe = async () => {
+          recovery?.diagnostic({ kind: 'state_probe', method: 'thread/read', requestId: null, elapsedMs: 0,
+            count: connectionTotals.get(turnId) ?? 0, threadId, turnId, failureCode: null });
+          try {
+            const read = await client.request<{ thread: { id: string; turns?: TurnCompleted['turn'][] } }>(
+              'thread/read', { threadId, includeTurns: true }, 5_000);
+            const turns = read?.thread?.id === threadId ? read.thread.turns : undefined;
+            if (!settled && turns?.length === 1 && turns[0]!.id === turnId
+              && Array.isArray(turns[0]!.items) && ['completed', 'failed', 'interrupted'].includes(turns[0]!.status)) {
+              onCompleted({ threadId, turn: turns[0]! });
+            }
+          } catch { /* 查询失败不证明原请求终止。 */ }
+        };
+        // 先取真实回包，只有尚未完成才中断；监听保留至真实终态或有界核实结束。
+        await probe();
+        if (settled) return;
+        try { await client.request('turn/interrupt', { threadId, turnId }, 5_000); } catch { /* 继续核实。 */ }
+        if (settled) return;
+        await probe();
+        if (!settled) fail(error);
+      };
       const armIdleAt = (progressAtMs: number) => {
         if (settled) return;
         if (idleTimer !== null) clearTimeout(idleTimer);
@@ -844,10 +952,10 @@ export class CodexRuntimeManager extends EventEmitter {
         const remaining = recovery.startedAt + HEALTH_CONNECTION_RECOVERY_TIMEOUT_MS - Date.now();
         if (remaining <= 0 || recovery.retries >= HEALTH_CONNECTION_RECOVERY_RETRY_LIMIT) {
           traceConnection('connection_budget_exhausted', expectedTurnId, 'CODEX_CONNECTION_FAILED');
-          fail(recovery.error, true); return;
+          void reconcileFailure(recovery.error); return;
         }
         connectionTimer = setTimeout(() => {
-          traceConnection('connection_budget_exhausted', expectedTurnId, 'CODEX_CONNECTION_FAILED'); fail(recovery.error, true);
+          traceConnection('connection_budget_exhausted', expectedTurnId, 'CODEX_CONNECTION_FAILED'); void reconcileFailure(recovery.error);
         }, remaining);
       };
       const noteContentProgress = (turnId: string, text: unknown) => {
@@ -871,6 +979,25 @@ export class CodexRuntimeManager extends EventEmitter {
         if (!order.includes(itemId)) order.push(itemId);
         streamedMessageOrder.set(turnId, order);
       };
+      const traceOutputLimit = (turnId: string, budget: StructuredOutputBudget) => {
+        if (!budget.failure || reportedOutputLimits.has(turnId)) return;
+        reportedOutputLimits.add(turnId);
+        recovery?.diagnostic({ kind: 'structured_output_limit', method: 'error', requestId: null,
+          elapsedMs: Math.min(Math.max(0, Date.now() - startedAtMs), 86_400_000), count: 0,
+          threadId, turnId, failureCode: 'CODEX_STRUCTURED_OUTPUT_LIMIT_EXCEEDED', outputLimit: budget.failure });
+      };
+      const acceptOutput = (turnId: string, itemId: string, text: string, append: boolean) => {
+        if (reconcilingFailure) return false;
+        const budget = outputBudgets.get(turnId) ?? new StructuredOutputBudget();
+        outputBudgets.set(turnId, budget);
+        if (budget.accept(itemId, text, append)) return true;
+        traceOutputLimit(turnId, budget);
+        const error = new CodexTurnFailure({ code: 'CODEX_STRUCTURED_OUTPUT_LIMIT_EXCEEDED', threadId, turnId });
+        if (expectedTurnId === null) {
+          connectionRecoveries.set(turnId, { startedAt: Date.now(), retries: HEALTH_CONNECTION_RECOVERY_RETRY_LIMIT, error });
+        } else void reconcileFailure(error);
+        return false;
+      };
       const onItemStarted = (notification: ItemLifecycleNotification) => {
         noteLifecycle(notification, 'started');
         if (!matches(notification.threadId, notification.turnId) || typeof notification.item?.id !== 'string'
@@ -891,6 +1018,8 @@ export class CodexRuntimeManager extends EventEmitter {
           return;
         }
         if (notification.item.type !== 'agentMessage') return;
+        if (typeof notification.item.text === 'string'
+          && !acceptOutput(notification.turnId, notification.item.id, notification.item.text, false)) return;
         noteContentProgress(notification.turnId, notification.item.text);
         const messages = completedMessages.get(notification.turnId) ?? new Map<string, TurnItem>();
         messages.set(notification.item.id, notification.item);
@@ -903,6 +1032,7 @@ export class CodexRuntimeManager extends EventEmitter {
       const onAgentMessageDelta = (notification: AgentMessageDeltaNotification) => {
         if (!matches(notification.threadId, notification.turnId) || typeof notification.itemId !== 'string'
           || !notification.itemId.length || typeof notification.delta !== 'string' || !notification.delta.length) return;
+        if (!acceptOutput(notification.turnId, notification.itemId, notification.delta, true)) return;
         noteProgress(notification.turnId);
         noteContentProgress(notification.turnId, notification.delta);
         const messages = streamedMessageText.get(notification.turnId) ?? new Map<string, string>();
@@ -940,6 +1070,15 @@ export class CodexRuntimeManager extends EventEmitter {
       };
       const onCompleted = (notification: TurnCompleted) => {
         if (!notification.turn || !matches(notification.threadId, notification.turn.id)) return;
+        // 独立检查完整终态；不能把本地截断的文本或超大完成帧当作成功。
+        const budget = new StructuredOutputBudget();
+        if (notification.turn.status === 'completed' && notification.turn.items.some((item, index) =>
+          item.type === 'agentMessage' && typeof item.text === 'string'
+          && !budget.accept(item.id ?? `complete-${index}`, item.text, false))) {
+          traceOutputLimit(notification.turn.id, budget);
+          fail(new CodexTurnFailure({ code: 'CODEX_STRUCTURED_OUTPUT_LIMIT_EXCEEDED', threadId, turnId: notification.turn.id }));
+          return;
+        }
         if (expectedTurnId === null) { earlyCompletions.set(notification.turn.id, notification); return; }
         const capture = captureFor(notification);
         settled = true;
@@ -954,6 +1093,13 @@ export class CodexRuntimeManager extends EventEmitter {
         }
         const error = createCodexTurnFailure({ threadId, turnId: notification.turnId, status: 'failed', error: notification.error });
         if (notification.willRetry === true) {
+          if (error.details.code === 'CODEX_OUTPUT_LIMIT_EXCEEDED') {
+            // 输出已明确不完整，重连同一超大输出不会补齐本地回执；保持真实终态监听。
+            if (expectedTurnId === null) {
+              connectionRecoveries.set(notification.turnId, { startedAt: Date.now(), retries: HEALTH_CONNECTION_RECOVERY_RETRY_LIMIT, error });
+            } else void reconcileFailure(error);
+            return;
+          }
           if (error.details.code !== 'CODEX_CONNECTION_FAILED') {
             traceConnection('connection_ignored_unclassified', notification.turnId,
               ['CODEX_QUOTA_EXHAUSTED','CODEX_RATE_LIMITED','CODEX_REQUEST_LIMITED_UNKNOWN','CODEX_MODEL_BUSY'].includes(error.details.code)
@@ -973,8 +1119,9 @@ export class CodexRuntimeManager extends EventEmitter {
           return;
         }
         if (notification.willRetry !== false) return;
-        if (expectedTurnId === null) earlyErrors.set(notification.turnId, error);
-        else fail(error);
+        // willRetry=false 是对应轮次的明确失败回执，沿完成路径持久化终态后再抛错。
+        // 不能先拒绝 promise，导致已结束请求一直保留为 turn_running。
+        onCompleted({ threadId, turn: { id: notification.turnId, status: 'failed', items: [], error: notification.error } });
       };
       const onExit = () => fail(new Error('CODEX_RUNTIME_EXITED'));
       const onProcessError = () => fail(new Error('CODEX_RUNTIME_EXITED'));
@@ -1029,21 +1176,22 @@ export class CodexRuntimeManager extends EventEmitter {
           return;
         }
         expectedTurnId = turnId;
-        applyAbsoluteDeadline();
-        applyConnectionRecovery();
-        if (settled) return;
-        const earlyError = earlyErrors.get(turnId);
         const earlyCompletion = earlyCompletions.get(turnId);
-        if (earlyError) rejectExternal(earlyError);
-        else if (earlyCompletion) {
+        if (earlyCompletion) {
           const capture = captureFor(earlyCompletion);
           settled = true;
           cleanupExternal();
           resolvePromise(capture);
-        } else if (earlyProgressAt.has(turnId)) applyEarlyProgress(earlyProgressAt.get(turnId)!);
-        earlyCompletions.clear(); earlyErrors.clear(); earlyProgressAt.clear();
+        } else {
+          applyAbsoluteDeadline();
+          applyConnectionRecovery();
+          if (earlyProgressAt.has(turnId)) applyEarlyProgress(earlyProgressAt.get(turnId)!);
+        }
+        earlyCompletions.clear(); earlyProgressAt.clear();
       },
       acceptSnapshot,
+      observedCompletion: (turnId) => turnId ? earlyCompletions.get(turnId)
+        : earlyCompletions.size === 1 ? [...earlyCompletions.values()][0] : undefined,
       cancel: (reason) => {
         if (reason) rejectExternal(reason);
         else { settled = true; cleanupExternal(); }

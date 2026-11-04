@@ -36,6 +36,131 @@ function fixture(text = '合成测量表\n项目 本次 上次\n甲项 5.0 5.0\n
 }
 
 describe('同页原件行列身份', () => {
+  it('同一行百分比与组合时长各有完整不重叠原文位置，仍是两条独立结果', () => {
+    const f = fixture('合成监测\n高 8.2%（1h58min）');
+    const ratio = f.candidate(); ratio.localKey = 'ratio';
+    ratio.value = { kind: 'numeric', rawText: '8.2%', decimal: '8.2', comparator: 'eq' }; ratio.unitRaw = '%';
+    ratio.evidence = [f.ref('高 8.2%（1h58min）')];
+    ratio.sourceBinding = { headingEvidence: [], findingEvidence: ratio.evidence, structuredSlot: {
+      version: 1, kind: 'labeled_component', contextEvidence: [f.ref(null)], rowEvidence: [f.ref('高')],
+      columnEvidence: [], axes: [], component: { kind: 'quantitative', evidence: [f.ref('8.2%')] } } };
+    const duration = structuredClone(ratio); duration.localKey = 'duration'; duration.unitRaw = null;
+    duration.value = { kind: 'text', rawText: '1h58min' };
+    duration.sourceBinding!.structuredSlot!.component = { kind: 'narrative', evidence: [f.ref('1h58min')] };
+    expect(directOriginalFieldsProvenComplementary(f.binding(ratio), f.binding(duration))).toBe(true);
+    expect(directOriginalFieldsProvenDistinct(f.binding(ratio), f.binding(duration))).toBe(true);
+    expect(sameDirectOriginalField(f.binding(ratio), f.binding(duration))).toBe(false);
+    const duplicate = structuredClone(ratio); duplicate.localKey = 'duplicate';
+    expect(sameDirectOriginalField(f.binding(ratio), f.binding(duplicate))).toBe(true);
+    duration.sourceBinding!.structuredSlot!.component!.evidence = [f.ref('58min')];
+    expect(resolveDirectOriginalSourceBinding(duration, f.manifest).status).toBe('unresolved');
+  });
+  it('一次诊断同时指出角色、分量类型和行标签重叠，修复后严格按真实分量接纳', () => {
+    const f = fixture('监测汇总\n高 8.2%（1h58min）');
+    f.excerpt.modelEvidence!.role = 'context';
+    const c = f.candidate(); c.value = { kind: 'text', rawText: '1h58min' };
+    c.evidence = [f.ref('高 8.2%（1h58min）')];
+    c.sourceBinding = { headingEvidence: [], findingEvidence: c.evidence, structuredSlot: {
+      version: 1, kind: 'labeled_component', contextEvidence: [f.ref(null)],
+      rowEvidence: c.evidence, columnEvidence: [], axes: [], component: { kind: 'quantitative', evidence: [f.ref('1h58min')] }
+    } };
+    const diagnostics = diagnoseDirectOriginalObservationCandidate(c, f.manifest, { personConsistent: true, overwritesUserLockedValue: false });
+    expect(diagnostics.some(item => item.fieldPath.endsWith('component.kind'))).toBe(true);
+    expect(diagnostics.some(item => item.constraint.includes('重叠'))).toBe(true);
+    expect(resolveDirectOriginalSourceBinding(c, f.manifest).status).toBe('unresolved');
+    f.excerpt.modelEvidence!.role = 'finding';
+    c.sourceBinding.structuredSlot!.rowEvidence = [f.ref('高')];
+    c.sourceBinding.structuredSlot!.component!.kind = 'narrative';
+    expect(resolveDirectOriginalSourceBinding(c, f.manifest).status).toBe('resolved');
+  });
+
+  it('重复列头由完整原文位置证明，不能按结果相同合并，也不能选S.E.内部的S', () => {
+    const text = '合成表\n左侧 本次 右侧 本次\n甲项 5.0 5.0\nS.E. 0.25';
+    const f = fixture(text), left = f.candidate(), right = f.candidate();
+    const position = (before: string) => ({ before, label: '本次', after: text.slice(before.length + 2) });
+    left.sourceBinding!.structuredSlot!.columnPosition = position('合成表\n左侧 ');
+    right.sourceBinding!.structuredSlot!.columnPosition = position('合成表\n左侧 本次 右侧 ');
+    expect(directOriginalFieldsProvenDistinct(f.binding(left), f.binding(right))).toBe(true);
+    expect(sameDirectOriginalField(f.binding(left), f.binding(right))).toBe(false);
+    delete left.sourceBinding!.structuredSlot!.columnPosition;
+    expect(resolveDirectOriginalSourceBinding(left, f.manifest).status).toBe('unresolved');
+    right.sourceBinding!.structuredSlot!.columnPosition!.before = '第二列';
+    expect(resolveDirectOriginalSourceBinding(right, f.manifest).status).toBe('unresolved');
+    right.sourceBinding!.structuredSlot!.columnEvidence = [f.ref('S')];
+    const before = text.slice(0, text.indexOf('S.E.'));
+    right.sourceBinding!.structuredSlot!.columnPosition = { before, label: 'S', after: text.slice(before.length + 1) };
+    expect(resolveDirectOriginalSourceBinding(right, f.manifest).status).toBe('unresolved');
+  });
+  it('相同项目标签和相同结果的两行依赖逐字行位置区分，不能按候选顺序定位', () => {
+    const text = '合成表\n项目 本次 上次\n甲项 5.0 5.0\n甲项 5.0 5.0';
+    const f = fixture(text);
+    const first = f.candidate(); const second = f.candidate();
+    const row = '甲项 5.0 5.0';
+    first.sourceBinding!.structuredSlot!.rowPosition = { before: '合成表\n项目 本次 上次\n', row, after: '\n' + row };
+    second.sourceBinding!.structuredSlot!.rowPosition = { before: '合成表\n项目 本次 上次\n' + row + '\n', row, after: '' };
+    expect(directOriginalFieldsProvenDistinct(f.binding(first), f.binding(second))).toBe(true);
+    expect(sameDirectOriginalField(f.binding(first), f.binding(second))).toBe(false);
+    delete first.sourceBinding!.structuredSlot!.rowPosition;
+    expect(resolveDirectOriginalSourceBinding(first, f.manifest).status).toBe('unresolved');
+    second.sourceBinding!.structuredSlot!.rowPosition!.before = '第二行';
+    expect(resolveDirectOriginalSourceBinding(second, f.manifest).status).toBe('unresolved');
+  });
+  it('不同局部表在真实共同全文内可证明互斥，缺共同全文时仍不猜', () => {
+    const f = fixture();
+    const other: SourceSpan = { ...structuredClone(f.excerpt), id: 'other-table', quote: '另一表\n项目 当次\n丙项 5.0' };
+    f.manifest.spans.push(other);
+    const second = f.candidate();
+    const ref = (quote: string | null) => ({ sourceSpanId: other.id, quote });
+    second.evidence = [ref('丙项 5.0')];
+    second.sourceBinding = { headingEvidence: [], findingEvidence: second.evidence,
+      structuredSlot: { version: 1, kind: 'table_cell', contextEvidence: [ref(null)], rowEvidence: [ref('丙项')],
+        columnEvidence: [ref('当次')], axes: [], component: null } };
+    expect(directOriginalFieldsProvenDistinct(f.binding(f.candidate()), f.binding(second))).toBe(false);
+    f.manifest.spans.push({ ...structuredClone(f.excerpt), id: 'full-page', quote: `${f.excerpt.quote}\n中间原文\n${other.quote}` });
+    expect(directOriginalFieldsProvenDistinct(f.binding(f.candidate()), f.binding(second))).toBe(true);
+  });
+
+  it('重复测量和汇总行的原文位置区分同值，未定位重复行不能认作同一个字段', () => {
+    const text = '<R> S C A\n+0.50 -0.75 174\n+0.25 -0.75 168\n\n+0.50 -0.75 174\nS.E. +0.25';
+    const f = fixture(text);
+    const cell = (column: string, row: string, before?: string): ObservationCandidate => {
+      const c = f.candidate(); c.value = { kind: 'numeric', rawText: '-0.75', decimal: '-0.75', comparator: 'eq' };
+      c.evidence = [f.ref(row)];
+      c.sourceBinding = { headingEvidence: [], findingEvidence: c.evidence,
+        structuredSlot: { version: 1, kind: 'table_cell', contextEvidence: [f.ref(null)], rowEvidence: [f.ref('<R>')],
+          columnEvidence: [f.ref(column)], axes: [], component: null,
+          ...(before === undefined ? {} : { rowPosition: { before, row, after: text.slice(before.length + row.length) } }) } };
+      return c;
+    };
+    const first = cell('C', '+0.50 -0.75 174', '<R> S C A\n');
+    const last = cell('C', '+0.50 -0.75 174', '<R> S C A\n+0.50 -0.75 174\n+0.25 -0.75 168\n\n');
+    expect(directOriginalFieldsProvenDistinct(f.binding(first), f.binding(last))).toBe(true);
+    expect(sameDirectOriginalField(f.binding(first), f.binding(last))).toBe(false);
+    const unresolvedRow = cell('C', '+0.50 -0.75 174');
+    expect(sameDirectOriginalField(f.binding(unresolvedRow), f.binding(first))).toBe(false);
+    const changed = structuredClone(first); changed.sourceBinding!.structuredSlot!.rowPosition!.before = '第1行';
+    expect(resolveDirectOriginalSourceBinding(changed, f.manifest).status).toBe('unresolved');
+    // S 不再与另一个 S.E. 标签混淆；列依据仍是模型提供的真实原文。
+    const sphere = cell('S', '+0.25 -0.75 168');
+    expect(resolveDirectOriginalSourceBinding(sphere, f.manifest).status).toBe('resolved');
+  });
+
+  it('数值侧独有单位轴不隔离同一行的阴阳性分量，时间等其他轴缺失仍不猜', () => {
+    const f = fixture('项目 结果\n甲项 2.3(阴性) U/L');
+    const num = f.candidate(); num.value = { kind: 'numeric', rawText: '2.3', decimal: '2.3', comparator: 'eq' };
+    num.evidence = [f.ref('2.3')];
+    num.sourceBinding = { headingEvidence: [], findingEvidence: num.evidence,
+      structuredSlot: { version: 1, kind: 'labeled_component', contextEvidence: [f.ref(null)], rowEvidence: [f.ref('甲项')],
+        columnEvidence: [f.ref('结果')], axes: [{ kind: 'unit', evidence: [f.ref('U/L')] }],
+        component: { kind: 'quantitative', evidence: [f.ref('2.3')] } } };
+    const qual = structuredClone(num); qual.value = { kind: 'qualitative', rawText: '阴性', category: 'negative' };
+    qual.evidence = [f.ref('(阴性)')]; qual.sourceBinding!.findingEvidence = qual.evidence;
+    qual.sourceBinding!.structuredSlot!.axes = [];
+    qual.sourceBinding!.structuredSlot!.component = { kind: 'qualitative', evidence: [f.ref('(阴性)')] };
+    expect(directOriginalFieldsProvenComplementary(f.binding(num), f.binding(qual))).toBe(true);
+    num.sourceBinding!.structuredSlot!.axes[0]!.kind = 'time';
+    expect(directOriginalFieldsProvenComplementary(f.binding(num), f.binding(qual))).toBe(false);
+  });
   it('实际行已互斥时，另一条缺少附加轴不把不同结果重新判为同格', () => {
     const f = fixture('合成测量表\n项目 本次 上次 左侧\n甲项 5.0 5.0\n乙项 9.0 8.0');
     const first = f.candidate(); const second = f.candidate('乙项', '本次', '9.0');

@@ -1,4 +1,4 @@
-import { containsProcessNarrative, healthClaimTitle, type HealthAction, type HealthClaim, type MemberAssessmentSnapshotV3, type OverviewNode, type SystemNode } from '@contracts';
+import { containsProcessNarrative, healthActionTextFields, healthClaimTitle, type HealthAction, type HealthClaim, type MemberAssessmentSnapshotV3, type OverviewNode, type SystemNode } from '@contracts';
 import { presentAssessmentText } from './assessment-content-quality.js';
 import { findAssessmentSemanticIssues } from './assessment-semantic-quality.js';
 import { buildAssessmentPriorities } from './assessment-priorities.js';
@@ -174,7 +174,7 @@ export function presentMemberAssessment(snapshot: MemberAssessmentSnapshotV3): M
   for (const action of snapshot.actions) {
     if (held.has(action.id) || action.claimIds.some((id) => unavailableClaims.has(id))
       || action.evidenceIds.some((id) => unavailableEvidence.has(id))
-      || [action.title, action.why, action.firstStep, action.timing, action.reviewPlan, action.caution].some(unreadable)
+      || healthActionTextFields(action).some(({ text }) => unreadable(text))
       || !presentAssessmentText(action.title).text || !presentAssessmentText(action.firstStep).text) {
       unavailableActions.add(action.id);
     }
@@ -216,7 +216,19 @@ export function presentMemberAssessment(snapshot: MemberAssessmentSnapshotV3): M
     title: text(action.title, '查看相关检查记录'),
     why: text(action.why, '结合现有检查结果安排下一步。'),
     firstStep: text(action.firstStep, '查看相关检查记录。'),
-    timing: optionalText(action.timing), reviewPlan: optionalText(action.reviewPlan), caution: optionalText(action.caution)
+    timing: optionalText(action.timing), reviewPlan: optionalText(action.reviewPlan), caution: optionalText(action.caution),
+    ...(action.healthImprovement ? { healthImprovement: {
+      ...action.healthImprovement,
+      goal: text(action.healthImprovement.goal, ''),
+      startingPoint: text(action.healthImprovement.startingPoint, ''),
+      priorityReason: text(action.healthImprovement.priorityReason, ''),
+      progression: action.healthImprovement.progression ? {
+        when: text(action.healthImprovement.progression.when, ''),
+        change: text(action.healthImprovement.progression.change, '')
+      } : null,
+      adjustment: text(action.healthImprovement.adjustment, ''),
+      reviewSignals: action.healthImprovement.reviewSignals.map((value) => text(value, ''))
+    } } : {})
   }));
   const actions = JSON.stringify(presentedActions) === JSON.stringify(snapshot.actions) ? snapshot.actions : presentedActions;
   const presentedQuestions = snapshot.questions.filter((question) => !held.has(question.id)

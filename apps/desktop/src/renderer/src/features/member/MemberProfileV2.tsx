@@ -3,6 +3,7 @@ import { Activity, AlertTriangle, Archive, CalendarClock, Check, ChevronDown, Ch
 import type { AdoptLifestyleProposalInput, BodySystemDetailV2, BodySystemId, BodySystemSummaryV2, ConceptReviewBundle, DashboardSnapshot, HealthAction, HealthEventDetailV2, HealthEventV2, InboxItem, LifestylePlanV2, MemberAssessmentSnapshotV3, MemberEvidenceRef, MemberOverviewV2, MetricSeriesDetailV2, PersonSummary, Result, SetConceptMappingInput, UpdateReportMetadataInput } from '@contracts';
 import { assessmentChangeLabel } from '@contracts';
 import { StatusBadge } from '../../components/StatusBadge.js';
+import { scrollToReadingSection } from '../../components/reading-navigation.js';
 import { reportProcessingPresentation } from '../../processing-presentation.js';
 import { ConceptReviewPanel } from './ConceptReviewPanel.js';
 import { MetricHistory } from './MetricHistory.js';
@@ -10,9 +11,10 @@ import { ReadingHealthMap } from './ReadingHealthMap.js';
 import { ReadingPriorityPreview } from './ReadingPriorityPreview.js';
 import { ReadingMetricPreview } from './ReadingMetricPreview.js';
 import { DailyLifeGuide } from './DailyLifeGuide.js';
+import { HealthImprovementRoute } from './HealthImprovementRoute.js';
 import { dailyLifeContent, type DailyLifeItem } from './daily-life-content.js';
 import { assessmentOverviewText } from './assessment-overview-text.js';
-import { systemReadingStatus } from './system-reading-status.js';
+import { sortSystemsByAttention, systemReadingStatus } from './system-reading-status.js';
 import { groupMetricSeries, isUnprovidedResult } from './metric-presentation.js';
 import { actionStatusLabel, additionalMemberText, adoptedActionTitle, bodySystemNames, eventSourceGroups, isReportAdviceName, memberActionFirstStep, memberEventSummary, memberText, reportDateLabel, reportDates, reportPlanSource, savedActionTitle, uniqueMemberTexts, type MemberQuestionPrompt } from './member-content.js';
 
@@ -138,13 +140,17 @@ function MemberHeader({ snapshot, person, onSelectPerson, onAddPerson, onEditPer
 }
 
 function SystemDirectory({ systems, selected, onSelect }: { systems: BodySystemSummaryV2[]; selected: BodySystemId | null; onSelect(id: BodySystemId): void }) {
-  return <nav className="system-directory" aria-label="身体系统目录">
+  return <><label className="system-directory-select">选择身体系统
+    <select value={selected ?? ''} onChange={(event) => onSelect(event.target.value as BodySystemId)}>
+      {systems.map((system) => <option key={system.id} value={system.id}>{system.shortName} · {systemStatusLabel(system)}</option>)}
+    </select>
+  </label><nav className="system-directory" aria-label="身体系统目录">
     {systems.map((system) => <button key={system.id} className={selected === system.id ? 'is-active' : ''} onClick={() => onSelect(system.id)}>
       <span className={`system-directory__symbol is-reading-${systemReadingStatus(system).tone}`}>{systemSymbol[system.id]}</span>
       <span><strong>{system.shortName}</strong></span>
       <em className="system-directory__status">{systemStatusLabel(system)}</em><ChevronRight size={17} />
     </button>)}
-  </nav>;
+  </nav></>;
 }
 
 export function systemAnalysisHeading(headline: string, keyPoints: Array<{ text: string }>) {
@@ -242,6 +248,21 @@ function AssessmentClaimSources({ assessment, claim, sourceLabel = '查看原始
   </>;
 }
 
+function partitionActionsByPlanDate(actions: HealthAction[], assessment: MemberAssessmentSnapshotV3 | null, sourceDates: Record<string, string>) {
+  // 原报告医生安排按报告日期分组：最新一次展开，更早的折叠，原话不改写
+  const entries = actions.map((action) => ({ action,
+    reportedSource: action.kind === 'documented_plan' && assessment
+      ? reportPlanSource(action, assessment.evidenceCatalog ?? [], sourceDates, assessment)
+      : null }));
+  const dateOf = (source: string | null) => source?.match(/^\d{4}-\d{2}-\d{2}/)?.[0] ?? '';
+  const latestPlanDate = entries.reduce((latest, entry) => dateOf(entry.reportedSource) > latest ? dateOf(entry.reportedSource) : latest, '');
+  const earlier = entries.filter((entry) => entry.reportedSource && latestPlanDate && dateOf(entry.reportedSource) < latestPlanDate)
+    .sort((a, b) => dateOf(b.reportedSource).localeCompare(dateOf(a.reportedSource)));
+  const earlierSet = new Set(earlier);
+  const current = entries.filter((entry) => !earlierSet.has(entry));
+  return { entries, current, earlier };
+}
+
 export function MemberAssessmentSystemCard({ assessment, systemId, factCount, sourceDates = {}, onOpenEvidence }: {
   assessment: MemberAssessmentSnapshotV3;
   systemId: BodySystemId;
@@ -281,24 +302,29 @@ export function MemberAssessmentSystemCard({ assessment, systemId, factCount, so
     {headlineSources.length > 0 && <div className="evidence-source-list">{headlineSources.map((claim) => <AssessmentClaimSources key={claim.id} assessment={assessment} claim={claim} onOpenEvidence={onOpenEvidence} />)}</div>}
     {detailClaims.length > 0 && <section className="analysis-explanation"><h4>相关结果与说明</h4><p className="reading-explanation-intro">先看检查发现，再看它说明什么；可能的解释不等于已经确定的原因。</p><div className="system-analysis-points">{detailClaims.map((claim) =>
       <section className="reading-claim" key={claim.id}>
-        <span className="reading-section-label">{claim.kind === 'source_fact' ? '报告中的发现' : claim.kind === 'trend' ? '和以前相比' : '这说明什么'}</span>
         {memberText(claim.title) && <h5>{memberText(claim.title)}</h5>}
         {(claim.text || claim.diagnosticLabel) && <div className="panel__heading">{claim.text && <p>{claim.text}</p>}{claim.diagnosticLabel && <StatusBadge tone="info">{claim.diagnosticLabel}</StatusBadge>}</div>}
-        {claim.changeAssessment && <div className="reading-claim__meaning"><strong>和以前相比 · {assessmentChangeLabel(claim.changeAssessment.direction)}</strong><p>{memberText(claim.changeAssessment.summary)}</p><p>{memberText(claim.changeAssessment.reason)}</p></div>}
+        {claim.changeAssessment && <div className="reading-claim__meaning reading-claim__change"><strong>和以前相比 · {assessmentChangeLabel(claim.changeAssessment.direction)}</strong><p>{memberText(claim.changeAssessment.summary)}</p><p>{memberText(claim.changeAssessment.reason)}</p></div>}
         {claim.rationale && <div className="reading-claim__meaning"><strong>如何理解</strong><p>{claim.rationale}</p></div>}
         {claim.materialUncertainty && <div className="reading-claim__condition"><strong>理解时别忽略</strong><p>{claim.materialUncertainty}</p></div>}
         {claim.text && <AssessmentClaimSources assessment={assessment} claim={claim} onOpenEvidence={onOpenEvidence} />}
       </section>
     )}</div></section>}
-    {actions.length > 0 && <section className="analysis-recommendations"><h4>接下来怎么做</h4><div>{actions.map((action) => {
-      const reportedSource = action.kind === 'documented_plan' ? reportPlanSource(action, assessment.evidenceCatalog ?? [], sourceDates, assessment) : null;
-      return <article key={action.id}>
-        {action.kind === 'documented_plan' && <small>{reportedSource ? `报告中的医生建议 · ${reportedSource} · 请与医生确认这条安排现在是否仍适用。` : '行动建议 · 安排前请结合当前情况与医生确认。'}</small>}
+    {actions.length > 0 && (() => {
+      const { entries, current, earlier } = partitionActionsByPlanDate(actions, assessment, sourceDates);
+      const renderEntry = ({ action, reportedSource }: typeof entries[number]) => <article key={action.id}>
+        {action.kind === 'documented_plan' && <small>{reportedSource ? `报告中的医生建议 · ${reportedSource}` : '行动建议 · 安排前请结合当前情况与医生确认。'}</small>}
         <h5>{memberText(action.title)}</h5>{additionalMemberText(action.why, [memberText(action.title)]) && <p>{additionalMemberText(action.why, [memberText(action.title)])}</p>}
+        <HealthImprovementRoute action={action} />
         <dl>{memberActionFirstStep(action) && <div><dt>第一步</dt><dd>{memberActionFirstStep(action)}</dd></div>}{memberText(action.timing) && <div><dt>何时</dt><dd>{memberText(action.timing)}</dd></div>}{memberText(action.reviewPlan) && <div><dt>何时回看</dt><dd>{memberText(action.reviewPlan)}</dd></div>}</dl>{memberText(action.caution) && <small>{memberText(action.caution)}</small>}
         <AssessmentClaimSources assessment={assessment} claim={action} sourceLabel="查看建议依据" evidenceTitle="建议依据" onOpenEvidence={onOpenEvidence} />
       </article>;
-    })}</div></section>}
+      return <section className="analysis-recommendations"><h4>接下来怎么做</h4>
+        {entries.some((entry) => entry.reportedSource) && <p className="reading-explanation-intro">标有日期的是当时报告里医生写下的安排，原话保留；安排前请与医生确认现在是否仍适用。</p>}
+        <div>{current.map(renderEntry)}</div>
+        {earlier.length > 0 && <details className="evidence-disclosure analysis-earlier-plans"><summary>更早报告中的医生建议（{earlier.length}条）</summary><div>{earlier.map(renderEntry)}</div></details>}
+      </section>;
+    })()}
     {limitations.length > 0 && <details className="analysis-boundaries"><summary>理解这份解读时需注意</summary>{limitations.map((text) => <p key={text}>{text}</p>)}</details>}
     {assessment.comparisonCoverage?.missingTopicKeys.some((key) => claims.some((claim) => claim.topicKey === key))
       && <p className="muted-copy">这部分有重点问题尚缺前后变化的解释，现有检查结果与建议仍可查看。</p>}
@@ -321,20 +347,33 @@ function SystemDetail({ detail, assessment, sourceDates, search, onSearch, selec
   const query = search.trim().toLocaleLowerCase('zh-CN');
   const metrics = groupMetricSeries(detail.metrics).filter((group) => !query || group.series.some((metric) => metric.name.toLocaleLowerCase('zh-CN').includes(query)));
   const matchedFindings = detail.findings.filter((finding) => !query || `${finding.title}${finding.value}`.toLocaleLowerCase('zh-CN').includes(query));
-  const findings = matchedFindings.filter((finding) => !isUnprovidedResult(finding.value));
+  const findings = matchedFindings
+    .filter((finding) => !isUnprovidedResult(finding.value))
+    .slice()
+    .sort((left, right) => (right.time.value ?? '').localeCompare(left.time.value ?? ''));
+  const visibleFindings = !query && findings.length > 10 ? findings.slice(0, 10) : findings;
+  const olderFindings = !query && findings.length > 10 ? findings.slice(10) : [];
   const unprovided = matchedFindings.filter((finding) => isUnprovidedResult(finding.value));
+  const renderFinding = (finding: BodySystemDetailV2['findings'][number]) => <article key={finding.id}>{isReportAdviceName(finding.title) && <small>报告中的医生建议 · {reportDateLabel(finding.time.displayLabel)}</small>}<div><strong>{finding.title}</strong>{!isReportAdviceName(finding.title) && <small>{reportDateLabel(finding.time.displayLabel)}</small>}</div><b>{finding.value}</b>{finding.evidence[0] && <button className="evidence-link" onClick={() => onOpenEvidence(evidenceRequest(`${finding.title}原始依据`, finding.evidence[0]!))}><FileCheck2 size={16} /> 查看依据</button>}</article>;
   return <section className="system-detail">
     <div className="system-detail__hero"><span className={`system-directory__symbol is-reading-${systemReadingStatus(detail.summary).tone}`}>{systemSymbol[detail.registry.id]}</span><div><span className="eyebrow">{detail.registry.name}</span><h2>{detail.registry.shortName}</h2></div></div>
+    <nav className="section-shortcuts" aria-label="本系统阅读导航">
+      <button onClick={() => scrollToReadingSection('system-interpretation')}>健康解读</button>
+      <button onClick={() => scrollToReadingSection('system-metrics')}>指标与历史（{groupMetricSeries(detail.metrics).length}）</button>
+      {findings.length > 0 && <button onClick={() => scrollToReadingSection('system-findings')}>报告文字结果</button>}
+    </nav>
+    <div id="system-interpretation" className="reading-anchor" tabIndex={-1}>
     {assessment?.systems.some((item) => item.systemId === detail.registry.id)
       ? <MemberAssessmentSystemCard assessment={assessment} systemId={detail.registry.id} factCount={detail.summary.factCount} sourceDates={sourceDates} onOpenEvidence={onOpenEvidence} />
       : detail.analysis ? <SystemAnalysisCard detail={detail} sourceDates={sourceDates} onOpenEvidence={onOpenEvidence} />
         : <p className="body-copy">{memberText(detail.summary.summary) || (detail.summary.factCount > 0 ? '已有检查结果，暂时还没有健康解读。' : '还没有这部分身体的检查记录。')}</p>}
-    <label className="member-search"><Search size={18} /><span className="sr-only">搜索本系统指标</span><input value={search} onChange={(event) => onSearch(event.target.value)} placeholder={`搜索${detail.registry.shortName}指标`} /></label>
+    </div>
+    <label className="member-search reading-anchor" id="system-metrics" tabIndex={-1}><Search size={18} /><span className="sr-only">搜索本系统指标</span><input value={search} onChange={(event) => onSearch(event.target.value)} placeholder={`搜索${detail.registry.shortName}指标`} /></label>
     <div className="system-section-heading"><div><h3>指标与历史</h3><p>点击指标，查看历次结果和当次报告参考范围。</p></div><StatusBadge tone="neutral">{metrics.length} 项</StatusBadge></div>
     {metricLoading && <p role="status">正在读取这个指标的全部历史…</p>}
     {metricError && <p role="alert">部分历史暂时未能读取，请再点一次指标重试。</p>}
     {metrics.length > 0 ? <div className="system-metric-list">{metrics.map((metric) => <button key={metric.id} className={metric.series.length === 1 ? 'has-reading-preview' : ''} disabled={metricLoading} onClick={() => onSelectMetric(metric.id)}><span><strong>{metric.name}</strong><small>{memberText(metric.description)}</small></span><ReadingMetricPreview series={metric.series} /><span className="metric-latest"><b>{metric.latestValue}</b><small>{metric.dateLabel}{metric.latestDate && metric.reportDatedCount > 0 ? ` · 另有 ${metric.reportDatedCount} 条仅对应报告时间` : ''}{metric.latestDate && metric.unknownDateCount > 0 ? ` · 另有 ${metric.unknownDateCount} 条日期未记录` : ''}</small></span><ChevronRight size={17} /></button>)}</div> : <div className="table-empty compact-empty"><Activity size={24} /><strong>{query ? '没有匹配的指标' : '还没有数值检查结果'}</strong><span>{query ? '可以清空搜索词重试。' : '如有报告文字结果，可在下方查看。'}</span></div>}
-    {findings.length > 0 && <><div className="system-section-heading"><div><h3>报告中的文字结果与建议</h3></div></div><div className="system-finding-grid">{findings.map((finding) => <article key={finding.id}>{isReportAdviceName(finding.title) && <small>报告中的医生建议 · {reportDateLabel(finding.time.displayLabel)}</small>}<div><strong>{finding.title}</strong>{!isReportAdviceName(finding.title) && <small>{reportDateLabel(finding.time.displayLabel)}</small>}</div><b>{finding.value}</b>{finding.evidence[0] && <button className="evidence-link" onClick={() => onOpenEvidence(evidenceRequest(`${finding.title}原始依据`, finding.evidence[0]!))}><FileCheck2 size={16} /> 查看依据</button>}</article>)}</div></>}
+    {findings.length > 0 && <><div className="system-section-heading reading-anchor" id="system-findings" tabIndex={-1}><div><h3>报告中的文字结果与建议</h3></div><StatusBadge tone="neutral">{findings.length} 条</StatusBadge></div><div className="system-finding-grid">{visibleFindings.map(renderFinding)}</div>{olderFindings.length > 0 && <details className="evidence-disclosure analysis-earlier-plans"><summary>查看更早或更多文字记录（{olderFindings.length}条）</summary><div className="system-finding-grid">{olderFindings.map(renderFinding)}</div></details>}</>}
     {unprovided.length > 0 && <details className="analysis-boundaries unprovided-results"><summary>原报告未提供结果（{unprovided.length} 项）</summary><p>原报告没有提供这些结果，无法据此判断是否正常。</p>{unprovided.map((finding) => <div key={finding.id}><strong>{finding.title}</strong><span>{finding.value || '空白'}</span>{finding.evidence[0] && <button className="evidence-link" onClick={() => onOpenEvidence(evidenceRequest(`${finding.title}原始依据`, finding.evidence[0]!))}>查看依据</button>}</div>)}</details>}
   </section>;
 }
@@ -536,8 +575,10 @@ export function MemberProfileV2({ snapshot, person, onSelectPerson, onOpenEviden
     const section = tabSectionStart.current;
     const contentArea = section?.closest<HTMLElement>('.content-area');
     if (section && contentArea) {
+      const bounds = contentArea.getBoundingClientRect();
+      const scale = contentArea.offsetWidth ? bounds.width / contentArea.offsetWidth : 1;
       contentArea.scrollTop = Math.max(0, contentArea.scrollTop
-        + section.getBoundingClientRect().top - contentArea.getBoundingClientRect().top);
+        + (section.getBoundingClientRect().top - bounds.top) / scale);
     }
   }, [tab]);
 
@@ -572,10 +613,11 @@ export function MemberProfileV2({ snapshot, person, onSelectPerson, onOpenEviden
       const assessmentResult = assessmentSettled.status === 'fulfilled' ? assessmentSettled.value : null;
       if (overviewResult?.ok) { setOverview(overviewResult.data); setOverallExpanded(assessmentOverviewText(overviewResult.data.overview).length <= 320); }
       if (systemsResult?.ok) {
-        setSystems(systemsResult.data);
-        setSelectedSystem((current) => current && systemsResult.data.some((system) => system.id === current)
+        const ordered = sortSystemsByAttention(systemsResult.data);
+        setSystems(ordered);
+        setSelectedSystem((current) => current && ordered.some((system) => system.id === current)
           ? current
-          : systemsResult.data.find((system) => system.factCount > 0)?.id ?? systemsResult.data[0]?.id ?? null);
+          : ordered[0]?.id ?? null);
       }
       if (eventsResult?.ok) setEvents(eventsResult.data);
       if (planResult?.ok) setPlan(planResult.data);
@@ -609,9 +651,10 @@ export function MemberProfileV2({ snapshot, person, onSelectPerson, onOpenEviden
     if (!bridge) return;
     if (region === 'overview' && bridge.getMemberOverview) void retryRegion(region, () => bridge.getMemberOverview(person.id), setOverview);
     if (region === 'systems' && bridge.listBodySystems) void retryRegion(region, () => bridge.listBodySystems(person.id), (data) => {
-      setSystems(data);
-      setSelectedSystem((current) => current && data.some((system) => system.id === current)
-        ? current : data.find((system) => system.factCount > 0)?.id ?? data[0]?.id ?? null);
+      const ordered = sortSystemsByAttention(data);
+      setSystems(ordered);
+      setSelectedSystem((current) => current && ordered.some((system) => system.id === current)
+        ? current : ordered[0]?.id ?? null);
     });
     if (region === 'events' && bridge.listHealthEvents) void retryRegion(region, () => bridge.listHealthEvents({ personId: person.id }), setEvents);
     if (region === 'plan' && bridge.getLifestylePlan) void retryRegion(region, () => bridge.getLifestylePlan(person.id), setPlan);
@@ -903,11 +946,12 @@ export function MemberProfileV2({ snapshot, person, onSelectPerson, onOpenEviden
       : action.kind === 'seek_care' ? '就医准备' : action.kind === 'test_followup' ? '复查'
         : action.kind === 'treatment_discussion' ? '与医生讨论治疗' : action.lifestyleBasis === 'general' ? '通用建议'
           : action.lifestyleBasis === 'personalized' ? '结合你的情况' : '日常建议';
-    return <article className="assessment-action-card" key={action.id}>
+    return <article className="assessment-action-card" key={action.id} id={`daily-life-action-${action.id}`} tabIndex={-1}>
       <div className="panel__heading"><div><span className="eyebrow">{label}</span><h3>{memberText(action.title)}</h3></div><StatusBadge tone={action.urgency === 'urgent' || action.urgency === 'emergency' ? 'warning' : 'info'}>{action.urgency === 'emergency' ? '尽快寻求急救' : action.urgency === 'urgent' ? '及时处理' : action.urgency === 'soon' ? '近期安排' : '按需安排'}</StatusBadge></div>
       {action.kind === 'documented_plan' && <small>{reportedSource ? `${reportedSource} · 请与医生确认这条安排现在是否仍适用。` : '安排前请结合当前情况与医生确认。'}</small>}
       {additionalMemberText(action.why, [memberText(action.title)]) && <p>{additionalMemberText(action.why, [memberText(action.title)])}</p>}
-      <dl>{memberActionFirstStep(action) && <div><dt>{['habit', 'self_monitor'].includes(action.kind) ? '怎么做' : '第一步'}</dt><dd>{memberActionFirstStep(action)}</dd></div>}{memberText(action.timing) && <div><dt>何时</dt><dd>{memberText(action.timing)}</dd></div>}{memberText(action.reviewPlan) && <div><dt>何时回看</dt><dd>{memberText(action.reviewPlan)}</dd></div>}</dl>
+      <HealthImprovementRoute action={action} />
+      <dl>{memberActionFirstStep(action) && <div><dt>{action.healthImprovement ? '本周行动' : ['habit', 'self_monitor'].includes(action.kind) ? '怎么做' : '第一步'}</dt><dd>{memberActionFirstStep(action)}</dd></div>}{memberText(action.timing) && <div><dt>何时</dt><dd>{memberText(action.timing)}</dd></div>}{!action.healthImprovement && memberText(action.reviewPlan) && <div><dt>何时回看</dt><dd>{memberText(action.reviewPlan)}</dd></div>}</dl>
       {memberText(action.caution) && <small>{memberText(action.caution)}</small>}
       <AssessmentClaimSources assessment={assessment} claim={action} sourceLabel="查看建议依据" evidenceTitle="建议依据" onOpenEvidence={onOpenEvidence} />
       {adopted ? <p className="muted-copy">已加入后续事项 · {actionStatusLabel(adopted.status)}</p> : <button className="secondary-button" onClick={() => adoptAssessmentAction(action.id)} disabled={assessment.status === 'stale' || adoptingAssessmentActionId !== null}>{adoptingAssessmentActionId === action.id ? '正在加入' : assessment.status === 'stale' ? '更新解读后可加入计划' : '加入后续事项'}</button>}
@@ -921,10 +965,13 @@ export function MemberProfileV2({ snapshot, person, onSelectPerson, onOpenEviden
     {person.acceptedFactCount > 0 && person.derivedStatus !== 'current'
       && !snapshot.jobs.some((job) => job.personLabel === person.displayName
         && ['queued', 'running', 'waiting_auth', 'waiting_quota', 'waiting_user', 'retry_wait'].includes(job.status))
-      && <section className="info-callout assessment-refresh-callout" role="status">
+      && (person.assessmentRefreshStatus === 'optional_rules' ? <details className="assessment-refresh-note">
+        <summary>现有健康解读可继续查看</summary>
+        <p>现有解读仍对应当前资料。后续上传的资料会按新版规则自动整理。</p>
+      </details> : <section className="info-callout assessment-refresh-callout" role="status">
       <RefreshCw size={20} aria-hidden="true" />
-      <div><strong>{person.assessmentRefreshStatus === 'optional_rules' ? '现有健康解读可继续查看' : '健康解读暂未更新'}</strong><p>{person.assessmentRefreshStatus === 'optional_rules' ? '现有解读仍对应当前资料。后续上传的资料会按新版规则自动整理。' : '报告结果已保存，现有内容仍可查看；后续上传资料会自动整理并更新健康看板。'}</p></div>
-    </section>}
+      <div><strong>健康解读暂未更新</strong><p>报告结果已保存，现有内容仍可查看；后续上传资料会自动整理并更新健康看板。</p></div>
+    </section>)}
     {overview?.personId === person.id && overview.currentSymptomNotices.length > 0 && <section className="source-urgent-notices" role="alert" aria-label="本人今天记录的症状提示">
       {overview.currentSymptomNotices.map((notice) => <div className="source-urgent-notice" key={notice.id}>
         <AlertTriangle size={22} aria-hidden="true" />
@@ -949,9 +996,9 @@ export function MemberProfileV2({ snapshot, person, onSelectPerson, onOpenEviden
     {!loading && loadError && tab === 'overview' && regionFailure('overview', '暂时无法打开成员档案', '健康总览暂时无法读取，已有报告仍保存在本机。其他已打开的栏目仍可查看，也可重新打开这部分内容。', '重试健康总览')}
     {!loading && overview?.personId === person.id && !loadError && overview && tab === 'overview' && <div className="member-v2-overview">
       <section className="panel member-health-headline"><div><span className="eyebrow">{assessment?.status === 'stale' ? person.assessmentRefreshStatus === 'optional_rules' ? '已发布整体解读' : '此前整体解读' : '现在怎样'}</span><h2>{assessmentOverviewText(overview.headline) || (overview.acceptedFactCount > 0 ? '已有检查记录，暂时还没有健康解读' : '还没有健康资料')}</h2>{assessment?.status === 'stale' && <p className="muted-copy">已发布解读{assessment.generatedAt ? ` · ${assessment.generatedAt.slice(0, 10)}` : ''}{person.assessmentRefreshStatus === 'optional_rules' ? '，基于此前规则，仍对应当前资料；可选择按新规则更新。' : '，需结合当前资料更新。'}</p>}{assessmentOverviewText(overview.overview) && assessmentOverviewText(overview.overview) !== assessmentOverviewText(overview.headline) && <>
-        {!overallExpanded && <ReadingPriorityPreview issues={priorityIssues} onSelectSystem={openPrioritySystem} />}
-        {overallExpanded && <p className="overall-health-summary">{assessmentOverviewText(overview.overview)}</p>}
-        <button className="overall-health-expand" aria-expanded={overallExpanded} onClick={() => setOverallExpanded((value) => !value)}>{overallExpanded ? '收起完整整体情况' : '展开完整整体情况'}<ChevronDown size={16} /></button>
+        {!overallExpanded && assessmentOverviewText(overview.overview).length > 320 && <ReadingPriorityPreview issues={priorityIssues} onSelectSystem={openPrioritySystem} />}
+        {(overallExpanded || assessmentOverviewText(overview.overview).length <= 320) && <p className="overall-health-summary">{assessmentOverviewText(overview.overview)}</p>}
+        {assessmentOverviewText(overview.overview).length > 320 && <button className="overall-health-expand" aria-expanded={overallExpanded} onClick={() => setOverallExpanded((value) => !value)}>{overallExpanded ? '收起完整整体情况' : '展开完整整体情况'}<ChevronDown size={16} /></button>}
       </>}{!assessment && systems.some((system) => system.analysisStatus === 'stale') && <p>此前的解读可在“身体与指标”中回看，请结合资料日期理解。</p>}<small>{overview.latestClinicalDate ? `有明确检查日期的资料截至 ${overview.latestClinicalDate}` : '报告时间见各份资料'}</small></div></section>
       {systems.length > 0 && <div className="panel wide-panel reading-map-panel"><ReadingHealthMap systems={systems} onSelectSystem={openPrioritySystem} /></div>}
       {priorityIssues.length > 0 && <section className="panel result-first-section"><div className="panel__heading"><div><span className="eyebrow">最值得先看</span><h2>优先关注</h2></div></div><div className="priority-issue-list">{visiblePriorityIssues.map((issue) => <PriorityIssueCard key={issue.id} issue={issue} onSelectSystem={openPrioritySystem} />)}</div>{remainingPriorityIssues.length > 0 && <details className="priority-issue-overflow"><summary>查看其他关注事项（{remainingPriorityIssues.length}项）</summary><div className="priority-issue-list">{remainingPriorityIssues.map((issue) => <PriorityIssueCard key={issue.id} issue={issue} onSelectSystem={openPrioritySystem} />)}</div></details>}</section>}
@@ -1021,7 +1068,10 @@ export function MemberProfileV2({ snapshot, person, onSelectPerson, onOpenEviden
     {!loading && tab === 'guidance' && loadErrors.assessment && regionFailure('assessment', '暂时无法打开行动建议', '这次没有读到健康解读中的行动建议，不代表没有下一步。已有内容未改变。', '重试行动建议')}
     {!loading && tab === 'guidance' && (assessment || plan || (!loadErrors.plan && !loadErrors.assessment)) && <>
       <DailyLifeGuide items={lifestyle.daily} stale={Boolean(assessment ? assessment.status === 'stale' : plan?.status === 'stale')} hasAdvice={Boolean(assessment?.actions.length || plan?.proposals.length)} hasPlans={Boolean(plan?.adoptedActions.length)} onRefresh={onRefreshAssessment} renderItem={renderDailyItem}
-        medicalAdvice={lifestyle.medicalActions.length > 0 || lifestyle.medicalProposals.length > 0 ? <section className="panel daily-life-topic"><div className="panel__heading"><div><span className="eyebrow">复查与就医</span><h3>需要与医生一起安排的事</h3></div></div><div className="member-proposal-list">{lifestyle.medicalActions.map(renderAssessmentAction)}{lifestyle.medicalProposals.map(renderProposal)}</div></section> : null}
+        medicalAdvice={lifestyle.medicalActions.length > 0 || lifestyle.medicalProposals.length > 0 ? (() => {
+          const { current, earlier } = partitionActionsByPlanDate(lifestyle.medicalActions, assessment, sourceDates);
+          return <section className="panel daily-life-topic"><div className="panel__heading"><div><span className="eyebrow">复查与就医</span><h3>需要与医生一起安排的事</h3></div></div><div className="member-proposal-list">{current.map(({ action }) => renderAssessmentAction(action))}{lifestyle.medicalProposals.map(renderProposal)}</div>{earlier.length > 0 && <details className="evidence-disclosure analysis-earlier-plans"><summary>更早报告中的医生建议（{earlier.length}条）</summary><div className="member-proposal-list">{earlier.map(({ action }) => renderAssessmentAction(action))}</div></details>}</section>;
+        })() : null}
         plans={(!loadErrors.plan || Boolean(plan?.adoptedActions.length)) && <section className="panel daily-life-plans"><div className="panel__heading"><h3>我的计划</h3><StatusBadge tone="neutral">{plan?.adoptedActions.length ?? 0} 项</StatusBadge></div>{plan?.adoptedActions.length ? plan.adoptedActions.map((action) => <AdoptedActionCard key={action.id} action={action} />) : <p className="muted-copy">选择想做的建议加入计划后，可以在后续事项中安排时间、记录进展。</p>}</section>}
         questions={assessment?.questions.some((question) => memberText(question.question)) && <section className="panel daily-life-questions"><div className="panel__heading"><h3>补充这些情况，让建议更适合你</h3></div><ul>{assessment.questions.filter((question) => memberText(question.question)).map((question) => <li key={question.id}><strong>{memberText(question.question)}</strong>{memberText(question.whyItMatters) && <p>{memberText(question.whyItMatters)}</p>}<button className="secondary-button" aria-label={`补充这项信息：${memberText(question.question)}`} onClick={() => onAddNote({ questionId: question.id, snapshotId: assessment.id, question: memberText(question.question) })}>补充这项信息</button></li>)}</ul></section>}
       />
@@ -1035,11 +1085,12 @@ export function MemberProfileV2({ snapshot, person, onSelectPerson, onOpenEviden
         return <article key={document.id}>
         <span className="file-icon"><FileText size={18} /></span><div><strong>{document.displayName}</strong><small>{document.format} · {document.sourceLabel}</small>{presentation.issue && document.status === 'needs_review' && <p className="muted-copy">{presentation.issue}</p>}</div>
         <StatusBadge tone={presentation.tone}>{presentation.label}</StatusBadge>
+        <div className="source-document-actions">
         <button className="text-button" onClick={() => onOpenEvidence({ title: document.displayName, label: document.sourceLabel, quote: '正在打开报告…', meta: '原始资料', documentId: document.id })}>查看原件</button>
         {document.status === 'ignored' ? <button className="text-button" onClick={() => onReincludeDocument(document)}>重新纳入</button> : <button className="text-button" onClick={() => onExcludeDocument(document)}>移出分析</button>}
         <button className="text-button is-danger" aria-label="删除本机档案" onClick={() => onDeleteDocument(document)}>删除</button>
-        {onCorrectDocumentDate && document.status === 'completed' && document.acceptedFactCount !== 0 && <button className="text-button"
-          style={{ gridColumn: '2 / -1', justifySelf: 'start', minHeight: 44, fontSize: 16 }}
+        </div>
+        {onCorrectDocumentDate && document.status === 'completed' && document.acceptedFactCount !== 0 && <button className="text-button source-document-date"
           aria-label={`让模型核实并修正日期：${document.displayName}`} disabled={document.inProcessingCenter}
           onClick={() => onCorrectDocumentDate(document)}><CalendarClock size={17} /> 让模型核实并修正日期</button>}
       </article>;

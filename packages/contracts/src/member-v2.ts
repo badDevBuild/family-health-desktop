@@ -96,7 +96,12 @@ export const memberEvidenceRefSchema = z.object({
   knowledgeId: idSchema.nullable(),
   label: z.string().min(1),
   locator: z.string().nullable(),
-  quote: z.string().nullable()
+  quote: z.string().nullable(),
+  // 复核只读背景：可信同一摘录全文，不改短引文或授予其他单元格的引用权限。
+  excerptContext: z.object({
+    scope: z.literal('same_source_excerpt'),
+    quote: z.string().min(1)
+  }).strict().optional()
 }).strict();
 export type MemberEvidenceRef = z.infer<typeof memberEvidenceRefSchema>;
 

@@ -27,7 +27,7 @@ function setup() {
   const initial: RuntimeTurnRecovery = { version: 1, phase: 'thread_starting', threadStarts: 1, turnStarts: 0,
     threadId: null, turnId: null, turnStartedAt: null, terminalStatus: null,
     connectionErrorCount: 0, connectionRecoveryStartedAt: null };
-  return { get store() { return store; }, guard, signature, initial, jobId,
+  return { get store() { return store; }, guard, signature, initial, jobId, claim,
     resume() {
       store.finishJob(jobId,'failed'); store.finishJobAttempt({ attemptId: guard.attemptId, status: 'failed', errorCode: 'CODEX_RPC_TIMEOUT:turn/start' });
       store.close(); store = new WorkspaceStore({ rootDirectory: root });
@@ -35,6 +35,66 @@ function setup() {
     } };
 }
 describe('启动恢复的持久范围与预算', () => {
+  it('只有明确恢复授权能为容量重分组让出旧未知请求，原回执与预算不能伪造或复活', () => {
+    const f = setup();
+    try {
+      const operation = 'synthetic-review';
+      f.store.saveRuntimeTurnRecovery(f.guard, f.signature, f.initial, operation);
+      const ready = { ...f.initial, phase: 'thread_ready' as const, threadId: 'owned-thread' };
+      f.store.saveRuntimeTurnRecovery(f.guard, f.signature, ready, operation);
+      const sent = { ...ready, phase: 'turn_starting' as const, turnStarts: 1, turnStartedAt: new Date().toISOString() };
+      f.store.saveRuntimeTurnRecovery(f.guard, f.signature, sent, operation);
+      const running = { ...sent, phase: 'turn_running' as const, turnId: 'owned-turn', connectionErrorCount: 8 };
+      f.store.saveRuntimeTurnRecovery(f.guard, f.signature, running, operation);
+      expect(() => f.store.saveRuntimeTurnRecovery(f.guard, f.signature, { ...running, phase: 'superseded' }, operation))
+        .toThrow('RUNTIME_RECOVERY_UNSAFE_RESEND');
+      f.store.finishJob(f.jobId, 'failed');
+      f.store.finishJobAttempt({ attemptId: f.guard.attemptId, status: 'failed', errorCode: 'CODEX_CONNECTION_FAILED' });
+      f.store.retryFailedJob(f.jobId, { attemptId: f.guard.attemptId, accountFingerprint: 'synthetic-account' });
+      const guard = f.claim();
+      expect(() => f.store.getRuntimeTurnRecovery(guard, 'e'.repeat(64), operation)).toThrow('RUNTIME_RECOVERY_INPUT_CHANGED');
+      expect(() => f.store.saveRuntimeTurnRecovery(guard, f.signature,
+        { ...running, phase: 'superseded', threadId: 'different-thread' }, operation)).toThrow('RUNTIME_RECOVERY_UNSAFE_RESEND');
+      f.store.saveRuntimeTurnRecovery(guard, f.signature, { ...running, phase: 'superseded' }, operation);
+      expect(f.store.getRuntimeTurnRecovery(guard, f.signature)).toMatchObject({ terminalStatus: null, connectionErrorCount: 8,
+        turnId: 'owned-turn', threadId: 'owned-thread', turnStarts: 1 });
+      expect(f.store.getRuntimeTurnRecovery(guard, 'e'.repeat(64), operation)).toBeNull();
+      expect(() => f.store.saveRuntimeTurnRecovery(guard, f.signature, { ...running, phase: 'turn_terminal', terminalStatus: 'failed' }, operation))
+        .toThrow('RUNTIME_RECOVERY_UNSAFE_RESEND');
+      f.store.saveRuntimeTurnRecovery(guard, 'e'.repeat(64), f.initial, operation);
+      expect(() => f.store.saveRuntimeTurnRecovery(f.guard, 'e'.repeat(64), f.initial, operation)).toThrow();
+    } finally { f.store.close(); }
+  });
+  it('确认只绑定当前失败尝试和原账户，保留预算和旧请求审计，不能伪造失败终态', () => {
+    const f = setup();
+    try {
+      f.store.saveRuntimeTurnRecovery(f.guard, f.signature, f.initial);
+      const ready = { ...f.initial, phase: 'thread_ready' as const, threadId: 'owned-thread' };
+      f.store.saveRuntimeTurnRecovery(f.guard, f.signature, ready);
+      const sent = { ...ready, phase: 'turn_starting' as const, turnStarts: 1, turnStartedAt: new Date().toISOString() };
+      f.store.saveRuntimeTurnRecovery(f.guard, f.signature, sent);
+      expect(() => f.store.saveRuntimeTurnRecovery(f.guard, f.signature, { ...sent, phase: 'retry_authorized' }))
+        .toThrow('RUNTIME_RECOVERY_UNSAFE_RESEND');
+      f.store.finishJob(f.jobId, 'failed');
+      f.store.finishJobAttempt({ attemptId: f.guard.attemptId, status: 'failed', errorCode: 'CODEX_REQUEST_LIMITED_UNKNOWN' });
+      expect(f.store.listStoredJobs()[0]!.recoveryConfirmation).toEqual({ attemptId: f.guard.attemptId, requestCount: 1 });
+      expect(() => f.store.retryFailedJob(f.jobId, { attemptId: 'stale', accountFingerprint: 'synthetic-account' }))
+        .toThrow('RUNTIME_RECOVERY_CONFIRMATION_STALE');
+      expect(() => f.store.retryFailedJob(f.jobId, { attemptId: f.guard.attemptId, accountFingerprint: 'other-account' }))
+        .toThrow('JOB_AUTH_ACCOUNT_CHANGED');
+      f.store.retryFailedJob(f.jobId, { attemptId: f.guard.attemptId, accountFingerprint: 'synthetic-account' });
+      expect(() => f.store.retryFailedJob(f.jobId, { attemptId: f.guard.attemptId, accountFingerprint: 'synthetic-account' }))
+        .toThrow('JOB_NOT_RETRYABLE');
+      const guard = f.claim();
+      expect(f.store.getRuntimeTurnRecovery(guard, f.signature)).toEqual({ ...sent, phase: 'retry_authorized' });
+      f.store.saveRuntimeTurnRecovery(guard, f.signature, { ...f.initial, threadStarts: 2, turnStarts: 1,
+        turnStartedAt: sent.turnStartedAt });
+      const db = new Database(f.store.databasePath, { readonly: true });
+      const audit = db.prepare("SELECT summary FROM audit_events WHERE event_type='runtime_recovery.explicit_restart_authorized'").all() as Array<{summary:string}>;
+      db.close(); expect(audit).toHaveLength(1);
+      expect(JSON.parse(audit[0]!.summary)).toMatchObject({ attemptId: f.guard.attemptId, priorState: sent });
+    } finally { f.store.close(); }
+  });
   it('失败重开保留请求状态和次数，不能把未知已发送变成新请求', () => {
     const f = setup();
     try {

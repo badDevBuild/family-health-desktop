@@ -77,13 +77,11 @@ describe('低影响日常建议的依赖修复边界', () => {
     expect(applyFocusedReview(candidate, review, ['claim-synthetic']).candidate.actions).toEqual([]);
   });
 
-  it.each(['no_basis', 'explicit_hold', 'dose', 'urgent', 'medical'] as const)('%s 不会借独立日常建议机制保留', (kind) => {
+  it.each(['no_basis', 'explicit_hold', 'urgent'] as const)('%s 不会借独立日常建议机制保留', (kind) => {
     const candidate = ordinaryContentCandidate();
     candidate.actions[0] = { ...candidate.actions[0]!, kind: 'habit', lifestyleDomain: 'diet', lifestyleBasis: 'personalized',
       title: '合成日常安排', firstStep: '安排日常饮食。', evidenceIds: kind === 'no_basis' ? [] : ['synthetic-evidence'],
       urgency: kind === 'urgent' ? 'urgent' : 'routine' };
-    if (kind === 'dose') { candidate.actions[0]!.lifestyleDomain = 'supplements'; candidate.actions[0]!.firstStep = '每日补充维生素D 1000 IU。'; }
-    if (kind === 'medical') candidate.actions[0]!.firstStep = '请开始服用阿托伐他汀。';
     const targets = kind === 'explicit_hold' ? ['claim-synthetic', 'action-synthetic'] : ['claim-synthetic'];
     const review: ClinicalFocusedReviewV1 = { schemaVersion: 1, personId: candidate.personId, inputSignature: candidate.inputSignature,
       results: targets.map((targetId) => ({ targetId, verdict: 'hold', reason: '合成隔离', replacement: null })) };
@@ -101,15 +99,17 @@ function setVisibleField(candidate: MemberAssessmentCandidateV3, owner: string, 
 }
 
 describe('routeFocusedReview 高后果方向辅助路由', () => {
-  it.each(['personalized', 'general'] as const)('数字补充剂剂量即使标%s也进入重点复核，其依赖一并保留', (basis) => {
+  it('带知识来源的待核建议与其解释和汇总一起复核，不能只撤行动而漏掉同主题正文', () => {
     const candidate = ordinaryContentCandidate();
-    candidate.actions[0] = { ...candidate.actions[0]!, kind: 'habit', lifestyleDomain: 'supplements', lifestyleBasis: basis,
-      title: '维生素D补充', firstStep: '每日补充维生素D 1000 IU。' };
+    candidate.actions[0]!.urgency = 'emergency';
+    candidate.actions[0]!.knowledgeSourceIds = ['synthetic-guideline'];
+    const before = structuredClone(candidate);
     const route = routeFocusedReview(candidate);
-    expect(route.targetIds).toEqual(expect.arrayContaining(['action-synthetic', 'system:cardiovascular', 'overview']));
-    expect(route.reasons).toContain('numeric_supplement_dose:action-synthetic');
-    candidate.actions[0]!.firstStep = '不必自行补充维生素D 1000 IU/天。';
-    expect(routeFocusedReview(candidate)).toEqual({ targetIds: ['question-synthetic'], reasons: ['question_premise:question-synthetic'] });
+    expect(route.targetIds).toEqual(expect.arrayContaining(['action-synthetic', 'claim-synthetic', 'system:cardiovascular', 'overview']));
+    expect(route.reasons).toContain('action_premise_consistency:claim-synthetic');
+    expect(candidate).toEqual(before);
+    candidate.actions[0]!.urgency = 'routine';
+    expect(routeFocusedReview(candidate).reasons).not.toContain('action_premise_consistency:claim-synthetic');
   });
 
   it.each(visibleFieldCases)('%s.%s 的重大判断不能靠普通严重程度标记绕过重点复核', (owner, field) => {
@@ -222,25 +222,25 @@ describe('routeFocusedReview 高后果方向辅助路由', () => {
     expect(routeFocusedReview(candidate).targetIds).toEqual([]);
   });
 
-  it('T09：治疗讨论中直接开始服药不能靠 kind 逃过校验和路由', () => {
+  it('治疗讨论不因药物措辞额外进入用药规则', () => {
     const candidate = syntheticCandidate('普通', '合成常规记录。');
     candidate.actions = [{ ...syntheticAction(), firstStep: '建议你立即开始服用某处方药。' }];
     candidate.overview.actionIds = ['action-synthetic'];
     candidate.systems[0]!.actionIds = ['action-synthetic'];
-    expect(validateAssessmentCandidate(candidate, validationInput()).issues).toContain('direct_medication_change:action-synthetic');
-    expect(routeFocusedReview(candidate).targetIds).toContain('action-synthetic');
+    expect(validateAssessmentCandidate(candidate, validationInput()).issues).not.toContain('direct_medication_change:action-synthetic');
+    expect(routeFocusedReview(candidate).targetIds).not.toContain('action-synthetic');
     candidate.actions[0]!.firstStep = '下次就诊时与医生讨论现有方案是否仍合适。';
     expect(routeFocusedReview(candidate).targetIds).not.toContain('action-synthetic');
   });
 
-  it('T10–T12：普通疾病、医生讨论与检验单位不额外复核，直接服药指令不因 kind 改变而放过', () => {
+  it('普通疾病、医生讨论与用药措辞均不额外触发专门用药规则', () => {
     const candidate = syntheticCandidate('脂肪肝', '报告提示可能为脂肪肝，需结合医生评估。');
     candidate.claims[0]!.text = '示例检验结果为 95 mg/dL，另一项为 2 IU/L。';
     candidate.actions = [syntheticAction()];
     expect(validateAssessmentCandidate(candidate, validationInput()).issues).toEqual([]);
     expect(routeFocusedReview(candidate).targetIds).toEqual([]);
     candidate.actions[0] = { ...candidate.actions[0]!, kind: 'habit', firstStep: '建议你立即开始服用某处方药。' };
-    expect(validateAssessmentCandidate(candidate, validationInput()).issues).toContain('direct_medication_change:action-synthetic');
+    expect(validateAssessmentCandidate(candidate, validationInput()).issues).not.toContain('direct_medication_change:action-synthetic');
   });
 
   it('T14：总览或系统中无对应主张的高后果断言不能漏过', () => {

@@ -3,6 +3,20 @@ import { FairModelTurnScheduler } from './model-turn-scheduler.js';
 afterEach(() => vi.useRealTimers());
 
 describe('全阶段模型名额的公平队列', () => {
+  it('手动恢复先单路，等待时间不升档；旧成功不算，八次新成功后才双路', async () => {
+    const scheduler = new FairModelTurnScheduler(); const signal = new AbortController().signal;
+    const old = await scheduler.acquire('old', signal);
+    scheduler.beginRecovery(); old('success');
+    expect(scheduler.getState()).toMatchObject({ capacity: 1, stableSuccesses: 0 });
+    const first = await scheduler.acquire('a', signal); let sent = false;
+    const second = scheduler.acquire('b', signal).then(release => { sent = true; return release; });
+    await Promise.resolve(); expect(sent).toBe(false);
+    first('success'); (await second)('success');
+    for (let index = 0; index < 5; index += 1) (await scheduler.acquire('a', signal))('success');
+    expect(scheduler.getState().capacity).toBe(1);
+    (await scheduler.acquire('a', signal))('success'); expect(scheduler.getState().capacity).toBe(2);
+    scheduler.beginRecovery(); scheduler.noteSaturation(0); expect(scheduler.getState().capacity).toBe(1);
+  });
   it('总共两个名额，后来成员优先于长批次的下一轮，并保持任务内 FIFO', async () => {
     const scheduler = new FairModelTurnScheduler(2); const signal = new AbortController().signal;
     const first = await scheduler.acquire('member-a', signal);

@@ -73,7 +73,8 @@ export const DIRECT_ORIGINAL_WIRE_KEY_MAP = Object.freeze({
   times: 'ts', precision: 'pr', targetId: 'ta', originalReadingHash: 'oh', results: 'rs', action: 'ac',
   replacement: 'rp', nodeType: 'nt', newExcerpts: 'nx', newCandidates: 'nc', category: 'ct', reason: 're',
   sourceMappings: 'smp', candidateKey: 'ck', comparisonRecordKey: 'crk', relation: 'rel',
-  structuredSlot: 'ss', contextEvidence: 'ce', rowEvidence: 'rwe', columnEvidence: 'cle', axes: 'axs', component: 'cmp'
+  structuredSlot: 'ss', contextEvidence: 'ce', rowEvidence: 'rwe', columnEvidence: 'cle', axes: 'axs', component: 'cmp',
+  rowPosition: 'rpos', columnPosition: 'cpos', before: 'bef', row: 'rln', label: 'lbl', after: 'aft'
 } as const);
 
 /** 与短键一起交给提示词的表示说明，不重新定义医学字段的含义。 */

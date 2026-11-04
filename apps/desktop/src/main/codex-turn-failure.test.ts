@@ -6,6 +6,17 @@ function failure(error: unknown, status = 'failed') {
 }
 
 describe('CodexTurnFailure', () => {
+  it.each(['message', 'additionalDetails'])('明确输出上限从%s识别，不误报连接且不持久化私人诊断', field => {
+    const result = failure({ codexErrorInfo: 'responseStreamDisconnected', message: 'Reconnecting... 1/5',
+      [field]: 'stream disconnected before completion: Incomplete response returned, reason: max_output_tokens; 私人正文' });
+    expect(result.details).toMatchObject({ code: 'CODEX_OUTPUT_LIMIT_EXCEEDED', serviceCode: 'max_output_tokens', modelBusy: false });
+    expect(JSON.stringify(result)).not.toContain('私人正文');
+    expect(failure({ message: 'User mentioned max_output_tokens' }).details.code).toBe('CODEX_TURN_FAILED');
+    expect(failure({ httpStatusCode: 401, [field]: 'Incomplete response returned, reason: max_output_tokens' }).details.code)
+      .toBe('CODEX_TURN_FAILED');
+    expect(failure({ httpStatusCode: 429, [field]: 'Incomplete response returned, reason: max_output_tokens' }).details.code)
+      .toBe('CODEX_REQUEST_LIMITED_UNKNOWN');
+  });
   it.each(['CODEX_START_STATE_UNKNOWN', 'RUNTIME_RECOVERY_INPUT_CHANGED', 'CODEX_START_RECOVERY_EXHAUSTED',
     'CODEX_RPC_TIMEOUT:thread/start', 'CODEX_RPC_TIMEOUT:turn/start'])('启动恢复原因 %s 不误报为模型繁忙，也不显示原始诊断', (code) => {
     const details = getCodexTurnFailureDetails(new Error(code));

@@ -15,6 +15,8 @@ export interface DirectOriginalSourceRefinementTarget {
 }
 
 export interface DirectOriginalSourceRefinementReview {
+  /** 绑定实际完整原页复核策略，旧局部回执不能自动升级权限。 */
+  reviewPolicy?: 'model_semantics_v1' | undefined;
   sourceObjectId: string;
   originalSha256: string;
   factRevision: number;
@@ -53,6 +55,7 @@ export type DirectOriginalSourceRefinementContext = Omit<DirectOriginalSourceRef
 /** 签名绑定应用实际点名的旧版本和本轮目标，不让模型回执自己扩大权限。 */
 export function directOriginalSourceRefinementReviewSignature(context: DirectOriginalSourceRefinementContext): string {
   return stableHash({ version: DIRECT_ORIGINAL_SOURCE_REFINEMENT_VERSION,
+    ...(context.reviewPolicy ? { reviewPolicy: context.reviewPolicy } : {}),
     sourceObjectId: context.sourceObjectId, originalSha256: context.originalSha256, factRevision: context.factRevision,
     firstReading: context.firstReading, targets: context.targets,
     allowedPageSourceSpanIds: context.allowedPageSourceSpanIds, refinementTargets: context.refinementTargets });

@@ -36,6 +36,7 @@ import type { ProcessingRebuildReceipt } from '@contracts';
 import type { ActionItem, AiModelOption, AiPreferences, AiReasoningEffort, BodySystemSummaryV2, CreateActionItemInput, CreateManualNoteInput, DashboardSnapshot, DeletedDocumentSummary, DiagnosticBundle, DisplayPreferences, ExportMemberSummaryInput, ImportFilesReceipt, InboxBindingSummary, InboxItem, JobSummary, ManualNote, MemberOverviewV2, Person, PersonSummary, ResolveReviewInput, ReviewIssue, UpdatePersonDisplayInput } from '@contracts';
 import { createDemoSnapshot } from '../../../../../packages/test-fixtures/src/index.js';
 import { StatusBadge, type Tone } from './components/StatusBadge.js';
+import { scrollToReadingSection } from './components/reading-navigation.js';
 import { TrendChart } from './components/TrendChart.js';
 import { MemberProfileV2 } from './features/member/MemberProfileV2.js';
 import { ReportUploadPanel } from './ReportUploadPanel.js';
@@ -248,6 +249,7 @@ function PersonCard({ person, selected, onClick }: { person: PersonSummary; sele
     return () => { active = false; };
   }, [readingRequest]);
   const hasSummary = summary.length > 0 && summary !== headline;
+  const canExpandSummary = hasSummary && summary.length > 320;
   return (
     <article className={selected ? 'person-card is-selected' : 'person-card'}>
       <button className="person-card__entry" onClick={onClick} aria-label={`${person.displayName}，查看健康解读`}>
@@ -258,16 +260,18 @@ function PersonCard({ person, selected, onClick }: { person: PersonSummary; sele
         </span>
         <span className="person-card__health"><span className="eyebrow">整体健康情况</span><strong>{headline || '可查看已有报告结果。'}</strong></span>
       </button>
-      {hasSummary && !expanded && person.acceptedFactCount > 0 && priorityReading?.request === readingRequest
+      {canExpandSummary && !expanded && person.acceptedFactCount > 0 && priorityReading?.request === readingRequest
         && <ReadingPriorityPreview issues={priorityReading.issues} onOpenOverview={onClick} />}
-      {hasSummary && expanded && <p className="person-card__summary">{summary}</p>}
-      {hasSummary && <button className="person-card__expand" aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>{expanded ? '收起完整整体情况' : '展开完整整体情况'} <ChevronDown size={16} /></button>}
+      {hasSummary && (expanded || !canExpandSummary) && <p className="person-card__summary">{summary}</p>}
+      {canExpandSummary && <button className="person-card__expand" aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>{expanded ? '收起完整整体情况' : '展开完整整体情况'} <ChevronDown size={16} /></button>}
       {person.acceptedFactCount > 0 && systemReading?.request === readingRequest && <ReadingHealthMap systems={systemReading.systems} compact />}
+      <div className="person-card__footer">
       {person.lastDocumentDate && <small className="person-card__date">最近检查：{person.lastDocumentDate}</small>}
       {person.derivedStatus === 'stale' && <small className="person-card__date">{person.assessmentRefreshStatus === 'optional_rules'
         ? '已发布解读基于此前规则，仍对应当前资料；可选择按新规则更新。'
         : person.assessmentSummary !== null ? '此前已发布解读，需结合当前资料更新。' : '此前的健康解读，可更新后继续安排下一步。'}</small>}
       <button className="person-card__cta" onClick={onClick}>查看健康解读 <ArrowRight size={16} /></button>
+      </div>
     </article>
   );
 }
@@ -599,7 +603,14 @@ function InboxPage({ snapshot, selectedPersonId, onImport, onDropFiles, onAssign
 
 function InboxRow({ item, reviews, selected, onToggle, onOpen }: { item: InboxItem; reviews: ReviewIssue[]; selected: boolean; onToggle(): void; onOpen(): void }) {
   const status = reportProcessingPresentation(item, reviews);
-  return <div className="inbox-table__row inbox-table__row--selectable"><label className="select-cell"><input aria-label={`选中 ${item.displayName}`} type="checkbox" checked={selected} onChange={onToggle} /></label><span className="file-cell"><span className="file-icon"><FileText size={19} /></span><span><strong>{item.displayName}</strong><small>{item.format} · {item.sourceLabel}</small></span></span><span>{item.personLabel ?? <span className="attention-text">待归属</span>}</span><span>{formatDateTime(item.discoveredAt)}</span><span><StatusBadge tone={status.tone}>{status.label}</StatusBadge>{status.issue && <small className="row-note" style={item.status === 'needs_review' ? { fontSize: 16, color: 'var(--warm-600)' } : undefined}>{status.issue}</small>}</span><button className="icon-button" aria-label={`查看 ${item.displayName} 的来源`} onClick={onOpen}><FileText size={18} /></button></div>;
+  return <div className="inbox-table__row inbox-table__row--selectable">
+    <label className="select-cell"><input aria-label={`选中 ${item.displayName}`} type="checkbox" checked={selected} onChange={onToggle} /></label>
+    <span className="file-cell"><span className="file-icon"><FileText size={19} aria-hidden="true" /></span><span><strong>{item.displayName}</strong><small>{item.format} · {item.sourceLabel}</small></span></span>
+    <span className="inbox-person"><span className="inbox-cell-label">成员</span>{item.personLabel ?? <span className="attention-text">待归属</span>}</span>
+    <span className="inbox-date"><span className="inbox-cell-label">发现时间</span>{formatDateTime(item.discoveredAt)}</span>
+    <span className="inbox-status"><StatusBadge tone={status.tone}>{status.label}</StatusBadge>{status.issue && <small className="row-note">{status.issue}</small>}</span>
+    <button className="icon-button inbox-source" aria-label={`查看 ${item.displayName} 的来源`} onClick={onOpen}><FileText size={18} aria-hidden="true" /></button>
+  </div>;
 }
 
 function JobAssessmentOutcome({ job }: { job: JobSummary }) {
@@ -637,9 +648,10 @@ function ProcessingPage({ snapshot, resultLimitations, onOpenLimitationEvidence,
   const historyJobs = snapshot.jobs.filter((job) => !isCurrentJob(job));
   const renderJob = (job: JobSummary, compact = false) => {
     const presentation = jobProcessingPresentation(job);
+    const progress = job.totalUnits > 0 ? Math.min(100, Math.max(0, Math.round(job.completedUnits / job.totalUnits * 100))) : null;
     return <article className={`panel job-card${compact ? ' job-card--history' : ''}`} key={job.id}>
     <div className="job-card__top"><span className={`job-icon job-icon--${job.status}`}>{job.status === 'running' ? <LoaderCircle className="spin" size={21} /> : presentation.tone === 'success' ? <Check size={21} /> : <Clock3 size={21} />}</span><div><strong>{job.batchLabel}</strong><small>{job.personLabel ?? '待归属资料'} · {job.statusText}</small></div><StatusBadge tone={presentation.tone}>{presentation.label}</StatusBadge></div>
-    {!compact && <div className="progress-row"><div><i style={{ width: `${Math.round(job.completedUnits / job.totalUnits * 100)}%` }} /></div><span>{job.completedUnits}/{job.totalUnits}</span></div>}
+    {!compact && <div className="progress-row"><div role="progressbar" aria-label={`${job.batchLabel}进度`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress ?? undefined} aria-valuetext={progress === null ? '正在准备资料' : `已处理 ${job.completedUnits}，共 ${job.totalUnits}`}><i style={{ width: `${progress ?? 0}%` }} /></div><span>{progress === null ? '正在准备' : `已处理 ${job.completedUnits} / ${job.totalUnits}`}</span></div>}
     <JobAssessmentOutcome job={job} />
     <div className="job-card__footer"><span>最近更新：{formatDateTime(job.updatedAt)}</span><div>{job.canCancel && <button className="text-button" onClick={() => onCancel(job)}>停止</button>}{job.canRetry && job.status !== 'completed_with_issues' && <button className="text-button" onClick={() => onRetry(job)}><RefreshCw size={15} /> 重试</button>}<button className="text-button" onClick={() => onDetails(job)}>查看详情 <ChevronRight size={15} /></button></div></div>
   </article>;
@@ -700,6 +712,17 @@ function JobDetailDialog({ job, onClose }: { job: JobSummary; onClose(): void })
 function CancelJobDialog({ job, onClose, onConfirm }: { job: JobSummary; onClose(): void; onConfirm(): Promise<boolean> }) {
   const [busy, setBusy] = useState(false);
   return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="member-dialog" role="dialog" aria-modal="true" aria-labelledby="cancel-job-title"><header><div><span className="eyebrow">停止任务</span><h2 id="cancel-job-title">停止这项处理？</h2></div><button className="icon-button" onClick={onClose} aria-label="关闭停止任务确认"><X size={19} /></button></header><p>将停止本应用当前的处理。已保存的报告结果会保留，未完成的健康解读不会发布。</p><div className="info-callout compact"><ShieldCheck size={18} /><div><strong>{job.personLabel ?? '当前资料'} · 已完成 {job.completedUnits}/{job.totalUnits}</strong><p>只停止这项资料处理，你仍可查看已有健康档案。</p></div></div><div className="dialog-actions"><button className="secondary-button" onClick={onClose}>继续处理</button><button className="primary-button" disabled={busy} onClick={async () => { setBusy(true); try { if (await onConfirm()) onClose(); } finally { setBusy(false); } }}>{busy ? <LoaderCircle size={18} className="spin" /> : <Pause size={18} />} 确认停止</button></div></section></div>;
+}
+
+function RecoverJobDialog({ job, onClose, onConfirm }: { job: JobSummary; onClose(): void; onConfirm(): Promise<boolean> }) {
+  const [busy, setBusy] = useState(false);
+  return <div className="modal-backdrop" role="presentation"><section className="member-dialog" role="dialog" aria-modal="true" aria-labelledby="recover-job-title">
+    <header><div><span className="eyebrow">从保存进度继续</span><h2 id="recover-job-title">继续这项未完成处理？</h2></div><button className="icon-button" onClick={onClose} disabled={busy} aria-label="关闭恢复确认"><X size={19} /></button></header>
+    <p>{job.personLabel ?? '当前成员'} 已完成 {job.completedUnits}/{job.totalUnits} 份。已完成的报告和完整回包会继续使用。</p>
+    <div className="info-callout compact"><CircleHelp size={18} /><div><strong>有 {job.recoveryConfirmation?.requestCount ?? 0} 个请求的最终状态尚未核实</strong><p>应用会先查询原请求；如果仍取不到回应，只重发未完成的步骤。这可能重复一次未取得回包的请求，不会重复保存已完成结果。</p></div></div>
+    <p className="muted-copy">沿用原成员、资料和发送授权，降低发送速度继续；不会清空档案。</p>
+    <div className="dialog-actions"><button className="secondary-button" onClick={onClose} disabled={busy}>暂不恢复</button><button className="primary-button" disabled={busy} onClick={async () => { setBusy(true); try { if (await onConfirm()) onClose(); } finally { setBusy(false); } }}>{busy ? <LoaderCircle size={18} className="spin" /> : <RefreshCw size={18} />} 确认从断点继续</button></div>
+  </section></div>;
 }
 
 const actionStatusOptions: Array<{ value: ActionItem['status']; label: string }> = [
@@ -826,18 +849,32 @@ function SettingsPage({ snapshot, desktopBehavior, displayPreferences, aiPrefere
     : snapshot.account.status === 'connecting' ? '请在官方浏览器页面完成登录'
       : snapshot.account.displayLabel ?? '尚未连接 Codex';
   const accountAction = snapshot.account.status === 'connected' ? '刷新状态' : snapshot.account.status === 'connecting' ? '等待完成' : '连接账户';
-  const settings = [
-    { icon: Sparkles, title: '账户与 AI', text: accountText, action: accountAction },
-    { icon: Activity, title: '分析报告模型', text: `${modelPreferenceLabel(aiPreferences)} · 新分析生效`, action: '更改' },
-    { icon: FolderHeart, title: '报告收件箱', text: snapshot.workspaceMode === 'personal' ? '只监控你明确授权的本机目录' : '个人工作区建立后可指定目录', action: '管理目录' },
-    { icon: CalendarClock, title: '自动处理', text: snapshot.scheduleEnabled ? `每天 ${snapshot.scheduleLocalTime}（${snapshot.scheduleTimeZone}）· 下次 ${formatDateTime(snapshot.nextScheduledRun)}` : '尚未启用；不会自动发送资料', action: '调整时间' },
-    { icon: Bell, title: '桌面行为', text: `${desktopBehavior.stayInTray === null ? '关闭窗口时询问是否驻留' : desktopBehavior.stayInTray ? '关闭后驻留后台' : '关闭窗口即退出'} · 处理通知：${desktopBehavior.notificationsEnabled ? '开启' : '关闭'}`, action: '更改' },
-    { icon: Settings, title: '显示', text: `${displayPreferences.fontScale === 'large' ? '大字号' : '标准字号'} · ${displayPreferences.reduceMotion ? '减少动画' : '标准动画'} · ${displayPreferences.dateStyle === 'numeric' ? '数字日期' : '中文日期'}`, action: '更改' },
-    { icon: ShieldCheck, title: '数据与隐私', text: '资料保存在本机，不上传给应用开发者', action: '查看详情' },
-    { icon: Archive, title: '备份与恢复', text: recoveryStatus.pointCount > 0 ? `${recoveryStatus.pointCount} 个本机恢复点 · ${formatBytes(recoveryStatus.totalBytes)} · 最近 ${formatDateTime(recoveryStatus.latestAt)}` : '尚无自动备份；保存首份健康资料前会自动创建', action: '创建加密备份' },
-    { icon: CircleHelp, title: '关于与诊断', text: '版本、运行时、依赖许可与已知限制', action: '查看' }
+  const groups = [
+    { id: 'reading', title: '阅读与提醒', description: '把字号、动画和桌面提醒调到适合自己的状态。', items: [
+      { icon: Settings, title: '显示', text: `${displayPreferences.fontScale === 'large' ? '大字号' : '标准字号'} · ${displayPreferences.reduceMotion ? '减少动画' : '标准动画'} · ${displayPreferences.dateStyle === 'numeric' ? '数字日期' : '中文日期'}`, action: '更改', onClick: onDisplay },
+      { icon: Bell, title: '桌面行为', text: `${desktopBehavior.stayInTray === null ? '关闭窗口时询问是否驻留' : desktopBehavior.stayInTray ? '关闭后驻留后台' : '关闭窗口即退出'} · 处理通知：${desktopBehavior.notificationsEnabled ? '开启' : '关闭'}`, action: '更改', onClick: onDesktop }
+    ] },
+    { id: 'data', title: '资料与隐私', description: '管理报告从哪里来、何时整理，以及备份如何保存。', items: [
+      { icon: FolderHeart, title: '报告收件箱', text: snapshot.workspaceMode === 'personal' ? '只监控你明确授权的本机目录' : '个人工作区建立后可指定目录', action: '管理目录', onClick: onDirectories },
+      { icon: CalendarClock, title: '自动处理', text: snapshot.scheduleEnabled ? `每天 ${snapshot.scheduleLocalTime}（${snapshot.scheduleTimeZone}）· 下次 ${formatDateTime(snapshot.nextScheduledRun)}` : '尚未启用；不会自动发送资料', action: '调整时间', onClick: onSchedule },
+      { icon: ShieldCheck, title: '数据与隐私', text: '资料保存在本机，不上传给应用开发者', action: '查看详情', onClick: onPrivacy },
+      { icon: Archive, title: '备份与恢复', text: recoveryStatus.pointCount > 0 ? `${recoveryStatus.pointCount} 个本机恢复点 · ${formatBytes(recoveryStatus.totalBytes)} · 最近 ${formatDateTime(recoveryStatus.latestAt)}` : '尚无自动备份；保存首份健康资料前会自动创建', action: '创建加密备份', onClick: onBackup }
+    ] },
+    { id: 'account', title: '账户与应用', description: '查看连接状态、分析偏好和应用信息。', items: [
+      { icon: Sparkles, title: '账户与 AI', text: accountText, action: accountAction, onClick: onAccount },
+      { icon: Activity, title: '分析报告模型', text: `${modelPreferenceLabel(aiPreferences)} · 新分析生效`, action: '更改', onClick: onAi },
+      { icon: CircleHelp, title: '关于与诊断', text: '版本、运行时、依赖许可与已知限制', action: '查看', onClick: onAbout }
+    ] }
   ];
-  return <div className="page-stack"><section className="page-title-row"><div><span className="eyebrow">设置</span><h1>应用与隐私设置</h1><p>退出 Codex 不会删除健康档案；更换账户或扩大目录范围需要重新确认。</p></div></section><section className="panel settings-list">{settings.map(({ icon: Icon, title, text, action }) => <button key={title} onClick={title === '账户与 AI' ? onAccount : title === '分析报告模型' ? onAi : title === '报告收件箱' ? onDirectories : title === '自动处理' ? onSchedule : title === '桌面行为' ? onDesktop : title === '显示' ? onDisplay : title === '数据与隐私' ? onPrivacy : title === '备份与恢复' ? onBackup : onAbout}><span className="settings-icon"><Icon size={20} /></span><span><strong>{title}</strong><small>{text}</small></span><span className="settings-action">{action}<ChevronRight size={16} /></span></button>)}</section><section className="panel boundary-card"><div><ShieldCheck size={24} /><span><h3>资料与健康解读</h3><p>资料保存在这台电脑。授权 AI 整理时，必要内容会通过你的 Codex 账户发送给 OpenAI；健康解读不能代替医生面诊。</p></span></div><button className="secondary-button" onClick={onPrivacy}>查看数据处理说明</button></section></div>;
+  return <div className="page-stack settings-page">
+    <section className="page-title-row"><div><span className="eyebrow">设置</span><h1>应用与隐私设置</h1><p>退出 Codex 不会删除健康档案；更换账户或扩大目录范围需要重新确认。</p></div></section>
+    <nav className="settings-jump-links" aria-label="设置分类">{groups.map((group) => <button key={group.id} onClick={() => scrollToReadingSection(`settings-${group.id}`)}>{group.title}</button>)}</nav>
+    {groups.map((group) => <section className="section-block settings-group" id={`settings-${group.id}`} tabIndex={-1} aria-labelledby={`settings-${group.id}-title`} key={group.id}>
+      <div className="section-heading"><div><h2 id={`settings-${group.id}-title`}>{group.title}</h2><p>{group.description}</p></div></div>
+      <div className="panel settings-list">{group.items.map(({ icon: Icon, title, text, action, onClick }) => <button key={title} onClick={onClick}><span className="settings-icon"><Icon size={20} aria-hidden="true" /></span><span><strong>{title}</strong><small>{text}</small></span><span className="settings-action">{action}<ChevronRight size={16} aria-hidden="true" /></span></button>)}</div>
+    </section>)}
+    <section className="panel boundary-card"><div><ShieldCheck size={24} /><span><h3>资料与健康解读</h3><p>资料保存在这台电脑。授权 AI 整理时，必要内容会通过你的 Codex 账户发送给 OpenAI；健康解读不能代替医生面诊。</p></span></div><button className="secondary-button" onClick={onPrivacy}>查看数据处理说明</button></section>
+  </div>;
 }
 
 function AiPreferencesDialog({ preferences, onClose, onSave }: { preferences: AiPreferences; onClose(): void; onSave(input: AiPreferences): Promise<boolean> }) {
@@ -1845,7 +1882,7 @@ type ProcessConsentDialogProps = {
   documentIds: string[] | null;
   assessmentPersonId?: string;
   onClose(): void;
-  onConfirm(documentIds?: string[], assessmentPersonId?: string, expectedAssessmentDataRevision?: string, readingScope?: 'unresolved_pages'): Promise<ProcessConsentResult>;
+  onConfirm(documentIds?: string[], assessmentPersonId?: string, expectedAssessmentDataRevision?: string, readingScope?: 'unresolved_pages', supplementPages?: Array<{ documentId: string; pageNumbers: number[] }>): Promise<ProcessConsentResult>;
   onLogin(): void;
 };
 
@@ -1936,6 +1973,7 @@ function AssessmentProcessConsentDialog({ snapshot, personId, conflictingScope, 
 
 function DocumentProcessConsentDialog({ snapshot, documentIds, onClose, onConfirm, onLogin }: ProcessConsentDialogProps) {
   const [supplementOnly, setSupplementOnly] = useState(false);
+  const [supplementPageTexts, setSupplementPageTexts] = useState<Record<string, string>>({});
   // 只捕获这次入口已经明确给出的成员与资料；后续快照变化不能把新资料扩进授权集合。
   const [initialScope] = useState(() => {
     if (documentIds === null) return null;
@@ -1973,11 +2011,17 @@ function DocumentProcessConsentDialog({ snapshot, documentIds, onClose, onConfir
   const unresolvedScope = (initialScope?.unresolvedDocumentCount ?? 0) > 0;
   // 授权绑定实际发送集合，快照中归属或可处理范围变化也会立即使旧勾选失效。
   const supplementAvailable = repairCount > 0 && readyCount === 0 && derivedRefreshCount === 0
-    && repairDocuments.every(document => (document.acceptedFactCount ?? 0) > 0
-      && snapshot.reviews.some(review => review.documentId === document.id && review.readingAudit
+    && repairDocuments.every(document => snapshot.reviews.some(review => review.documentId === document.id && review.readingAudit
         && review.resolutionStatus === 'open'));
   const scopedSupplement = supplementAvailable && supplementOnly;
-  const scopeSignature = JSON.stringify({ selectedScope, scopedSupplement,
+  const requestedPageTexts = scopedSupplement ? (selectedScope ?? []).map(documentId =>
+    ({ documentId, text: supplementPageTexts[documentId]?.trim() ?? '' })).filter(item => item.text) : [];
+  const invalidPages = requestedPageTexts.some(item => !/^\d+(?:\s*[,，]\s*\d+)*$/u.test(item.text)
+    || item.text.split(/[,，]/u).some(value => Number(value) < 1 || Number(value) > 1500)
+    || new Set(item.text.split(/[,，]/u).map(Number)).size !== item.text.split(/[,，]/u).length);
+  const supplementPages = requestedPageTexts.map(item => ({ documentId: item.documentId,
+    pageNumbers: item.text.split(/[,，]/u).map(Number) }));
+  const scopeSignature = JSON.stringify({ selectedScope, scopedSupplement, requestedPageTexts,
     ready: readyDocuments.map((document) => [document.id, document.personId]).sort(([left], [right]) => left!.localeCompare(right!)),
     repairs: repairDocuments.map((document) => [document.id, document.personId, document.displayName,
       snapshot.persons.find((person) => person.id === document.personId)?.dataRevision,
@@ -2023,19 +2067,32 @@ function DocumentProcessConsentDialog({ snapshot, documentIds, onClose, onConfir
           <input type="checkbox" checked={supplementOnly} disabled={busy} onChange={event => { setSupplementOnly(event.target.checked); setConfirmedScope(null); }} />
           只补读问题页（保留其他页结果）
         </label>}
+        {scopedSupplement && <div className="rebuild-boundary">
+          <p>可指定本次补读的原件页码，以逗号分隔；留空表示全部问题页。页码须属于已有待核范围。</p>
+          {repairDocuments.filter(document => selectedScope?.includes(document.id)).map(document => <label key={document.id} className="form-field">
+            <span>{document.displayName} · 补读页码</span>
+            <input type="text" inputMode="text" aria-label={`补读页码：${document.displayName}`} disabled={busy}
+              style={{ minHeight: 44, fontSize: 16 }} placeholder="例如：1, 3"
+              value={supplementPageTexts[document.id] ?? ''} onChange={event => {
+                setSupplementPageTexts(current => ({ ...current, [document.id]: event.target.value }));
+                setConfirmedScope(null);
+              }} />
+          </label>)}
+          {invalidPages && <p role="alert">请填写不重复的正整数页码，以逗号分隔。</p>}
+        </div>}
         {repairCount > 0 ? <p style={{ fontSize: 16 }}>将重新核对 {repairCount} 份有待核实内容或日期对应的报告。{scopedSupplement ? '应用只发送现有问题引用所对应的完整原页；无法确定问题页时会停止，不会自动改成整份重读。' : '应用会重读整份报告；'}原始报告的必要内容可能再次发送给 <strong>OpenAI/Codex</strong>。已有报告结果会保留，确认清楚的新内容会补充到档案。成员综合会复用<strong>该成员已有的相关检查结果和必要的本人补充</strong>，原始资料仍保存在本机。</p> : <p style={{ fontSize: 16 }}>{readyCount > 0 ? `将处理 ${readyCount} 份${documentIds ? '选中的' : ''}已归属新资料` : '本次不处理新资料'}{derivedRefreshCount > 0 ? `，并为 ${refreshPersons.map((person) => person.displayName).join('、')}刷新综合说明` : ''}。{readyCount === 0 ? '已完成的报告不会重新上传或提取；' : '新资料会先提取；'}成员综合会复用<strong>该成员已有的相关检查结果和必要的本人补充</strong>。这些必要内容会发送给 <strong>OpenAI/Codex</strong>，原始资料仍保存在本机。</p>}
         <p style={{ fontSize: 16 }}>综合分析可能联网搜索。健康信息可能被误带入搜索查询，应用目前无法在发送前阻止；授权前请确认你接受这项风险。</p>
         <div className="consent-facts" style={{ fontSize: 16 }}><span><ShieldCheck size={17} /> 不发送未归属资料或本次范围外的成员资料</span><span><FileCheck2 size={17} /> 历史检查结果只使用上述成员的资料</span><span><FileCheck2 size={17} /> 报告结果与健康解读分别保存</span><span><Sparkles size={17} /> 使用当前 Codex 账户额度，额度规则可能变化</span></div>
-        <label className="check-label" style={{ fontSize: 16 }}><input type="checkbox" checked={confirmed} disabled={busy || processingCount === 0 || unresolvedScope}
+        <label className="check-label" style={{ fontSize: 16 }}><input type="checkbox" checked={confirmed} disabled={busy || processingCount === 0 || unresolvedScope || invalidPages}
           onChange={(event) => setConfirmedScope(event.target.checked ? scopeSignature : null)} /> 我确认本次接收方、用途和资料范围</label>
         {!connected && <div className="info-callout compact"><ShieldCheck size={18} /><div><strong>Codex 尚未连接</strong><p>先完成官方登录，才会建立本次处理授权和任务。</p></div></div>}
         <div className="dialog-actions">
           <button className="secondary-button" disabled={busy} onClick={onClose}>取消</button>
-          {!connected ? <button className="primary-button" onClick={onLogin}>连接 Codex</button> : <button className="primary-button" disabled={!confirmed || busy || processingCount === 0 || unresolvedScope} onClick={async () => {
-            if (submissionPending.current || !confirmed || processingCount === 0 || selectedScope?.length === 0 || unresolvedScope) return;
+          {!connected ? <button className="primary-button" onClick={onLogin}>连接 Codex</button> : <button className="primary-button" disabled={!confirmed || busy || processingCount === 0 || unresolvedScope || invalidPages} onClick={async () => {
+            if (submissionPending.current || !confirmed || processingCount === 0 || selectedScope?.length === 0 || unresolvedScope || invalidPages) return;
             submissionPending.current = true;
             setBusy(true);
-            try { if (await (scopedSupplement ? onConfirm(selectedScope ?? undefined, undefined, undefined, 'unresolved_pages')
+            try { if (await (scopedSupplement ? onConfirm(selectedScope ?? undefined, undefined, undefined, 'unresolved_pages', supplementPages.length ? supplementPages : undefined)
               : onConfirm(selectedScope ?? undefined)) === true) onClose(); }
             finally { submissionPending.current = false; setBusy(false); }
           }}>{busy ? <LoaderCircle size={18} className="spin" /> : <Play size={18} />} 授权并开始</button>}
@@ -2068,6 +2125,7 @@ export default function App() {
   const processConsentOpen = processRequest !== null;
   const [scheduleDialogOpen, setScheduleDialogOpen] = useState(false);
   const [cancelJob, setCancelJob] = useState<JobSummary | null>(null);
+  const [retryJob, setRetryJob] = useState<JobSummary | null>(null);
   const [backupDialogOpen, setBackupDialogOpen] = useState(false);
   const [processingRebuildDialogOpen, setProcessingRebuildDialogOpen] = useState(false);
   const [reviewDialog, setReviewDialog] = useState<ReviewIssue | null>(null);
@@ -2155,6 +2213,7 @@ export default function App() {
         setAboutDialogOpen(false);
         setReviewDialog(null);
         setCancelJob(null);
+        setRetryJob(null);
         setJobDetailSelection(null);
         return;
       }
@@ -2373,7 +2432,7 @@ export default function App() {
     setProcessRequest((current) => current ?? { kind: 'assessment', personId });
   }
 
-  async function handleProcessNow(documentIds?: string[], assessmentPersonId?: string, expectedAssessmentDataRevision?: string, readingScope?: 'unresolved_pages'): Promise<ProcessConsentResult> {
+  async function handleProcessNow(documentIds?: string[], assessmentPersonId?: string, expectedAssessmentDataRevision?: string, readingScope?: 'unresolved_pages', supplementPages?: Array<{ documentId: string; pageNumbers: number[] }>): Promise<ProcessConsentResult> {
     if (!window.healthDesktop) { setToast('演示模式不会发送资料。'); return false; }
     const assessmentOnly = assessmentPersonId !== undefined;
     if (assessmentOnly && (documentIds !== undefined || !assessmentPersonId || /\s/u.test(assessmentPersonId) || snapshot.workspaceMode !== 'personal'
@@ -2397,7 +2456,7 @@ export default function App() {
     let result;
     try {
       result = await window.healthDesktop.processNow({ consentVersion: 1, confirmedDataRecipient: 'OpenAI/Codex',
-        ...(assessmentOnly ? { assessmentPersonId, expectedAssessmentDataRevision } : { documentIds, ...(readingScope ? { readingScope } : {}) }) });
+        ...(assessmentOnly ? { assessmentPersonId, expectedAssessmentDataRevision } : { documentIds, ...(readingScope ? { readingScope, ...(supplementPages?.length ? { supplementPages } : {}) } : {}) }) });
     } catch {
       setToast('暂时无法建立处理批次，请稍后重试。'); return false;
     }
@@ -2776,15 +2835,19 @@ export default function App() {
     return true;
   }
 
-  async function handleRetryJob(job: JobSummary): Promise<void> {
-    if (!window.healthDesktop) return;
-    const result = await window.healthDesktop.retryJob(job.id);
+  async function handleRetryJob(job: JobSummary, confirmed = false): Promise<boolean> {
+    if (!window.healthDesktop) return false;
+    if (job.recoveryConfirmation && !confirmed) { setRetryJob(job); return false; }
+    const result = confirmed && job.recoveryConfirmation
+      ? await window.healthDesktop.retryJob(job.id, { attemptId: job.recoveryConfirmation.attemptId })
+      : await window.healthDesktop.retryJob(job.id);
     if (!result.ok) {
       setToast('这项任务当前不能重试；请刷新后查看等待原因。');
-      return;
+      return false;
     }
     setSnapshot(await window.healthDesktop.getSnapshot());
     setToast('已按保存进度排队重试；尚未处理的报告会继续处理，已保存的报告结果会保留。');
+    return true;
   }
 
   async function handleToggleQueuePause(): Promise<void> {
@@ -2862,6 +2925,7 @@ export default function App() {
         : processRequest && <ProcessConsentDialog snapshot={snapshot} documentIds={processRequest.kind === 'documents' ? processRequest.documentIds : null} {...(processRequest.kind === 'assessment' ? { assessmentPersonId: processRequest.personId } : {})} onClose={() => setProcessRequest(null)} onConfirm={handleProcessNow} onLogin={() => void handleLogin()} />}
       {scheduleDialogOpen && <ScheduleDialog snapshot={snapshot} onClose={() => setScheduleDialogOpen(false)} onSave={handleScheduleSave} />}
       {cancelJob && <CancelJobDialog job={cancelJob} onClose={() => setCancelJob(null)} onConfirm={handleCancelJob} />}
+      {retryJob && <RecoverJobDialog job={retryJob} onClose={() => setRetryJob(null)} onConfirm={() => handleRetryJob(retryJob, true)} />}
       {backupDialogOpen && <BackupDialog onClose={() => setBackupDialogOpen(false)} onNotice={setToast} onRestored={(next) => { setSnapshot(next); setSelectedPersonId(next.persons[0]?.id ?? ''); setEvidence(null); }} onRebuild={() => { setBackupDialogOpen(false); setProcessingRebuildDialogOpen(true); }} />}
       {processingRebuildDialogOpen && <ProcessingRebuildDialog snapshot={snapshot} onClose={() => setProcessingRebuildDialogOpen(false)} onInspect={() => setPage('processing')} onStarted={(receipt) => {
         setPage('processing');

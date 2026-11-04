@@ -48,14 +48,22 @@ export function prepareFinalAggregateRecovery(final: MemberAssessmentCandidateV3
 /** 只允许最终摘要的文字及引用收窄；来源、叶子内容、状态和必要条件均冻结。 */
 export function finalAggregateReplacementPreserved(recovery: FinalAggregateRecovery,
   replacement: MemberAssessmentCandidateV3, id: string, catalog: readonly MemberEvidenceRef[], referenceDate: string): boolean {
-  if (!recovery.targetIds.includes(id)) return false;
+  return inspectFinalAggregateReplacement(recovery, replacement, id, catalog, referenceDate).preserved;
+}
+
+/** 拒绝发生在本地范围、模型复核还是最终校验必须分别留证，不能统称医学依据不足。 */
+export function inspectFinalAggregateReplacement(recovery: FinalAggregateRecovery,
+  replacement: MemberAssessmentCandidateV3, id: string, catalog: readonly MemberEvidenceRef[], referenceDate: string):
+  { preserved: boolean; reasonCodes: string[] } {
+  const reject = (reason: string) => ({ preserved: false, reasonCodes: [reason] });
+  if (!recovery.targetIds.includes(id)) return reject('aggregate_target_outside_scope');
   const before = [recovery.baseline.overview, ...recovery.baseline.systems].find((node) => node.id === id);
   const after = [replacement.overview, ...replacement.systems].find((node) => node.id === id);
   if (!before || !after || !after.claimIds.length
-    || new Set(after.claimIds).size !== after.claimIds.length || new Set(after.actionIds).size !== after.actionIds.length) return false;
+    || new Set(after.claimIds).size !== after.claimIds.length || new Set(after.actionIds).size !== after.actionIds.length) return reject('aggregate_support_invalid');
   const fixed = (node: Aggregate) => ({ ...node, headline: '', summary: '', claimIds: [], actionIds: [] });
   const frozen = (candidate: MemberAssessmentCandidateV3) => ({ ...candidate, overview: null, systems: [] });
   if (stableHash(fixed(before)) !== stableHash(fixed(after))
-    || stableHash(frozen(recovery.baseline)) !== stableHash(frozen(replacement))) return false;
-  return inspectAssessmentReviewBoundary(recovery.boundaryBaseline, replacement, id, [...catalog], referenceDate).preserved;
+    || stableHash(frozen(recovery.baseline)) !== stableHash(frozen(replacement))) return reject('aggregate_frozen_content_changed');
+  return inspectAssessmentReviewBoundary(recovery.boundaryBaseline, replacement, id, [...catalog], referenceDate);
 }

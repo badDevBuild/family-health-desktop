@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef, useState } from 'react';
 import type { MetricSeriesSummary, TrendPointV2 } from '@contracts';
 import { formatResult } from './metric-presentation.js';
 import { memberText } from './member-content.js';
@@ -9,17 +10,29 @@ const abnormalFlagLabels: Record<TrendPointV2['abnormalFlag'], string> = {
   high: '偏高', low: '偏低', positive: '阳性', negative: '阴性', normal: '正常', unknown: '未标记'
 };
 
-function xFor(point: TrendPointV2, timestamps: number[]): number {
+function xFor(point: TrendPointV2, timestamps: number[], width: number): number {
   if (point.timestamp === null || timestamps.length === 0) return PADDING.left;
   const min = Math.min(...timestamps);
   const max = Math.max(...timestamps);
-  if (min === max) return WIDTH / 2;
-  return PADDING.left + ((point.timestamp - min) / (max - min)) * (WIDTH - PADDING.left - PADDING.right);
+  if (min === max) return width / 2;
+  return PADDING.left + ((point.timestamp - min) / (max - min)) * (width - PADDING.left - PADDING.right);
 }
 
 export function MemberTrendChart({ series }: { series: MetricSeriesSummary }) {
+  const plotRef = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(WIDTH);
   const exact = series.points.filter((point) => point.comparable && point.comparator === 'eq'
     && point.timestamp !== null && point.numericValue !== null);
+  const hasExactPoints = exact.length > 0;
+  useLayoutEffect(() => {
+    const plot = plotRef.current;
+    if (!plot || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry && entry.contentRect.width > 0) setWidth(Math.max(280, Math.round(entry.contentRect.width)));
+    });
+    observer.observe(plot);
+    return () => observer.disconnect();
+  }, [series.id, hasExactPoints]);
   if (exact.length === 0) {
     return <div className="member-trend-empty">这些记录的日期或检测条件不明确，或结果带有“&lt; / &gt;”，暂不能直接比较。完整结果见下方表格。{memberText(series.trendFacts.statement) && <p>{memberText(series.trendFacts.statement)}</p>}</div>;
   }
@@ -55,27 +68,33 @@ export function MemberTrendChart({ series }: { series: MetricSeriesSummary }) {
       : [];
   });
   const ticks = [max, (max + min) / 2, min];
-  const visibleDateLabels = new Set<number>();
-  let lastMonth = '';
+  // 文字按实际横坐标留出间隔；同日或密集检查仍保留全部点与表格记录。
+  const visibleDateLabels = new Set<number>([0]);
+  const lastIndex = exact.length - 1;
+  const lastX = xFor(exact[lastIndex]!, timestamps, width);
+  let lastLabelX = xFor(exact[0]!, timestamps, width);
   exact.forEach((point, index) => {
-    const month = point.time.value?.slice(0, 7) ?? '';
-    if (index === 0 || index === exact.length - 1 || month !== lastMonth) visibleDateLabels.add(index);
-    lastMonth = month;
+    const x = xFor(point, timestamps, width);
+    if (index > 0 && index < lastIndex && x - lastLabelX >= 136 && lastX - x >= 136) {
+      visibleDateLabels.add(index);
+      lastLabelX = x;
+    }
   });
+  if (lastX - lastLabelX >= 136) visibleDateLabels.add(lastIndex);
 
   return <div className="member-trend-chart" aria-label={`${series.name}按真实日期间距绘制的趋势图，单位 ${series.unit ?? '未记录'}`}>
-    <svg viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img">
+    <div className="member-trend-plot" ref={plotRef}><svg viewBox={`0 0 ${width} ${HEIGHT}`} role="img">
       <title>{series.name}趋势；单位 {series.unit ?? '未记录'}；横轴按真实日期间隔，纵轴随可见数据自适应</title>
-      {ticks.map((tick) => <g key={tick}><line x1={PADDING.left} x2={WIDTH - PADDING.right} y1={yFor(tick)} y2={yFor(tick)} className="trend-grid-line" /><text x={PADDING.left - 8} y={yFor(tick) + 4} textAnchor="end">{tick.toFixed(2).replace(/\.00$/, '')}</text></g>)}
-      {referenceSegments('referenceHigh').map(([left, right]) => <path key={`high-${left.id}-${right.id}`} d={`M ${xFor(left, timestamps)} ${yFor(left.referenceHigh!)} L ${xFor(right, timestamps)} ${yFor(right.referenceHigh!)}`} className="trend-reference-line" />)}
-      {referenceSegments('referenceLow').map(([left, right]) => <path key={`low-${left.id}-${right.id}`} d={`M ${xFor(left, timestamps)} ${yFor(left.referenceLow!)} L ${xFor(right, timestamps)} ${yFor(right.referenceLow!)}`} className="trend-reference-line" />)}
-      {dataSegments.map(([left, right]) => <path key={`${left.id}-${right.id}`} d={`M ${xFor(left, timestamps)} ${yFor(left.numericValue!)} L ${xFor(right, timestamps)} ${yFor(right.numericValue!)}`} className="trend-data-line" />)}
+      {ticks.map((tick) => <g key={tick}><line x1={PADDING.left} x2={width - PADDING.right} y1={yFor(tick)} y2={yFor(tick)} className="trend-grid-line" /><text x={PADDING.left - 8} y={yFor(tick) + 4} textAnchor="end">{tick.toFixed(2).replace(/\.00$/, '')}</text></g>)}
+      {referenceSegments('referenceHigh').map(([left, right]) => <path key={`high-${left.id}-${right.id}`} d={`M ${xFor(left, timestamps, width)} ${yFor(left.referenceHigh!)} L ${xFor(right, timestamps, width)} ${yFor(right.referenceHigh!)}`} className="trend-reference-line" />)}
+      {referenceSegments('referenceLow').map(([left, right]) => <path key={`low-${left.id}-${right.id}`} d={`M ${xFor(left, timestamps, width)} ${yFor(left.referenceLow!)} L ${xFor(right, timestamps, width)} ${yFor(right.referenceLow!)}`} className="trend-reference-line" />)}
+      {dataSegments.map(([left, right]) => <path key={`${left.id}-${right.id}`} d={`M ${xFor(left, timestamps, width)} ${yFor(left.numericValue!)} L ${xFor(right, timestamps, width)} ${yFor(right.numericValue!)}`} className="trend-data-line" />)}
       {exact.map((point, index) => <g key={point.id} tabIndex={0} role="img" aria-label={`${point.time.value ?? '日期未记录'}，${formatResult(point.displayValue, point.unit)}，报告标记 ${abnormalFlagLabels[point.abnormalFlag]}`}>
         <title>{point.time.value ?? '日期未记录'}：{formatResult(point.displayValue, point.unit)}</title>
-        <circle cx={xFor(point, timestamps)} cy={yFor(point.numericValue!)} r="6" className={['high', 'low', 'positive'].includes(point.abnormalFlag) ? 'trend-dot is-attention' : 'trend-dot'} />
-        {visibleDateLabels.has(index) && <text x={xFor(point, timestamps)} y={HEIGHT - 18} textAnchor={index === 0 ? 'start' : index === exact.length - 1 ? 'end' : 'middle'}>{point.time.value}</text>}
+        <circle cx={xFor(point, timestamps, width)} cy={yFor(point.numericValue!)} r="6" className={['high', 'low', 'positive'].includes(point.abnormalFlag) ? 'trend-dot is-attention' : 'trend-dot'} />
+        {visibleDateLabels.has(index) && <text x={xFor(point, timestamps, width)} y={HEIGHT - 18} textAnchor={index === 0 ? 'start' : index === exact.length - 1 ? 'end' : 'middle'}>{point.time.value}</text>}
       </g>)}
-    </svg>
+    </svg></div>
     <div className="member-trend-legend"><span><i className="is-value" />报告数值{series.unit ? `（${series.unit}）` : ''}</span>{(referenceSegments('referenceHigh').length > 0 || referenceSegments('referenceLow').length > 0) && <span><i className="is-reference" />各次报告参考范围</span>}<span>{memberText(series.trendFacts.statement)}</span></div>
   </div>;
 }

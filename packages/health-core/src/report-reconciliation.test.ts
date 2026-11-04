@@ -687,6 +687,31 @@ describe('不同长度连续frame在同一来源位置的对账', () => {
 });
 
 describe('显式原件旧行映射仅补来源', () => {
+  it('真实模型同字段映射允许条件来源编号更新，医疗字段和条件原句仍冻结', () => {
+    const f = expandedSourceMappingFixture();
+    const old = { ...f.old, fact: { ...f.old.fact, clinicalContext: { version: 1 as const, status: 'complete' as const,
+      conditions: [{ sourceSpanId: 'old-condition', quote: '同一次空腹采样' }] } } };
+    const incoming = { ...f.incoming, fact: { ...f.incoming.fact, clinicalContext: { version: 1 as const, status: 'complete' as const,
+      conditions: [{ sourceSpanId: 'new-condition', quote: '同一次空腹采样' }] } } };
+    expect(createDirectOriginalSourceRefinementProof(incoming, old)).toBeNull();
+    const proof = createDirectOriginalSourceRefinementProof(incoming, old, 'verified_model_mapping');
+    expect(proof).not.toBeNull();
+    expect(reconcileReportFact(incoming, [old], { sourceRefinementProofs: [proof!], canRefineSourceBinding: () => true }))
+      .toMatchObject({ decision: 'enrichment', changedFields: ['sourceBinding'] });
+    expect(reconcileReportFact(incoming, [old], { sourceRefinementProofs: [structuredClone(proof!)], canRefineSourceBinding: () => true }).decision)
+      .not.toBe('enrichment');
+    incoming.fact.clinicalContext.conditions[0]!.quote = '餐后采样';
+    expect(createDirectOriginalSourceRefinementProof(incoming, old, 'verified_model_mapping')).toBeNull();
+    expect(reconcileReportFact(incoming, [old], { sourceRefinementProofs: [proof!], canRefineSourceBinding: () => true }).decision)
+      .not.toBe('enrichment');
+  });
+
+  it.each([{ rawText: '另一个结果' }, { decimalValue: '9' }, { clinicalDate: '2026-01-02' }, { unit: '另一单位' }])(
+    '模型同字段回执也不能改变已有字段%j', change => {
+      const f = expandedSourceMappingFixture();
+      expect(createDirectOriginalSourceRefinementProof({ ...f.incoming, fact: { ...f.incoming.fact, ...change } },
+        f.old, 'verified_model_mapping')).toBeNull();
+    });
   it.each([false, true])('扩大finding全文及跨页栏目=%s仅在进程内映射证明和写入许可均成立时补来源', (crossPage) => {
     const f = expandedSourceMappingFixture(crossPage); const before = structuredClone({ old: f.old, incoming: f.incoming });
     expect(reconcileReportFact(f.incoming, [f.old], { canRefineSourceBinding: () => true }))

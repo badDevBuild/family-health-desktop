@@ -176,7 +176,7 @@ export async function prepareOriginalModelInput(input: {
       const count = await pdfPageCount(bundle.pdfBytes);
       if (count !== manifest.totalUnits) throw new Error('DIRECT_ORIGINAL_PREPARATION_COVERAGE_INVALID');
       const rendered = await renderPdfPagesToPngs({ bytes: bundle.pdfBytes, outputDirectory: tempRoot,
-        pageNumbers: Array.from({ length: count }, (_, index) => index + 1) });
+        pageNumbers: Array.from({ length: count }, (_, index) => index + 1), maxScale: 4, maxPixels: 6_000_000 });
       if (rendered.length !== count || rendered.some((page, index) => page.page !== index + 1)) {
         throw new Error('DIRECT_ORIGINAL_PREPARATION_COVERAGE_INVALID');
       }

@@ -1,6 +1,6 @@
 import type { AssessmentRequestV3, BodySystemId, MemberAssessmentCandidateV3, MemberEvidencePackageV3,
   MemberEvidenceRef } from '@contracts';
-import { assessmentRequestV3Schema, clinicalContextSchema, memberEvidencePackageV3Schema } from '@contracts';
+import { assessmentRequestV3Schema, clinicalContextSchema, memberEvidencePackageV3Schema, buildSourceInstructionRequests } from '@contracts';
 import { bodySystemRegistry, stableHash } from '@core';
 import type { WorkspaceStore } from '@storage';
 import { buildSystemEvidenceBundle } from './system-evidence.js';
@@ -12,8 +12,10 @@ import { materializeWholeExcerptMemberCatalog } from './member-whole-excerpt-evi
 import { bindAssessmentSourceInstructions } from './assessment-source-instructions.js';
 import { EVENT_DATE_PROJECTION_VERSION, projectEventDate, readEventDateSources } from './event-date-projection.js';
 import { withDocumentTimes, OBSERVATION_DATE_POLICY_VERSION } from './observation-date-presentation.js';
+import { buildMemberReportBackground } from './member-report-background.js';
+import { buildComparisonRequests } from './assessment-comparison-continuity.js';
 
-export const MEMBER_EVIDENCE_SELECTOR_VERSION = 'member-evidence-v10';
+export const MEMBER_EVIDENCE_SELECTOR_VERSION = 'member-evidence-v16';
 
 export interface BuiltMemberAssessmentInput {
   request: AssessmentRequestV3;
@@ -126,8 +128,9 @@ export function buildMemberAssessmentInput(
     && observation.rawText.trim().length > 0 && !identityConflictDocumentIds.has(observation.documentId));
   const usableObservationIds = new Set(usableObservations.map((observation) => observation.id));
   const usableDocumentIds = new Set(usableObservations.map((observation) => observation.documentId));
-  const sourceTimes = new Map(readEventDateSources(store, personId, store.listReportMetadata(personId)
-    .filter((report) => usableDocumentIds.has(report.documentId))).map((source) => {
+  const reportSources = readEventDateSources(store, personId, store.listReportMetadata(personId)
+    .filter((report) => usableDocumentIds.has(report.documentId)));
+  const sourceTimes = new Map(reportSources.map((source) => {
       const projected = projectEventDate([source], []);
       return [source.report.documentId, projected.hasExplicitRange ? null : projected.sourceTime] as const;
     }));
@@ -245,7 +248,7 @@ export function buildMemberAssessmentInput(
       // 身份冲突资料可能属于另一成员，综合只需要知道有缺口，不发送其项目名称。
       affectedItemNames: issue.kind === 'person_conflict' ? []
         : [...new Set(issue.candidateOptions.map((candidate) => candidate.originalName.trim())
-          .filter(Boolean).map((name) => name.slice(0, 80)))].slice(0, 12),
+          .filter(Boolean))],
       potentialImpact: issue.kind === 'person_conflict'
         ? '成员归属未确认；这部分资料不能归入当前成员。'
         : '相关检查结果未确认；不能把未解析的项目当成正常、阴性或不存在。'
@@ -294,8 +297,15 @@ export function buildMemberAssessmentInput(
         evidenceRefs: source.evidenceRefs.filter((ref) => ref.documentId === null || currentDocumentIds.has(ref.documentId)) } : {})
     };
   });
+  const background = buildMemberReportBackground(reportSources, usableObservations.flatMap(observation => [
+    ...observation.evidence, ...(observation.clinicalContext?.conditions ?? [])
+  ].map(ref => ({ documentId: observation.documentId, sourceSpanId: ref.sourceSpanId, quote: ref.quote }))));
+  const comparisonRequests = buildComparisonRequests(personId, facts, store.listMemberAssessmentSnapshots(personId, false, 2));
+  evidenceCatalog.push(...background.evidenceCatalog);
   const evidencePackage = memberEvidencePackageV3Schema.parse({
     identity: { personId, birthYear: person.birthYear, genderContext: person.genderContext, source: 'user_profile' },
+    ...(comparisonRequests.length ? { comparisonRequests } : {}),
+    ...(background.reportBackground.length ? { reportBackground: background.reportBackground } : {}),
     facts, evidenceCatalog: [...new Map(evidenceCatalog.map((item) => [item.id, item])).values()],
     trends: [...trendById.values()], personalContext, unresolvedScope, existingActions,
     knowledge: [...knowledgeById.values()], criteriaSets: [], partitionResults: []
@@ -308,6 +318,8 @@ export function buildMemberAssessmentInput(
   // 只补本机目录中的整段引用，不能把新全文副本注入原有趋势或传输包装。
   evidencePackage.evidenceCatalog = materializeWholeExcerptMemberCatalog(store, personId,
     usableObservations, evidencePackage.evidenceCatalog);
+  evidencePackage.sourceInstructionRequests = buildSourceInstructionRequests(personId, evidencePackage.facts,
+    evidencePackage.evidenceCatalog, store.listMemberAssessmentSnapshots(personId));
   const factRevision = store.getFactRevision(personId);
   const contextRevision = store.getClinicalContextRevision(personId);
   const reviewScopeSignature = store.getOpenReviewScopeSignature(personId);

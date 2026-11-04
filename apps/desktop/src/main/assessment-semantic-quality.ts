@@ -1,4 +1,5 @@
 import type { HealthClaim, MemberAssessmentCandidateV3, MemberEvidenceRef } from '@contracts';
+import { healthActionTextFields } from '@contracts';
 
 const currentHealthy = /^(?:目前|当前|现在|如今|今天|现阶段)(.{0,32}?)(正常|未见异常|无异常|无需(?:继续|再)?关注|不(?:再)?需要(?:继续)?关注)/;
 const negatedAssertionLead = /(?:不代表|不能代表|不能说明|无法说明|不能据此|不能说|不能确认|无法确认|并非|不一定|是否|如果|假如|一般|通常)/;
@@ -74,9 +75,7 @@ export function findMissingExamScopeIssues(
   }
   for (const action of candidate.actions) {
     const evidenceIds = [...action.evidenceIds, ...claimEvidence(action.claimIds)];
-    for (const field of ['title', 'why', 'firstStep', 'timing', 'reviewPlan', 'caution'] as const) {
-      inspect(action.id, field, action[field], evidenceIds);
-    }
+    for (const { field, text } of healthActionTextFields(action)) inspect(action.id, field, text, evidenceIds);
   }
   for (const question of candidate.questions) {
     const evidenceIds = [...question.evidenceIds, ...claimEvidence(question.relatedClaimIds)];

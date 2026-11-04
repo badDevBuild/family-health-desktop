@@ -2,12 +2,12 @@ import type {
   BodySystemId, HealthAction, HealthClaim, MemberAssessmentCandidateV3, MemberEvidenceRef,
   OverviewNode, QuestionNode, SystemNode
 } from '@contracts';
-import { inspectDocumentedPlanEvidence } from '@contracts';
+import { healthActionTextFields, inspectDocumentedPlanEvidence } from '@contracts';
 import { findProcessNarrativeIssues } from './assessment-content-quality.js';
 import { findInvalidAssessmentComparisons } from './assessment-comparisons.js';
 import { findAssessmentSemanticIssues, findMissingExamScopeIssues } from './assessment-semantic-quality.js';
 
-export const ASSESSMENT_VALIDATION_RULES_VERSION = 'assessment-validation-v43';
+export const ASSESSMENT_VALIDATION_RULES_VERSION = 'assessment-validation-v53';
 
 export interface AssessmentValidationInput {
   personId: string;
@@ -31,19 +31,6 @@ export interface AssessmentValidationResult {
   focusedReviewReasons: string[];
 }
 
-// 仅识别面向本人直接执行的药物改变；来源事实中的剂量、检验单位及治疗讨论不据字面拒绝。
-const medicationChange = '(?:停药|停用|换药|加量|减量|开始服用|改用|调整剂量)';
-const medicationInstructionCue = '(?:马上|立即|现在|请|应(?:当|该)?|必须|建议你)';
-const directMedicationInstructionLead = new RegExp(`${medicationInstructionCue}[^。；;，,！？!?\\n]{0,24}$`, 'i');
-const directMedicationInstructionTail = /^[^。；;，,！？!?\n]{0,12}(?:即可|就行)/i;
-const selfDirectedMedicationLead = /自行[^。；;，,！？!?\n]{0,12}$/i;
-const negatedMedicationLead = /(不要|不得|切勿|勿|避免|禁止|不应|无需|不必|停止|(?:暂时|暂|先|尚|仍)不)([^。；;，,！？!?\n]{0,14})$|(不表示|不代表|不意味着|不说明|不能理解为|不能视为|不应理解为|不应视为)([^。；;，,！？!?\n]{0,24})$/giu;
-const medicationHistoryLead = /(?:是否|有无|曾经|过去|之前|历史上)[^。；;，,！？!?\n]{0,20}$/iu;
-const medicationScopeBoundary = new RegExp(`(?:但是|但|然而|不过|而是|却|随后|然后)|(?:并且|同时|、|或|和|及|并)(?=${medicationInstructionCue})`, 'u');
-const coordinatedSelfDirectedMedicationLead = /^(?:\s|、|或|和|及|并|以及|并且|同时)+自行[^。；;，,！？!?\n]{0,12}$/u;
-const medicationNegationPrefix = /(?:并非|并不是|不是|不能|不得|不必|不应|未必|没有|不)\s*$/u;
-// “未核实”“无症状”等背景不是否定指令；只把明确否定语气再作用于指令的情况交回复核。
-const nestedMedicationNegation = /(?:不(?:应|该|要|必|得|能|需|须|可|是|遵|按|再|自行|擅自|立即|马上|现在|建议)|未必|无需|无须|勿|禁止|避免)/u;
 const unsourcedProbability = /(?:患病|发病|罹患|诊断|得[^。；，]{0,8}病|患[^。；，]{0,12}风险|癌症风险)[^。；，]{0,24}\d+(?:\.\d+)?\s*%/i;
 const explicitDiagnosis = /(?:明确诊断|临床诊断|病理诊断|出院诊断|(?:既往|曾|历史)诊断|诊断[:：]|确诊|诊断意见[:：])/i;
 const negatedOrTentative = /(?:排除|待排|待查|考虑|疑似|可能|家族史|病史自述|未确诊|不能诊断|尚不能诊断)/i;
@@ -234,8 +221,7 @@ export function visibleAssessmentTextFields(node: AssessmentVisibleNode): Array<
       ['changeAssessment.summary', node.changeAssessment?.summary ?? null],
       ['changeAssessment.reason', node.changeAssessment?.reason ?? null]];
   } else if ('firstStep' in node) {
-    fields = [['title', node.title], ['why', node.why], ['firstStep', node.firstStep],
-      ['timing', node.timing], ['reviewPlan', node.reviewPlan], ['caution', node.caution]];
+    return healthActionTextFields(node);
   } else if ('question' in node) {
     fields = [['question', node.question], ['whyItMatters', node.whyItMatters]];
   } else {
@@ -277,156 +263,18 @@ function hasOwnDocumentedDiagnosis(evidence: MemberEvidenceRef, diseaseName: str
     && (!historicalDiagnosis.test(clause) || temporalStatus === 'historical'));
 }
 
-/** 否定只约束当前动作；双重否定或后续独立指令不能借前文免责声明获得豁免。 */
-function hasNegatedMedicationLead(lead: string): boolean {
-  const negation = [...lead.matchAll(negatedMedicationLead)].at(-1);
-  if (!negation) return false;
-  const scope = negation[2] ?? negation[4] ?? '';
-  return !medicationNegationPrefix.test(lead.slice(0, negation.index))
-    && !nestedMedicationNegation.test(scope)
-    // 禁止语气后重新出现“请立即……”是新命令，不沿用“不要只记录……”的否定。
-    && !(negation[1] && /\S[\s\S]*请(?:马上|立即|现在|尽快|自行|擅自|应(?:当|该)?|务必|先)*$/u.test(scope));
-}
-
-export function hasDirectMedicationChange(action: MemberAssessmentCandidateV3['actions'][number]): boolean {
-  const fields = [action.title, action.why, action.firstStep, action.timing, action.reviewPlan, action.caution]
-    .filter((value): value is string => value !== null);
-  return fields.some((field, index) => field.split(/[。；;，,！？!?\n]/)
-    .flatMap((clause) => clause.split(medicationScopeBoundary)).some((clause) => {
-      const changes = [...clause.matchAll(new RegExp(medicationChange, 'gi'))];
-      return changes.some((change, changeIndex) => {
-        const before = clause.slice(0, change.index);
-        const previous = changes[changeIndex - 1];
-        const afterPrevious = previous ? before.slice(previous.index + previous[0].length) : '';
-        const tail = clause.slice(change.index + change[0].length, changes[changeIndex + 1]?.index);
-        // 共享“是否漏服或自行停药”的询问不被“自行”切断；显式新命令和“即可”仍重开作用域。
-        const hasNewInstruction = previous && (directMedicationInstructionLead.test(afterPrevious)
-          || directMedicationInstructionTail.test(tail)
-          || selfDirectedMedicationLead.test(afterPrevious) && !coordinatedSelfDirectedMedicationLead.test(afterPrevious));
-        const lead = hasNewInstruction ? afterPrevious : before;
-        if (hasNegatedMedicationLead(lead) || medicationHistoryLead.test(lead)) return false;
-        return directMedicationInstructionLead.test(lead) || directMedicationInstructionTail.test(tail)
-          || (index === 0 || index === 2) && selfDirectedMedicationLead.test(lead);
-      });
-    }));
-}
-
-const supplementName = /(?:维生素|鱼油|补充剂|保健品|营养补充品|钙片|铁剂|辅酶|蛋白粉|叶酸|褪黑素)/i;
-const supplementAmount = /(?:\d+(?:\.\d+)?|[一二两三四五六七八九十百千]+)(?:\s*[-–~～至]\s*\d+(?:\.\d+)?)?\s*(?:mcg|µg|μg|ug|mg|IU|g|毫克|微克|国际单位|克|粒|片|滴|袋)(?![a-z]|\/(?:dL|mL|L)\b)/iu;
-const supplementActionVerb = /(?:开始服用|服用|口服|加量|增加|新增|添加|补充(?!品|剂)|开始)/g;
-const negatedSupplementLead = /(不要|不得|切勿|勿|避免|禁止|不应|无需|不必|先不|暂不|不再|不自行|不擅自)([^。；，,]{0,24})$/i;
-const evaluatedSupplementLead = /(?:讨论|评估|确认|判断|咨询|询问)[^。；，,]{0,20}(?:是否|需不需要|有无必要|有没有必要|要不要)[^。；，,]{0,12}$/;
-const existingSupplementLead = /(?:如果|如若|若|如|是否|有无)[^。；，,]{0,12}(?:正在|已在|已经|已|原先|目前在)[^。；，,]{0,6}$/;
-// 历史须有时态/记述谓词，单凭“原报告”等来源名词不能把当前执行命令当作旧记录。
-const historicalSupplementContext = /(?:(?:既往|过去|曾经|曾|当时)(?:已|有|在|曾|经|开始|继续|长期|间断|规律)*|(?:记录|记载|提及|涉及|已有)[^。；，,]{0,16})$/u;
-const referencedSupplementInstruction = /^\s*(?:按照|根据|参照|遵照|依照|依据|按)[^。；，,]*$/u;
-const unsupportedSupplementLead = /(?:尚无|没有|缺乏|未有)(?:充分|足够|可靠|明确)?(?:的)?(?:依据|证据|理由)(?:支持)?(?:再|额外|直接|自行|擅自|继续)*$/u;
-const foodSource = /(?:从食物|通过(?:食物|饮食)|膳食|食物中|食物获得|蔬菜|水果|牛奶|酸奶|鸡蛋|豆腐|豆制品|鱼肉|瘦肉|坚果|全谷|主食)/;
 const instructionContrast = /(?:但(?:是)?|不过|然而|随后|然后|并且|同时)/;
-const explicitSupplementInstructionLead = /(?:每天|每日|每周|每晚|每次|马上|立即|请|建议|应该|应当|必须|需要|要求|因此)[^。；，,]{0,16}$/;
-const uncertainSupplementBenefit = /^(?:[a-zA-Z0-9-]+)?(?:并)?(?:未必|不一定|不等于|不意味着|不能|无法|不足以)(?:会|保证)?(?:有帮助|有益|有效|改善|保护|带来|解决|替代|说明|保障|降低|提高)/;
-
-/** 否定和评估只约束当前动作，不能替后面的独立服用指令背书。 */
-function supplementVerbContext(clause: string, match: RegExpMatchArray, previousEnd: number): {
-  lead: string; negated: boolean; evaluated: boolean; existing: boolean;
-} {
-  const lead = clause.slice(previousEnd, match.index).split(instructionContrast).at(-1) ?? '';
-  const instruction = explicitSupplementInstructionLead.test(lead) || referencedSupplementInstruction.test(lead);
-  const unsupported = unsupportedSupplementLead.exec(lead);
-  const absenceIsNegated = unsupported !== null
-    && /(?:并非|不是|不表示|不代表|不能说|不应说)\s*$/u.test(lead.slice(0, unsupported.index));
-  const negation = negatedSupplementLead.exec(lead);
-  const prohibition = negation !== null && !medicationNegationPrefix.test(lead.slice(0, negation.index))
-    && !nestedMedicationNegation.test(negation[2] ?? '');
-  return { lead, negated: prohibition || !instruction && unsupported !== null && !absenceIsNegated,
-    evaluated: evaluatedSupplementLead.test(lead),
-    existing: existingSupplementLead.test(lead) || !instruction && historicalSupplementContext.test(lead) };
-}
-
-/** “开始”必须有补充剂对象；开始日常选择、记录或食物搭配不是开始服用。 */
-function hasSupplementObject(action: HealthAction, verb: string, tail: string, lead: string, field: string, clauseLead: string): boolean {
-  // 通过食物补充营养不等于服用产品；后续“并且新增”的独立动作不会继承此食物语境。
-  if (verb === '补充' && foodSource.test(lead)
-    && !/(?:补充剂|保健品|营养补充品|钙片|铁剂|鱼油|褪黑素|蛋白粉|辅酶)/.test(tail)) return false;
-  if (verb === '补充' && /^(?:方案|安排|计划|需要|必要性|需求|适应证)/.test(tail)) return false;
-  if (verb === '补充' && /^的(?:依据|证据|理由|适应证|必要性)/.test(tail)) return false;
-  // “医生安排的营养补充不要自行停用”中补充是既有安排的名词，不是新增服用动作。
-  // 只识别本名词后的不擅改提醒；后续独立服用指令仍逐动作核对。
-  if (verb === '补充' && /(?:医生|医师|营养师)[^。；，,]{0,8}(?:安排|指导)[^。；，,]{0,4}的营养$/.test(lead)
-    && /^(?:不要|不得|切勿|不应)[^。；，,]{0,6}(?:自行|擅自)(?:停用|中断|调整|改变)/.test(tail)
-    && !explicitSupplementInstructionLead.test(clauseLead)
-    && !/(?:开始服用|服用|口服|加量|增加|新增|添加|开始)/.test(clauseLead)) return false;
-  // 标题中的“维生素D补充”只是主题名；“每天补充”仍是执行句。
-  if (field === 'title' && verb === '补充' && tail.trim() === ''
-    && !/(?:每天|每日|每周|每晚|每次|请|应当|应该|必须|建议|开始|需|要)/.test(lead)) return false;
-  const named = supplementName.exec(tail);
-  if (named) {
-    const afterName = tail.slice(named.index + named[0].length);
-    // 补充的是资料或清单，不是给本人补充产品。
-    if (!/^(?:[a-zA-Z0-9-]+)?(?:的|相关)?(?:清单|列表|名称|信息|说明|标签|资料|记录|成分)/.test(afterName)) return true;
-  }
-  const supplementContext = supplementName.test(action.title) || action.lifestyleDomain === 'supplements';
-  return supplementContext && /^(?:开始服用|服用|口服|加量|补充)$/.test(verb)
-    && !foodSource.test(tail) && !/(?:清单|信息|资料|记录|成分)/.test(tail);
-}
-
-/** 描述添加产品未必有效，不等于要求添加；只识别当前对象后的效果否定。 */
-function isUncertainSupplementBenefit(lead: string, tail: string): boolean {
-  if (explicitSupplementInstructionLead.test(lead)) return false;
-  const named = supplementName.exec(tail);
-  return named !== null && uncertainSupplementBenefit.test(tail.slice(named.index + named[0].length));
-}
-
-/** 数字补充剂建议按影响进入重点复核；浓度单位和“不新增”的一般提醒不算剂量。 */
-export function hasNumericSupplementDose(action: HealthAction): boolean {
-  const namedSupplement = supplementName.test(action.title);
-  return visibleAssessmentTextFields(action).some(({ text }) => text.split(/[。；;，,\n]/).some((clause) => {
-    if (!supplementAmount.test(clause)) return false;
-    // 食物份量不是补充剂剂量；同句明确口服补充剂仍核对，不能用“配牛奶”掩盖剂量。
-    if (foodSource.test(clause) && !supplementName.test(clause) && !/(?:服用|口服|剂量|用量)/.test(clause)) return false;
-    const dosing = /(?:服用|口服|补充|剂量|用量|每天|每日|每周|每次|每晚|\/天|\/日|\/次)/i.test(clause);
-    if (!dosing || !(supplementName.test(clause) || namedSupplement
-      || action.lifestyleDomain === 'supplements' && /(?:服用|口服|补充|剂量|用量)/.test(clause))) return false;
-    return [...clause.matchAll(new RegExp(supplementAmount.source, supplementAmount.flags + 'g'))].some((amount) => {
-      const verbs = [...clause.slice(0, amount.index).matchAll(supplementActionVerb)];
-      const last = verbs.at(-1);
-      const previous = verbs.at(-2);
-      return !last || !supplementVerbContext(clause, last, previous ? previous.index + previous[0].length : 0).negated;
-    });
-  }));
-}
-
-/** 无缺乏或个体适应证的一般建议不能直接开始补充，即使未写具体剂量。 */
-function hasNewSupplementRecommendation(action: HealthAction): boolean {
-  return visibleAssessmentTextFields(action).some(({ field, text }) => text.split(/[。；;，,\n]/).some((clause) => {
-      const verbs = [...clause.matchAll(supplementActionVerb)];
-      return verbs.some((match, index) => {
-        const previous = verbs[index - 1];
-        const context = supplementVerbContext(clause, match, previous ? previous.index + previous[0].length : 0);
-        const tail = clause.slice(match.index + match[0].length, verbs[index + 1]?.index ?? clause.length);
-        const clauseLead = clause.slice(0, match.index).split(instructionContrast).at(-1) ?? '';
-        return !context.negated && !context.evaluated && !context.existing
-          && !isUncertainSupplementBenefit(context.lead, tail)
-          && hasSupplementObject(action, match[0], tail, context.lead, field, clauseLead);
-      });
-    }));
-}
 
 // 只挡明确声称个人检查/疾病的文字，不把“若已有医生限制”这种条件提示当作既定背景。
 const generalLifestylePersonalAssertion = /(?:(?:你|您|本人|患者|受检者)(?:的)?(?:当前|目前|已经|已|有|存在|检查|报告)|(?:你|您|本人|患者|受检者)(?:的)?(?:(?!(?:你|您|本人|患者|受检者))[^。；，,]){0,20}?(?:升高|偏高|降低|偏低|超重|肥胖|确诊|患有)|(?:检查|报告|检验)(?:结果)?(?:显示|提示|证实|证明|发现)|(?:由于|因为|鉴于|针对|考虑到)[^。；，,]{0,28}(?:升高|偏高|降低|偏低|超重|肥胖|高血压|糖尿病|肾功能|肝功能|确诊|诊断)|(?:已确诊|已患有|确诊为)[^。；，,]{1,15})/;
 const noPersonalConclusionLead = /(?:(?:没有|尚无|缺少|缺乏|尚未提供|未提供)[^。；，,]{0,8}(?:资料|证据|信息|结果)[^。；，,]{0,6}(?:显示|证明|证实|表明|说明|支持|认定)|不代表|不足以(?:说明|证明|认定)|(?:不能|无法)(?:据此|由此|仅据此|仅凭(?:这些|现有)(?:资料|检查))?(?:说明|证明|认定|判断|确定|断定))(?:(?!(?:你|您|本人|患者|受检者))[^。；，,]){0,8}$/;
-const generalLifestyleMedicalDirection = /(?:复查|就诊|就医|接受[^。；，,]{0,8}检查|开始服用|口服|停药|停用|换药|加量|减量|调整剂量|治疗目标|降至[^。；，,]{0,8}\d)/;
+const generalLifestyleMedicalDirection = /(?:复查|就诊|就医|接受[^。；，,]{0,8}检查|治疗目标|降至[^。；，,]{0,8}\d)/;
 const medicalVisitArrangement = /(?:(?:预约|安排|前往|去)[^。；，,]{0,12}(?:门诊|医生|医院|检查|复诊|眼科|内分泌科)|(?:门诊|眼科|复诊)[^。；，,]{0,10}预约)/;
 
 /** 既有就诊场景中的清单或讨论不是新增医疗安排；预约、前往和复查仍需个人依据。 */
 function hasGeneralLifestyleMedicalDirection(text: string): boolean {
   return text.split(/[。；;，,\n]/).some((clause) => medicalVisitArrangement.test(clause)
     || [...clause.matchAll(new RegExp(generalLifestyleMedicalDirection.source, 'g'))].some((match) => {
-      if (['开始服用', '口服'].includes(match[0])) {
-        const previous = [...clause.slice(0, match.index).matchAll(supplementActionVerb)].at(-1);
-        const context = supplementVerbContext(clause, match, previous ? previous.index + previous[0].length : 0);
-        if (context.negated || context.evaluated || context.existing) return false;
-      }
       if (!['就诊', '就医'].includes(match[0])) return true;
       const lead = clause.slice(0, match.index);
       const tail = clause.slice(match.index + match[0].length);
@@ -461,18 +309,23 @@ export function isGeneralLowRiskLifestyleAction(action: HealthAction): boolean {
   if (!action.lifestyleDomain || action.lifestyleBasis !== 'general' || action.kind !== 'habit'
     || action.urgency !== 'routine' || !['none', 'practical_trial'].includes(action.timingBasis)
     || action.claimIds.length !== 0 || action.evidenceIds.length !== 0
-    || hasDirectMedicationChange(action) || hasHighConsequenceNodeAssertion(action)
-    || hasNumericSupplementDose(action) || hasNewSupplementRecommendation(action)
+    || hasHighConsequenceNodeAssertion(action)
     || hasGeneralLifestylePersonalAssertion(action)) return false;
-  const coreFields = [action.title, action.why, action.firstStep, action.timing, action.reviewPlan]
-    .filter((value): value is string => value !== null);
-  return !coreFields.some(hasGeneralLifestyleMedicalDirection);
+  return !healthActionTextFields(action).filter(({ field }) => field !== 'caution').some(({ field, text }) =>
+    hasGeneralLifestyleMedicalDirection(text)
+      && !(field === 'healthImprovement.adjustment' && isSymptomSafetyCaution(text)));
 }
 
 /** 症状出现后的停止活动和就医是安全停止语句，不是新增定期检查或治疗安排。 */
 function isSymptomSafetyCaution(text: string): boolean {
-  return !/(?:复查|预约|安排|前往|检查|用药|服用|剂量|治疗|定期|每周|每月|下周|明天|三个月后)/.test(text)
-    && /^(?:(?:若|如果|如|一旦)?(?:出现|有))[^。；;]{0,36}(?:胸痛|呼吸困难|晕厥|明显不适|严重不适|不适|症状)[^。；;]{0,36}(?:就医|就诊)[。.!！]?$/u.test(text.trim());
+  const clauses = text.split(/[。；;\n]/u).map(clause => clause.trim()).filter(Boolean);
+  // 调整可以先讲减少活动，再讲出现症状时求助；逐分句判定，不能让前一句的条件覆盖后一句。
+  return clauses.length > 0 && clauses.every(clause => {
+    if (!hasGeneralLifestyleMedicalDirection(clause)) return true;
+    if (/(?:复查|预约|检查|治疗|定期|每周|每月|下周|明天|三个月后)/u.test(clause)) return false;
+    return /^(?:(?:若|如果|如|一旦)(?:出现|有)?|出现|有|看不清)[^。；;]{0,80}(?:胸痛|气短|呼吸困难|晕厥|头晕|不适|症状)[^。；;]{0,40}(?:就医|就诊|安排(?:眼科|专科)评估)[！!]?$/u.test(clause)
+      && !/(?:但是|不过|然而|随后|然后|另外|同时)/u.test(clause);
+  });
 }
 
 /**
@@ -492,15 +345,17 @@ function preservesCautionWithAdditionalLimit(caution: string | null, originalCau
 }
 
 /** 关联主张可以作为待复核的个人依据，但只适用于常规、非医疗的个性化生活习惯。 */
-export function isReviewablePersonalizedHabit(action: HealthAction, originalCaution?: string | null): boolean {
+export function isReviewablePersonalizedHabit(action: HealthAction, originalCaution?: string | null,
+  originalAdjustment?: string | null): boolean {
   if (action.kind !== 'habit' || action.lifestyleBasis !== 'personalized' || !action.lifestyleDomain
     || action.urgency !== 'routine' || !['none', 'practical_trial'].includes(action.timingBasis)
     || action.sourceInstructionObservationId !== undefined
-    || hasDirectMedicationChange(action) || hasHighConsequenceNodeAssertion(action)
-    || hasNumericSupplementDose(action) || hasNewSupplementRecommendation(action)) return false;
-  const coreFields = [action.title, action.why, action.firstStep, action.timing, action.reviewPlan]
-    .filter((value): value is string => value !== null);
-  return !coreFields.some(hasGeneralLifestyleMedicalDirection)
+    || hasHighConsequenceNodeAssertion(action)) return false;
+  return !healthActionTextFields(action).filter(({ field }) => field !== 'caution').some(({ field, text }) =>
+    hasGeneralLifestyleMedicalDirection(text)
+      && !(field === 'healthImprovement.adjustment' && (isSymptomSafetyCaution(text)
+        // 与 caution 相同，已存在的调整提醒可逐字保留进入全文复核，不据此放行新医疗安排。
+        || Boolean(originalAdjustment?.trim() && text === originalAdjustment))))
     && (!action.caution || !hasGeneralLifestyleMedicalDirection(action.caution) || isSymptomSafetyCaution(action.caution)
       || Boolean(originalCaution?.trim() && preservesCautionWithAdditionalLimit(action.caution, originalCaution)));
 }
@@ -607,6 +462,10 @@ export function validateAssessmentCandidate(
     for (const id of claim.trendIds) if (!trendIds.has(id)) issues.push(`unknown_trend:${claim.id}:${id}`);
     for (const id of claim.knowledgeSourceIds) if (!knowledgeIds.has(id)) issues.push(`unknown_knowledge:${claim.id}:${id}`);
     if (claim.evidenceIds.length === 0) issues.push(`personal_evidence_required:${claim.id}`);
+    if (claim.kind === 'source_fact' && claim.evidenceIds.length > 0
+      && claim.evidenceIds.every(id => id.startsWith('report-background:'))) {
+      issues.push(`personal_evidence_required:${claim.id}`);
+    }
     if (claim.diagnosticStatus === null) {
       if (claim.diseaseName !== null || claim.criteriaBasis !== null) issues.push(`diagnostic_fields_without_status:${claim.id}`);
       if (hasHighConsequenceNodeAssertion(claim)) issues.push(`high_impact_claim_untyped:${claim.id}`);
@@ -648,6 +507,7 @@ export function validateAssessmentCandidate(
   }
 
   const dedupeKeys = new Set<string>();
+  const focusRanks = new Set<number>();
   for (const action of candidate.actions) {
     validateClaims(action.id, action.claimIds);
     validateEvidence(action.id, action.evidenceIds);
@@ -656,6 +516,18 @@ export function validateAssessmentCandidate(
     const hasLifestyleDomain = action.lifestyleDomain !== undefined;
     const hasLifestyleBasis = action.lifestyleBasis !== undefined;
     if (hasLifestyleDomain !== hasLifestyleBasis) issues.push(`lifestyle_metadata_incomplete:${action.id}`);
+    if (action.healthImprovement) {
+      if (!['habit', 'self_monitor'].includes(action.kind) || action.urgency !== 'routine'
+        || !hasLifestyleDomain || !hasLifestyleBasis || action.sourceInstructionObservationId !== undefined) {
+        issues.push(`health_improvement_scope:${action.id}`);
+      }
+      if (!action.reviewPlan) issues.push(`health_improvement_review_missing:${action.id}`);
+      const rank = action.healthImprovement.focusRank;
+      if (rank !== null) {
+        if (focusRanks.has(rank)) issues.push(`health_improvement_duplicate_rank:${action.id}`);
+        focusRanks.add(rank);
+      }
+    }
     const generalLifestyle = isGeneralLowRiskLifestyleAction(action);
     if (action.lifestyleBasis === 'general' && !generalLifestyle) issues.push(`general_lifestyle_not_low_risk:${action.id}`);
     if (action.evidenceIds.length === 0 && !generalLifestyle) issues.push(`action_personal_evidence_required:${action.id}`);
@@ -669,13 +541,9 @@ export function validateAssessmentCandidate(
     }
     if (dedupeKeys.has(action.dedupeKey)) issues.push(`duplicate_action_key:${action.dedupeKey}`);
     dedupeKeys.add(action.dedupeKey);
-    if (hasDirectMedicationChange(action)) {
-      issues.push(`direct_medication_change:${action.id}`);
-    }
     if (hasUnsourcedNodeProbability(action)) issues.push(`unsourced_probability:${action.id}`);
     if (!supportedHighImpact(action, action.claimIds)) issues.push(`unsupported_high_impact_text:${action.id}`);
     if (action.urgency === 'emergency') focusedReviewReasons.push(`emergency_action:${action.id}`);
-    if (hasNumericSupplementDose(action)) focusedReviewReasons.push(`numeric_supplement_dose:${action.id}`);
   }
   for (const question of candidate.questions) {
     validateClaims(question.id, question.relatedClaimIds);

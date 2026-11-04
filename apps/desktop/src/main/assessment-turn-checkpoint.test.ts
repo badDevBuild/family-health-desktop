@@ -2,6 +2,16 @@ import { describe, expect, it } from 'vitest';
 import { runCheckpointedAssessmentTurn } from './assessment-turn-checkpoint.js';
 
 describe('综合阶段持久传输检查点', () => {
+  it('只读取旧请求不增加传输预算或覆盖断点，已耗尽预算仍可取回完整回包', async () => {
+    let saved: unknown = { version: 1, signature: 'request', attempts: 3, phase: 'transport_unknown', responseHash: null, response: null };
+    const before = structuredClone(saved); let writes = 0;
+    const input = { signature: 'request', resumeOnly: true, read: () => saved, save: (value: unknown) => { saved = value; writes++; },
+      assertActive: () => {}, run: async () => { throw Error('CODEX_REVIEW_REPARTITION_REQUIRED'); } };
+    await expect(runCheckpointedAssessmentTurn(input)).rejects.toThrow('CODEX_REVIEW_REPARTITION_REQUIRED');
+    expect(saved).toEqual(before); expect(writes).toBe(0);
+    await runCheckpointedAssessmentTurn({ ...input, run: async () => ({ threadId: 'old', turnId: 'done', output: { ok: true } }) });
+    expect(saved).toMatchObject({ attempts: 3, phase: 'response_saved' }); expect(writes).toBe(1);
+  });
   it('回包持久化后重入不重新发送，并仍检查授权', async () => {
     let saved: unknown = null; let calls = 0; let active = true;
     const input = { signature: 'same-input-and-request', read: () => saved, save: (value: unknown) => { saved = value; },

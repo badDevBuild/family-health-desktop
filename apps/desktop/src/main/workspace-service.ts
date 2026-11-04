@@ -1493,8 +1493,22 @@ export class PersonalWorkspaceService {
     if (options?.readingScope && (!selectedIds || options.assessmentPersonId || options.purpose)) {
       throw new Error('REPORT_SUPPLEMENT_SCOPE_UNAVAILABLE');
     }
+    if (options?.supplementPages && (options.readingScope !== 'unresolved_pages'
+      || new Set(options.supplementPages.map(item => item.documentId)).size !== options.supplementPages.length
+      || options.supplementPages.some(item => !selectedIds?.has(item.documentId)))) {
+      throw new Error('REPORT_SUPPLEMENT_SCOPE_UNAVAILABLE');
+    }
     const supplementScopes = options?.readingScope === 'unresolved_pages'
-      ? [...selectedIds!].map(id => this.store.getReportSupplementScope(id)) : [];
+      ? [...selectedIds!].map(id => {
+        const requested = options.supplementPages?.find(item => item.documentId === id)?.pageNumbers;
+        if (!requested) return this.store.getReportSupplementScope(id);
+        if (!requested.length || new Set(requested).size !== requested.length
+          || requested.some(page => !Number.isInteger(page) || page < 1)) throw new Error('REPORT_SUPPLEMENT_SCOPE_UNAVAILABLE');
+        const manifest = this.store.getDocumentExtractionBundle(id).manifest;
+        const pages = requested.map(page => manifest.spans.find(span => !span.modelEvidence && !span.visualEvidence && span.page === page)?.id);
+        if (pages.some(page => !page)) throw new Error('REPORT_SUPPLEMENT_SCOPE_UNAVAILABLE');
+        return this.store.getReportSupplementScope(id, pages as string[]);
+      }) : [];
     const trackedDocumentIds = options ? this.store.listProcessingDocumentIds() : new Set<string>();
     const activeDocumentIds = options ? this.store.listActiveProcessingDocumentIds() : new Set<string>();
     const reviewRepairableIds = selectedIds ? this.store.listRepairableExtractionDocumentIds() : new Set<string>();
@@ -2230,7 +2244,7 @@ export class PersonalWorkspaceService {
           && (issue.kind === 'field_conflict' || issue.kind === 'coverage_gap') && issue.candidateDiffs.length === 0);
         const status = job.status === 'succeeded' && (noResultDocumentCount > 0 || hasHeldReports)
           ? 'completed_with_issues' as const : job.status;
-        const { documentIds: _documentIds, ...summary } = job;
+        const { documentIds: _documentIds, dispatchDeferred, ...summary } = job;
         return {
           ...summary,
           status,
@@ -2242,7 +2256,8 @@ export class PersonalWorkspaceService {
             : hasHeldReports ? '可靠检查结果已保存，部分项目未纳入；可按成员查看原因' : job.statusText,
           canCancel: !superseded && ['queued', 'running', 'waiting_auth', 'waiting_quota', 'waiting_user', 'retry_wait'].includes(job.status)
             && job.statusText !== '正在安全停止',
-          canRetry: !superseded && ['failed', 'completed_with_issues', 'waiting_quota'].includes(job.status)
+          canRetry: !superseded && (['failed', 'completed_with_issues', 'waiting_quota'].includes(job.status) || dispatchDeferred === true
+            || job.status === 'cancelled' && Boolean(job.recoveryConfirmation) && this.store.canRecoverStoppedAssessment(job.id))
         };
       }),
       reviews,
