@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { WorkspaceStore } from '@storage';
 import { stableHash } from '@core';
-import { DEFAULT_AI_PREFERENCES, type AiPreferences, type JobAssessmentOutcome } from '@contracts';
+import { DEFAULT_AI_PREFERENCES, isAntigravityModelId, type AiPreferences, type JobAssessmentOutcome } from '@contracts';
 import { CodexRuntimeManager } from './codex-runtime.js';
 import { MemberAssessmentPipeline, type AssessmentRepairDiagnostic } from './member-assessment-pipeline.js';
 import { DirectOriginalExtractionPipeline } from './direct-original-extraction.js';
@@ -17,6 +17,16 @@ type LeanTurnStage = 'P01' | 'P02' | 'P03' | 'P04' | 'other';
 
 // 报告原件读取统一使用用户明确选择的模型，不再经过本机 OCR 提取链路。
 export const EXTRACTION_AI_PREFERENCES: AiPreferences = { modelId: 'gpt-6.1-sol', reasoningEffort: 'medium' };
+
+export function resolveExtractionAiPreferences(analysisAiPreferences: AiPreferences): AiPreferences {
+  if (isAntigravityModelId(analysisAiPreferences.modelId)) {
+    return {
+      modelId: analysisAiPreferences.modelId,
+      reasoningEffort: analysisAiPreferences.reasoningEffort
+    };
+  }
+  return EXTRACTION_AI_PREFERENCES;
+}
 
 function classifyLeanTurn(prompt: string): LeanTurnStage {
   // 只看模板边界，不扫描 JSON 数据里的用户原文，避免资料内嵌文本冒充阶段。
@@ -149,7 +159,8 @@ export class ProcessingJobRunner extends EventEmitter {
           && (!store.isDocumentCommitted(documentId)
             || (!resumingDerivedStage && (explicitRepairDocumentIds.has(documentId) || extractionWarningDocumentIds.has(documentId))))
         )));
-        let activeAiPreferences = pendingDocumentIds.size > 0 ? EXTRACTION_AI_PREFERENCES : analysisAiPreferences;
+        const extractionAiPreferences = resolveExtractionAiPreferences(analysisAiPreferences);
+        let activeAiPreferences = pendingDocumentIds.size > 0 ? extractionAiPreferences : analysisAiPreferences;
         // 同批含提取与分析时，尝试记录先标识提取模型；综合快照另记实际分析模型。
         const attemptId = store.startJobAttempt(job.id, account.runtimeVersion, activeAiPreferences.modelId, activeAiPreferences.reasoningEffort);
         const attemptStartedAtMs = Date.now();
@@ -221,7 +232,7 @@ export class ProcessingJobRunner extends EventEmitter {
                 },
                 onRequestFailure: (error) => {
                   const failure = getCodexTurnFailureDetails(error);
-                  if (failure?.modelBusy && activeAiPreferences === EXTRACTION_AI_PREFERENCES) reportReadBusyFailure ??= error;
+                  if (failure?.modelBusy && activeAiPreferences === extractionAiPreferences) reportReadBusyFailure ??= error;
                   const localCode = localResourceFailureCode(error);
                   if (localCode || failure?.httpStatus === 429
                     || ['CODEX_QUOTA_EXHAUSTED', 'CODEX_RATE_LIMITED', 'CODEX_REQUEST_LIMITED_UNKNOWN'].includes(failure?.code ?? '')) {
@@ -268,7 +279,7 @@ export class ProcessingJobRunner extends EventEmitter {
               return result;
             } catch (error) {
               const failure = getCodexTurnFailureDetails(error);
-              if (failure?.modelBusy && activeAiPreferences === EXTRACTION_AI_PREFERENCES) reportReadBusyFailure ??= error;
+              if (failure?.modelBusy && activeAiPreferences === extractionAiPreferences) reportReadBusyFailure ??= error;
               if (failure?.httpStatus === 429
                 || ['CODEX_QUOTA_EXHAUSTED', 'CODEX_RATE_LIMITED', 'CODEX_REQUEST_LIMITED_UNKNOWN'].includes(failure?.code ?? '')) {
                 this.dispatchStopped = true;
@@ -324,7 +335,7 @@ export class ProcessingJobRunner extends EventEmitter {
           // 仅综合任务的锚点不经过提取器；即使任务续跑时原件状态变化，也只允许明确失败。
           const withSerializedFinalization = createReportFinalizationGate({ stopAfterFailure: true });
           const pipeline = assessmentOnly ? null : new DirectOriginalExtractionPipeline(store, jobRuntime, executionGuard,
-            { withSerializedFinalization, semanticReviewPolicy: 'model' });
+            { withSerializedFinalization, semanticReviewPolicy: 'model', modelId: extractionAiPreferences.modelId });
           // 读取槽位只是待执行上限；所有成员/阶段实际发给模型的并发由 runtime 自适应池统一裁定。
           // 明确受限后的原任务逐份完成初读、补核和提交，避免补核排在大量新初读之后。
           // 普通批次仍使用自适应并发；这不是降低正常任务的并发上限。

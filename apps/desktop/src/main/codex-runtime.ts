@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync } from 'node:fs';
-import { aiModelOptionSchema, aiReasoningEffortSchema, runtimeTurnRecoverySchema,
+import { ANTIGRAVITY_MODEL_OPTIONS, aiModelOptionSchema, aiReasoningEffortSchema, isAntigravityModelId, runtimeTurnRecoverySchema,
   type RuntimeTurnRecovery, type RuntimeRecoveryDiagnostic, type AccountState, type AiModelOption, type AiPreferences } from '@contracts';
 import { spawnCodexAppServer, type CodexRpcClient, type RpcRecoveryOptions } from '@codex';
 import { stableHash } from '@core';
@@ -12,6 +12,8 @@ import { CodexTurnFailure, createCodexTurnFailure, getCodexTurnFailureDetails } 
 import { StructuredOutputBudget } from './codex-output-budget.js';
 import { recordRuntimeLifecycle, safeRuntimeCloseCode } from './codex-runtime-diagnostics.js';
 import { FairModelTurnScheduler, MAX_MODEL_TURN_CONCURRENCY, type ModelTurnRelease } from './model-turn-scheduler.js';
+import { resolveAntigravityExecutable, runAntigravityCliTurn,
+  type AntigravityCliTurnInput, type AntigravityCliTurnResult } from './antigravity-runtime.js';
 import type { ReasoningTextDeltaNotification } from '../../../../schemas/codex/0.145.0/ts/v2/ReasoningTextDeltaNotification.js';
 import type { ReasoningSummaryTextDeltaNotification } from '../../../../schemas/codex/0.145.0/ts/v2/ReasoningSummaryTextDeltaNotification.js';
 
@@ -31,6 +33,9 @@ interface RuntimeOptions {
   requestTimeoutMs?: number;
   startupRequestTimeoutMs?: number;
   createClient?: (options: { executable: string; codexHome: string; cwd: string }) => RuntimeClient;
+  /** 可选官方 Antigravity CLI (agy) 路径与执行器，启用后支持 Gemini/Claude 全链路模型。 */
+  antigravityExecutable?: string | null;
+  runAntigravityTurn?: (input: AntigravityCliTurnInput) => Promise<AntigravityCliTurnResult>;
   /** 可降低上限用于受限设备/隔离测试；生产默认自动从 4 路逐步提升到 10 路。 */
   maximumConcurrentTurns?: number;
 }
@@ -232,7 +237,25 @@ export class CodexRuntimeManager extends EventEmitter {
     this.now = options.now ?? (() => new Date());
     this.turnScheduler = new FairModelTurnScheduler(options.maximumConcurrentTurns ?? CODEX_MAX_CONCURRENT_STRUCTURED_TURNS);
     this.createClient = options.createClient ?? ((input) => spawnCodexAppServer(input).client);
-    this.state = initialState(options.runtimeVersion, Boolean(options.executable && existsSync(options.executable)));
+    const codexAvailable = Boolean(options.executable && existsSync(options.executable));
+    this.state = initialState(options.runtimeVersion, codexAvailable || this.hasAntigravityRuntime());
+  }
+
+  private hasAntigravityRuntime(): boolean {
+    return Boolean(
+      this.options.runAntigravityTurn
+      || (this.options.antigravityExecutable && existsSync(this.options.antigravityExecutable))
+    );
+  }
+
+  private antigravityFallbackAccountState(): AccountState {
+    return {
+      status: 'connected',
+      displayLabel: 'Antigravity CLI',
+      quota: { status: 'available', primaryUsedPercent: null, secondaryUsedPercent: null, resetsAt: null },
+      runtimeVersion: this.options.runtimeVersion ?? 'antigravity-cli',
+      lastCheckedAt: this.now().toISOString()
+    };
   }
 
   getState(): AccountState {
@@ -257,7 +280,10 @@ export class CodexRuntimeManager extends EventEmitter {
 
   async refreshAccount(): Promise<AccountState> {
     await this.start();
-    if (!this.client) throw new Error('CODEX_RUNTIME_UNAVAILABLE');
+    if (!this.client) {
+      if (this.hasAntigravityRuntime()) return this.getState();
+      throw new Error('CODEX_RUNTIME_UNAVAILABLE');
+    }
     return this.readAccountForClient(this.client);
   }
 
@@ -290,6 +316,10 @@ export class CodexRuntimeManager extends EventEmitter {
       }
     }
     if (this.client !== client) throw new Error('CODEX_RUNTIME_EXITED');
+    if (!account.account && this.hasAntigravityRuntime()) {
+      this.setState(this.antigravityFallbackAccountState());
+      return this.getState();
+    }
     const displayLabel = account.account?.type === 'chatgpt'
       ? account.account.email ?? `ChatGPT ${account.account.planType}`
       : account.account?.type === 'apiKey' ? 'OpenAI API Key' : account.account?.type === 'amazonBedrock' ? 'Amazon Bedrock' : null;
@@ -382,8 +412,26 @@ export class CodexRuntimeManager extends EventEmitter {
   }
 
   async listModels(): Promise<AiModelOption[]> {
-    await this.start();
-    if (!this.client) throw new Error('CODEX_RUNTIME_UNAVAILABLE');
+    const appendAntigravityModels = (base: AiModelOption[]): AiModelOption[] => {
+      if (!this.hasAntigravityRuntime()) return base;
+      const existingIds = new Set(base.map((item) => item.id));
+      return [
+        ...base,
+        ...ANTIGRAVITY_MODEL_OPTIONS
+          .filter((item) => !existingIds.has(item.id))
+          .map((item) => aiModelOptionSchema.parse(item))
+      ];
+    };
+    try {
+      await this.start();
+    } catch (error) {
+      if (this.hasAntigravityRuntime()) return appendAntigravityModels([]);
+      throw error;
+    }
+    if (!this.client) {
+      if (this.hasAntigravityRuntime()) return appendAntigravityModels([]);
+      throw new Error('CODEX_RUNTIME_UNAVAILABLE');
+    }
     const models: RuntimeModel[] = [];
     let cursor: string | null = null;
     do {
@@ -396,7 +444,7 @@ export class CodexRuntimeManager extends EventEmitter {
       cursor = response.nextCursor;
     } while (cursor);
 
-    return models.flatMap((model) => {
+    const codexModels = models.flatMap((model) => {
       if (model.hidden || !model.inputModalities.includes('text') || !model.inputModalities.includes('image')) return [];
       const supportedReasoningEfforts = model.supportedReasoningEfforts.flatMap((option) => {
         const parsed = aiReasoningEffortSchema.safeParse(option.reasoningEffort);
@@ -415,6 +463,7 @@ export class CodexRuntimeManager extends EventEmitter {
         isDefault: model.isDefault
       })];
     });
+    return appendAntigravityModels(codexModels);
   }
 
   async runStructuredTurn<T>(input: {
@@ -469,6 +518,16 @@ export class CodexRuntimeManager extends EventEmitter {
     if (cancelled) throw cancelled;
     input.assertExecutionActive?.();
     input.assertRequestAllowed?.();
+    if (isAntigravityModelId(input.aiPreferences.modelId)) {
+      return await this.runAntigravityStructuredTurn<T>(input, {
+        startedAtMs,
+        permitGrantedAtMs,
+        controller,
+        run,
+        getCancelled: () => cancelled,
+        markSuccess: () => { successfullyCompleted = !input.resumeOnly; }
+      });
+    }
     await this.start();
     if (cancelled) throw cancelled;
     if (!this.client) throw new Error('CODEX_RUNTIME_UNAVAILABLE');
@@ -755,8 +814,138 @@ export class CodexRuntimeManager extends EventEmitter {
     client?.shutdown();
   }
 
+  private async runAntigravityStructuredTurn<T>(
+    input: Parameters<CodexRuntimeManager['runStructuredTurn']>[0],
+    context: {
+      startedAtMs: number;
+      permitGrantedAtMs: number;
+      controller: AbortController;
+      run: ActiveStructuredRun;
+      getCancelled: () => Error | null;
+      markSuccess: () => void;
+    }
+  ): Promise<{ threadId: string; turnId: string; output: T; metrics: TurnMetrics }> {
+    const executable = this.options.antigravityExecutable !== undefined
+      ? (this.options.antigravityExecutable && existsSync(this.options.antigravityExecutable) ? this.options.antigravityExecutable : null)
+      : resolveAntigravityExecutable();
+    if (!this.options.runAntigravityTurn && !executable) {
+      throw new Error('CODEX_RUNTIME_UNAVAILABLE');
+    }
+    if (this.getState().status !== 'connected') {
+      if (this.options.executable && existsSync(this.options.executable)) {
+        await this.start().catch(() => undefined);
+      }
+      if (this.getState().status !== 'connected' && this.hasAntigravityRuntime()) {
+        this.setState(this.antigravityFallbackAccountState());
+      }
+    }
+    if (context.getCancelled()) throw context.getCancelled()!;
+    if (this.state.status === 'connected') {
+      this.assertExpectedAccountFingerprint(input.expectedAccountFingerprint);
+      context.run.fingerprint = input.expectedAccountFingerprint
+        ?? stableHash({ provider: 'codex-chatgpt', displayLabel: this.state.displayLabel });
+    }
+    input.assertExecutionActive?.();
+    input.assertRequestAllowed?.();
+
+    let recoveryState = input.recovery?.read() ?? null;
+    const persist = (next: RuntimeTurnRecovery) => {
+      input.assertExecutionActive?.();
+      const checked = runtimeTurnRecoverySchema.parse(next);
+      input.recovery?.save(checked);
+      recoveryState = checked;
+    };
+    if (input.resumeOnly) {
+      if (recoveryState?.phase === 'retry_authorized') {
+        persist({ ...recoveryState, phase: 'superseded' });
+      }
+      throw new Error('CODEX_REVIEW_REPARTITION_REQUIRED');
+    }
+    if (recoveryState?.phase === 'superseded') throw new Error('CODEX_REVIEW_REPARTITION_REQUIRED');
+    if (recoveryState !== null && ['turn_starting', 'turn_running'].includes(recoveryState.phase)) {
+      throw new Error('CODEX_START_STATE_UNKNOWN');
+    }
+    if ((recoveryState?.threadStarts ?? 0) >= 3 || (recoveryState?.turnStarts ?? 0) >= 3) {
+      throw new Error('CODEX_START_RECOVERY_EXHAUSTED');
+    }
+
+    const modelStartedAtMs = Date.now();
+    const pendingThreadId = recoveryState?.threadId ?? `agy-pending-${modelStartedAtMs.toString(36)}`;
+    persist({
+      version: 1,
+      phase: 'turn_starting',
+      threadStarts: (recoveryState?.threadStarts ?? 0) + 1,
+      turnStarts: (recoveryState?.turnStarts ?? 0) + 1,
+      threadId: pendingThreadId,
+      turnId: null,
+      turnStartedAt: new Date(modelStartedAtMs).toISOString(),
+      terminalStatus: null,
+      connectionErrorCount: recoveryState?.connectionErrorCount ?? 0,
+      connectionRecoveryStartedAt: null
+    });
+
+    const runner = this.options.runAntigravityTurn ?? runAntigravityCliTurn;
+    const agyResult = await runner({
+      executable: executable ?? '',
+      workingDirectory: this.options.workingDirectory,
+      prompt: input.prompt,
+      ...(input.imagePaths ? { imagePaths: input.imagePaths } : {}),
+      outputSchema: input.outputSchema,
+      aiPreferences: input.aiPreferences,
+      allowWebSearch: input.allowWebSearch === true,
+      timeoutMs: input.timeoutMs ?? this.options.requestTimeoutMs ?? HEALTH_MODEL_TURN_TIMEOUT_MS,
+      signal: context.controller.signal
+    });
+    const modelFinishedAtMs = Date.now();
+    if (context.getCancelled()) throw context.getCancelled()!;
+    if (this.state.status === 'connected') {
+      this.assertExpectedAccountFingerprint(context.run.fingerprint ?? input.expectedAccountFingerprint);
+    }
+    input.assertExecutionActive?.();
+    context.run.threadId = agyResult.threadId;
+    context.run.turn = { threadId: agyResult.threadId, turnId: agyResult.turnId };
+    persist({
+      ...recoveryState!,
+      phase: 'turn_terminal',
+      threadId: agyResult.threadId,
+      turnId: agyResult.turnId,
+      terminalStatus: 'completed'
+    });
+    input.onCompletedResponse?.({
+      threadId: agyResult.threadId,
+      turnId: agyResult.turnId,
+      rawOutput: agyResult.rawOutput
+    });
+    context.markSuccess();
+    return {
+      threadId: agyResult.threadId,
+      turnId: agyResult.turnId,
+      output: restoreCodexOptionalFields(agyResult.parsedOutput, input.outputSchema) as T,
+      metrics: {
+        durationMs: Math.max(0, Date.now() - context.startedAtMs),
+        timingVersion: 2,
+        queueWaitMs: Math.max(0, context.permitGrantedAtMs - context.startedAtMs),
+        runtimeSetupMs: Math.max(0, modelStartedAtMs - context.permitGrantedAtMs),
+        modelDurationMs: Math.max(0, modelFinishedAtMs - modelStartedAtMs),
+        totalDurationMs: Math.max(0, Date.now() - context.startedAtMs),
+        modelStartedAt: new Date(modelStartedAtMs).toISOString(),
+        webSearches: 0,
+        webPageOpens: 0,
+        webPageFinds: 0,
+        webSearchOtherActions: 0,
+        inputTokens: agyResult.inputTokens,
+        outputTokens: agyResult.outputTokens,
+        cachedInputTokens: agyResult.cachedInputTokens
+      }
+    };
+  }
+
   private async startInternal(): Promise<void> {
     if (!this.options.executable || !existsSync(this.options.executable)) {
+      if (this.hasAntigravityRuntime()) {
+        this.setState(this.antigravityFallbackAccountState());
+        return;
+      }
       this.setState(initialState(this.options.runtimeVersion, false));
       throw new Error('CODEX_RUNTIME_UNAVAILABLE');
     }

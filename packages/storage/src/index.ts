@@ -22,7 +22,7 @@ import { aiPreferencesSchema, jobAssessmentOutcomeSchema, memberAssessmentSnapsh
   observationCandidateSchema, reportMetadataCandidateSchema, clinicalContextSchema, updateActionScheduleInputSchema,
   directOriginalDateReviewCheckpointSchema, inspectDirectOriginalDateConsensus, DIRECT_ORIGINAL_DATE_READING_VERSION,
   clinicalContextHasValidSources, reportClinicalContextSchema, sourceManifestSchema, sourceVisualEvidenceSchema,
-  observationStructuredSlotEvidence,
+  observationStructuredSlotEvidence, isSupportedDirectOriginalExtractionModel,
   type ClinicalContext, type ReportClinicalContext } from '@contracts';
 import type {
   ActionItem,
@@ -2418,7 +2418,9 @@ export class WorkspaceStore {
       this.assertJobExecutionActive(options.executionGuard, documentId);
       const attempt = this.db.prepare('SELECT model,reasoning_effort FROM job_attempts WHERE id=? AND job_id=?')
         .get(options.executionGuard.attemptId, options.executionGuard.jobId) as { model: string | null; reasoning_effort: string | null };
-      if (attempt.model !== 'gpt-6.1-sol' || attempt.reasoning_effort !== 'medium') throw new Error('DIRECT_ORIGINAL_MODEL_SCOPE_INVALID');
+      if (!isSupportedDirectOriginalExtractionModel(attempt.model, attempt.reasoning_effort)) {
+        throw new Error('DIRECT_ORIGINAL_MODEL_SCOPE_INVALID');
+      }
       const previous = this.getDocumentExtractionBundle(documentId).manifest;
       const source = this.db.prepare(`SELECT d.status,d.excluded_from_analysis,so.sha256,so.id AS source_object_id
         FROM documents d JOIN source_objects so ON so.id=d.source_object_id WHERE d.id=?`).get(documentId) as
@@ -2446,7 +2448,8 @@ export class WorkspaceStore {
       for (const span of additions) {
         const model = span.modelEvidence;
         const parent = model ? previous.spans.find((candidate) => candidate.id === model.parentSourceSpanId) : null;
-        if (!model || model.engine !== 'codex-original-reading-v1' || model.modelId !== 'gpt-6.1-sol'
+        if (!model || model.engine !== 'codex-original-reading-v1'
+          || !isSupportedDirectOriginalExtractionModel(model.modelId) || model.modelId !== attempt.model
           || model.originalSha256 !== manifest.sha256 || model.originalSourceObjectId !== manifest.sourceObjectId
           || !parent || parent.modelEvidence || parent.visualEvidence || parent.page !== span.page
           || span.spanKind !== 'block' || span.blockId !== `model-original-excerpt:${parent.id}`
@@ -4939,7 +4942,7 @@ export class WorkspaceStore {
     const checkpoint = JSON.parse(row.checkpoint_json) as {
       dateCorrectionAppliedRevision?: string; dateCorrectionReceipt?: { threadId: string; turnId: string }
     };
-    if (!checkpoint.dateCorrectionAppliedRevision && (attempt.model !== 'gpt-6.1-sol' || attempt.reasoning_effort !== 'medium')) {
+    if (!checkpoint.dateCorrectionAppliedRevision && !isSupportedDirectOriginalExtractionModel(attempt.model, attempt.reasoning_effort)) {
       throw new Error('DIRECT_ORIGINAL_MODEL_SCOPE_INVALID');
     }
     const facts = this.storedDateCorrectionFacts(scope.personId, documentId);
@@ -4988,16 +4991,17 @@ export class WorkspaceStore {
         || second.outputHash !== stableHash(second.reading) || first.receipt.threadId === second.receipt.threadId
         || first.receipt.turnId === second.receipt.turnId || first.transmissionId === second.transmissionId
         || chunk.threadId !== second.receipt.threadId || chunk.turnId !== second.receipt.turnId) continue;
-      const transmission = this.db.prepare(`SELECT t.stage,p.proof_version,p.thread_id,p.turn_id,p.output_hash,p.input_signature
+      const transmission = this.db.prepare(`SELECT t.stage,p.proof_version,p.thread_id,p.turn_id,p.output_hash,p.input_signature,a.model,a.reasoning_effort
         FROM ai_transmissions t JOIN job_attempts a ON a.id=t.attempt_id AND a.job_id=t.job_id
         JOIN ai_transmission_receipts p ON p.transmission_id=t.id
-        WHERE t.id=? AND t.job_id=? AND t.consent_id=? AND t.document_id=? AND t.status='completed' AND t.finished_at IS NOT NULL
-        AND a.model='gpt-6.1-sol' AND a.reasoning_effort='medium'`);
+        WHERE t.id=? AND t.job_id=? AND t.consent_id=? AND t.document_id=? AND t.status='completed' AND t.finished_at IS NOT NULL`);
       const receiptsMatch = [first, second].every((read, index) => {
         const receipt = transmission.get(read.transmissionId, guard.jobId, guard.consentId, documentId) as {
-          stage: string; proof_version: string; thread_id: string; turn_id: string; output_hash: string; input_signature: string
+          stage: string; proof_version: string; thread_id: string; turn_id: string; output_hash: string; input_signature: string;
+          model: string | null; reasoning_effort: string | null
         } | undefined;
         return receipt?.stage === (index === 0 ? 'extract' : 'repair_extraction')
+          && isSupportedDirectOriginalExtractionModel(receipt.model, receipt.reasoning_effort)
           && receipt.proof_version === DIRECT_ORIGINAL_DATE_READING_VERSION && receipt.input_signature === chunk.signature
           && receipt.thread_id === read.receipt.threadId && receipt.turn_id === read.receipt.turnId && receipt.output_hash === read.outputHash;
       });
@@ -6100,11 +6104,14 @@ export class WorkspaceStore {
       this.assertJobExecutionActive(input.guard, input.documentId);
       const valid = /^[a-f0-9]{64}$/.test(input.inputSignature) && /^[a-f0-9]{64}$/.test(input.outputHash)
         && input.threadId.trim() && input.turnId.trim();
-      const row = this.db.prepare(`SELECT 1 FROM ai_transmissions t JOIN job_attempts a ON a.id=t.attempt_id
+      const row = this.db.prepare(`SELECT a.model,a.reasoning_effort FROM ai_transmissions t JOIN job_attempts a ON a.id=t.attempt_id
         WHERE t.id=? AND t.job_id=? AND t.attempt_id=? AND t.consent_id=? AND t.document_id=?
-        AND t.stage='review_original_page' AND t.status='sending' AND a.model='gpt-6.1-sol' AND a.reasoning_effort='medium'`)
-        .get(input.transmissionId, input.guard.jobId, input.guard.attemptId, input.guard.consentId, input.documentId);
-      if (!valid || !row) throw new Error('DIRECT_ORIGINAL_VISUAL_RECEIPT_INVALID');
+        AND t.stage='review_original_page' AND t.status='sending'`)
+        .get(input.transmissionId, input.guard.jobId, input.guard.attemptId, input.guard.consentId, input.documentId) as
+        { model: string | null; reasoning_effort: string | null } | undefined;
+      if (!valid || !row || !isSupportedDirectOriginalExtractionModel(row.model, row.reasoning_effort)) {
+        throw new Error('DIRECT_ORIGINAL_VISUAL_RECEIPT_INVALID');
+      }
       this.db.prepare(`INSERT INTO ai_transmission_receipts
         (transmission_id,proof_version,input_signature,thread_id,turn_id,output_hash,created_at) VALUES (?,?,?,?,?,?,?)`)
         .run(input.transmissionId, 'direct-original-visual-review-v1', input.inputSignature,
@@ -6138,8 +6145,10 @@ export class WorkspaceStore {
         JOIN job_attempts a ON a.id=t.attempt_id AND a.job_id=t.job_id WHERE t.id=? AND t.job_id=? AND t.attempt_id=?
         AND t.consent_id=? AND t.document_id=? AND t.status='sending'`).get(input.transmissionId, input.guard.jobId,
         input.guard.attemptId, input.guard.consentId, input.documentId) as { stage: string; model: string; reasoning_effort: string } | undefined;
-      if (!row || !['extract', 'repair_extraction'].includes(row.stage) || row.model !== 'gpt-6.1-sol'
-        || row.reasoning_effort !== 'medium') throw new Error('DIRECT_ORIGINAL_TRANSMISSION_RECEIPT_INVALID');
+      if (!row || !['extract', 'repair_extraction'].includes(row.stage)
+        || !isSupportedDirectOriginalExtractionModel(row.model, row.reasoning_effort)) {
+        throw new Error('DIRECT_ORIGINAL_TRANSMISSION_RECEIPT_INVALID');
+      }
       this.db.prepare(`INSERT INTO ai_transmission_receipts
         (transmission_id,proof_version,input_signature,thread_id,turn_id,output_hash,created_at) VALUES (?,?,?,?,?,?,?)`)
         .run(input.transmissionId, input.proofVersion, input.inputSignature,
@@ -6161,7 +6170,8 @@ export class WorkspaceStore {
         JOIN job_attempts a ON a.id=t.attempt_id AND a.job_id=t.job_id WHERE t.id=? AND t.job_id=? AND t.attempt_id=?
         AND t.consent_id=? AND t.document_id=? AND t.status='sending'`).get(input.transmissionId, input.guard.jobId,
         input.guard.attemptId, input.guard.consentId, input.documentId) as { stage: string; model: string; reasoning_effort: string } | undefined;
-      if (!row || !['extract', 'repair_extraction'].includes(row.stage) || row.model !== 'gpt-6.1-sol' || row.reasoning_effort !== 'medium') {
+      if (!row || !['extract', 'repair_extraction'].includes(row.stage)
+        || !isSupportedDirectOriginalExtractionModel(row.model, row.reasoning_effort)) {
         throw new Error('DATE_CORRECTION_TRANSMISSION_RECEIPT_INVALID');
       }
       this.db.prepare(`INSERT INTO ai_transmission_receipts
@@ -9439,13 +9449,14 @@ export class WorkspaceStore {
       }
       const guard = input.executionGuard;
       this.assertJobExecutionActive(guard, input.documentId);
-      const receipts = this.db.prepare(`SELECT t.id AS transmissionId,t.stage,p.proof_version AS proofVersion,
-        p.input_signature AS inputSignature,p.output_hash AS outputHash,p.thread_id AS threadId,p.turn_id AS turnId
+      const receipts = (this.db.prepare(`SELECT t.id AS transmissionId,t.stage,p.proof_version AS proofVersion,
+        p.input_signature AS inputSignature,p.output_hash AS outputHash,p.thread_id AS threadId,p.turn_id AS turnId,
+        a.model AS model,a.reasoning_effort AS reasoningEffort
         FROM ai_transmissions t JOIN job_attempts a ON a.id=t.attempt_id AND a.job_id=t.job_id
         JOIN ai_transmission_receipts p ON p.transmission_id=t.id
-        WHERE t.job_id=? AND t.consent_id=? AND t.document_id=? AND t.status='completed' AND t.finished_at IS NOT NULL
-        AND a.model='gpt-6.1-sol' AND a.reasoning_effort='medium'`).all(guard.jobId, guard.consentId,
-        input.documentId) as DirectOriginalSourceRefinementReceipt[];
+        WHERE t.job_id=? AND t.consent_id=? AND t.document_id=? AND t.status='completed' AND t.finished_at IS NOT NULL`).all(guard.jobId, guard.consentId,
+        input.documentId) as Array<DirectOriginalSourceRefinementReceipt & { model: string | null; reasoningEffort: string | null }>)
+        .filter((item) => isSupportedDirectOriginalExtractionModel(item.model, item.reasoningEffort));
       const mappings = verifyDirectOriginalSourceRefinementReview({ review: input.sourceRefinementReview,
         documentId: input.documentId, factRevision: this.getFactRevision(input.personId), manifest: currentManifest, receipts });
       const proposals: Array<{ observation: PublishedObservationInput; previous: typeof records[number] }> = [];

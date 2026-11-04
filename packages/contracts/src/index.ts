@@ -896,6 +896,109 @@ export const aiModelOptionSchema = z.object({
 }).strict();
 export type AiModelOption = z.infer<typeof aiModelOptionSchema>;
 
+const ANTIGRAVITY_MODEL_FAMILIES = new Set([
+  'gemini-3.8-flash',
+  'gemini-4-argon',
+  'claude-sonnet-5-5',
+  'claude-opus-5-5'
+]);
+
+const ANTIGRAVITY_CLI_MODEL_PATTERN = /^(gemini-3\.8-flash|gemini-4-argon|claude-sonnet-5-5|claude-opus-5-5)-(low|medium|high)$/u;
+
+export const ANTIGRAVITY_MODEL_OPTIONS: readonly AiModelOption[] = [
+  {
+    id: 'gemini-3.8-flash',
+    displayName: 'Gemini 3.8 Flash (Antigravity)',
+    description: 'Google Antigravity 多模态极速模型，支持原件直读与成员综合分析',
+    supportedReasoningEfforts: [
+      { reasoningEffort: 'low', description: '快速响应' },
+      { reasoningEffort: 'medium', description: '均衡推理' },
+      { reasoningEffort: 'high', description: '深度思考' }
+    ],
+    defaultReasoningEffort: 'high',
+    isDefault: false
+  },
+  {
+    id: 'gemini-4-argon',
+    displayName: 'Gemini 4 Argon (Antigravity)',
+    description: 'Google Antigravity 旗舰多模态推理模型，适合复杂报告提取与跨器官综合',
+    supportedReasoningEfforts: [
+      { reasoningEffort: 'low', description: '快速响应' },
+      { reasoningEffort: 'medium', description: '均衡推理' },
+      { reasoningEffort: 'high', description: '深度思考' }
+    ],
+    defaultReasoningEffort: 'high',
+    isDefault: false
+  },
+  {
+    id: 'claude-sonnet-5-5',
+    displayName: 'Claude Sonnet 5.5 (Antigravity)',
+    description: 'Antigravity 托管 Claude Sonnet 5.5，擅长严谨结构化提取与温和叙事',
+    supportedReasoningEfforts: [
+      { reasoningEffort: 'low', description: '快速响应' },
+      { reasoningEffort: 'medium', description: '均衡推理' },
+      { reasoningEffort: 'high', description: '深度思考' }
+    ],
+    defaultReasoningEffort: 'high',
+    isDefault: false
+  },
+  {
+    id: 'claude-opus-5-5',
+    displayName: 'Claude Opus 5.5 (Antigravity)',
+    description: 'Antigravity 托管 Claude Opus 5.5，适合深度跨器官综合与复杂复核',
+    supportedReasoningEfforts: [
+      { reasoningEffort: 'low', description: '快速响应' },
+      { reasoningEffort: 'medium', description: '均衡推理' },
+      { reasoningEffort: 'high', description: '深度思考' }
+    ],
+    defaultReasoningEffort: 'high',
+    isDefault: false
+  }
+];
+
+export function normalizeAntigravityModelFamily(modelId: string | null | undefined): string | null {
+  if (typeof modelId !== 'string') return null;
+  const trimmed = modelId.trim();
+  if (ANTIGRAVITY_MODEL_FAMILIES.has(trimmed)) return trimmed;
+  const matched = ANTIGRAVITY_CLI_MODEL_PATTERN.exec(trimmed);
+  return matched ? matched[1]! : null;
+}
+
+export function isAntigravityModelId(modelId: string | null | undefined): boolean {
+  return normalizeAntigravityModelFamily(modelId) !== null;
+}
+
+export function resolveAntigravityCliModel(modelId: string, reasoningEffort: AiReasoningEffort): {
+  cliModel: string;
+  cliEffort: 'low' | 'medium' | 'high';
+} {
+  const family = normalizeAntigravityModelFamily(modelId);
+  if (!family) throw new Error('ANTIGRAVITY_MODEL_UNSUPPORTED');
+  const explicitMatch = ANTIGRAVITY_CLI_MODEL_PATTERN.exec(modelId.trim());
+  const cliEffort: 'low' | 'medium' | 'high' = explicitMatch
+    ? (explicitMatch[2] as 'low' | 'medium' | 'high')
+    : reasoningEffort === 'low' ? 'low' : reasoningEffort === 'medium' ? 'medium' : 'high';
+  return {
+    cliModel: `${family}-${cliEffort}`,
+    cliEffort
+  };
+}
+
+/** 原件直读支持锁定的 Codex 提取模型（gpt-6.1-sol/medium）及受信任的 Antigravity 多模态模型。 */
+export function isSupportedDirectOriginalExtractionModel(
+  modelId: string | null | undefined,
+  reasoningEffort?: string | null
+): boolean {
+  if (typeof modelId !== 'string' || !modelId.trim()) return false;
+  if (modelId === 'gpt-6.1-sol') {
+    return reasoningEffort === undefined || reasoningEffort === 'medium';
+  }
+  if (isAntigravityModelId(modelId)) {
+    return reasoningEffort === undefined || aiReasoningEffortSchema.safeParse(reasoningEffort).success;
+  }
+  return false;
+}
+
 export const aiSettingsSchema = z.object({
   preferences: aiPreferencesSchema,
   models: z.array(aiModelOptionSchema)

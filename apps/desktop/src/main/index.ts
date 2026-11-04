@@ -72,6 +72,7 @@ import type { AccountState, AiPreferences, ImportFilesReceipt } from '@contracts
 import { assertSafeInboxDirectory, INGESTION_LIMITS, loadLibreOfficeConverter, renderHeicImagesToPngs, renderPdfPagesToPngs, type LegacyDocConverter } from '@ingestion';
 import { createDemoSnapshot } from '../../../../packages/test-fixtures/src/index.js';
 import { CodexRuntimeManager } from './codex-runtime.js';
+import { resolveAntigravityExecutable } from './antigravity-runtime.js';
 import { createEncryptedBackup, prepareEncryptedRestore, recoverInterruptedWorkspaceSwitch, replaceWorkspaceWithPreparedRestore } from './backup-service.js';
 import { InboxWatcherManager } from './inbox-watcher.js';
 import { ProcessingJobRunner } from './job-runner.js';
@@ -431,9 +432,11 @@ function initializeWorkspaceState(): void {
 
 function initializeRuntime(): void {
   const executable = resolveCodexExecutable();
+  const antigravityExecutable = resolveAntigravityExecutable();
   runtimeManager = new CodexRuntimeManager({
     executable,
-    runtimeVersion: executable ? lockedRuntimeVersion : null,
+    antigravityExecutable,
+    runtimeVersion: executable ? lockedRuntimeVersion : (antigravityExecutable ? 'antigravity-cli' : null),
     codexHome: join(app.getPath('userData'), 'codex-home'),
     workingDirectory: join(app.getPath('userData'), 'runtime-work')
   });
@@ -451,7 +454,7 @@ function initializeRuntime(): void {
       })().catch(() => undefined);
     }
   });
-  if (executable) void runtimeManager.start().catch(() => undefined);
+  if (executable || antigravityExecutable) void runtimeManager.start().catch(() => undefined);
 }
 
 function initializeJobRunner(): void {

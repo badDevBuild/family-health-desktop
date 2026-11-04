@@ -251,7 +251,7 @@ function mapSourceIds<T>(value: T, ids: Map<string, string>): T {
 }
 
 function materialize(reading: DirectOriginalReadingResult, prepared: PreparedOriginalModelInput,
-  current: SourceManifest, excerptReceipts: Record<string, Receipt>) {
+  current: SourceManifest, excerptReceipts: Record<string, Receipt>, modelId = DIRECT_ORIGINAL_MODEL_ID) {
   const parents = new Map(prepared.manifest.spans.map((span) => [span.id, span]));
   const inputKinds = new Map(prepared.unitMappings.map((unit) => [unit.sourceSpanId, unit.inputKind]));
   const ids = new Map<string, string>();
@@ -265,7 +265,7 @@ function materialize(reading: DirectOriginalReadingResult, prepared: PreparedOri
     return { id, documentId: reading.documentId, spanKind: 'block', page: parent.page,
       blockId: `model-original-excerpt:${parent.id}`, lineStart: null, lineEnd: null, quote: excerpt.quote,
       readability: excerpt.clarity === 'clear' ? 'clear' : 'partial', modelEvidence: {
-        version: 1, engine: 'codex-original-reading-v1', modelId: DIRECT_ORIGINAL_MODEL_ID,
+        version: 1, engine: 'codex-original-reading-v1', modelId,
         ...receipt, originalSha256: prepared.originalSha256, originalSourceObjectId: prepared.manifest.sourceObjectId,
         parentSourceSpanId: parent.id, inputKind: inputKinds.get(parent.id)!, role: excerpt.role, clarity: excerpt.clarity } };
   });
@@ -330,7 +330,12 @@ export class DirectOriginalExtractionPipeline {
     private readonly options: { prepareOriginal?: typeof prepareDirectOriginalReport; maxContextBytes?: number;
       verifyOriginalPages?: boolean;
       semanticReviewPolicy?: 'legacy' | 'model';
+      modelId?: string;
       withSerializedFinalization?: WithSerializedDirectOriginalFinalization } = {}) {}
+
+  private get modelId(): string {
+    return this.options.modelId ?? DIRECT_ORIGINAL_MODEL_ID;
+  }
 
   private async reviewPages(documentId: string, signature: string, state: ReadingCheckpoint,
     prepared: PreparedOriginalModelInput, phase: 'before' | 'after'): Promise<VisualPageReview[]> {
@@ -513,7 +518,7 @@ export class DirectOriginalExtractionPipeline {
         mapped: null, admissionPreview: null, fieldReviews: [] as DirectOriginalFieldAdmissionReview[],
         originalMappedExtraction: null };
     }
-    const mapped = materialize(reading, prepared, bundle.manifest, receipts);
+    const mapped = materialize(reading, prepared, bundle.manifest, receipts, this.modelId);
     const originalExtraction = mapped.extraction;
     const modelPolicy = this.options.semanticReviewPolicy === 'model';
     const metadataProjection = modelPolicy ? { metadata: originalExtraction.reportMetadata ?? null, reviews: [] }
@@ -827,7 +832,7 @@ export class DirectOriginalExtractionPipeline {
       const signatureForRules = (rulesVersion: string, promptVersion = EXTRACTION_PROMPT_VERSION) => stableHash({ documentId, originalSha256: prepared.originalSha256,
         ...(supplement ? { supplement } : {}),
         ...(dateCorrection ? { purpose: 'date_correction', jobId: guard.jobId } : {}),
-        modelId: DIRECT_ORIGINAL_MODEL_ID, promptVersion,
+        modelId: this.modelId, promptVersion,
         rulesVersion, units: prepared.unitMappings,
         nativeTextHash: stableHash(prepared.nativeText ?? ''), convertedViewSha256: prepared.convertedViewSha256 ?? null });
       const signature = signatureForRules(ACCEPTANCE_RULES_VERSION);
@@ -891,7 +896,7 @@ export class DirectOriginalExtractionPipeline {
       if (saved.success) state = saved.data;
       else {
         const recoverySignature = stableHash({ checkpointKind: 'direct_original_format_recovery', documentId,
-          sourceObjectId: prepared.manifest.sourceObjectId, originalSha256: prepared.originalSha256, modelId: DIRECT_ORIGINAL_MODEL_ID });
+          sourceObjectId: prepared.manifest.sourceObjectId, originalSha256: prepared.originalSha256, modelId: this.modelId });
         const cachedRecovery = this.store.getExtractionChunkCheckpoint(guard, documentId, recoverySignature);
         const recovered = formatRecoveryCheckpointSchema.safeParse(cachedRecovery?.output);
         if (cachedRecovery && !recovered.success) throw new Error('DIRECT_ORIGINAL_FORMAT_RECOVERY_CHECKPOINT_INVALID');
