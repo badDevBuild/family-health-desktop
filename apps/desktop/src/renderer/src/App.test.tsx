@@ -3005,7 +3005,7 @@ describe('App member display editing', () => {
     fireEvent.change(screen.getByLabelText('推理强度'), { target: { value: 'high' } });
     fireEvent.click(screen.getByRole('button', { name: '保存设置' }));
 
-    await waitFor(() => expect(updateAiPreferences).toHaveBeenCalledWith({ modelId: 'gpt-5.6-terra', reasoningEffort: 'high' }));
+    await waitFor(() => expect(updateAiPreferences).toHaveBeenCalledWith({ modelId: 'gpt-5.6-terra', reasoningEffort: 'high', webSearchEnabled: false }));
   });
 
   it('persists the notification preference with the desktop behavior settings', async () => {

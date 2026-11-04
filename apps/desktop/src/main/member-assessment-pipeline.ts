@@ -699,6 +699,7 @@ export class MemberAssessmentPipeline {
     private readonly modelId = 'codex-account-default',
     private readonly reasoningEffort = 'medium',
     private analysisReferenceDate = new Date().toISOString().slice(0, 10),
+    // 仅供合成回归的默认值；生产入口 job-runner 按用户设置显式传入（默认关闭）。
     private readonly webSearchAllowed = true,
     private readonly knowledgeTransport?: OfficialKnowledgeTransport,
     // 旧流程仅供旧请求重放兼容；实际任务入口显式选择一次模型复核。
@@ -1164,9 +1165,9 @@ export class MemberAssessmentPipeline {
       reviewAudit.registerGenerated(combined, addition.data.claims.map((claim) => claim.id), { ...completed, stage: 'p03' });
       initialCandidate = combined;
     }
-    // 只按本次已授权联网范围读取实际使用的官方公共知识页；不发送患者查询或报告原文。
+    // 由本机按白名单读取实际引用的官方公共知识页；不发送患者查询或报告原文，因此不依赖模型 Web Search 开关。
     // 网页正文是外部待核对材料，不因 HTTP 成功就取得临床支持或发布权限。
-    const knowledgeResult = this.executionGuard && this.transmissionDocumentId && request.webSearchAllowed
+    const knowledgeResult = this.executionGuard && this.transmissionDocumentId
       ? (await resolveAssessmentKnowledgeContent(canonicalizeAssessmentKnowledge(initialCandidate, analysisPackage), { assertActive: assertInputStillAuthorized,
         ...(this.knowledgeTransport ? { transport: this.knowledgeTransport } : {}),
         cacheRead: async (key) => this.store.getAssessmentTurnCheckpoint(this.executionGuard!, this.transmissionDocumentId!,

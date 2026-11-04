@@ -1541,6 +1541,8 @@ describe('ProcessingJobRunner 旧记录续跑兼容（显式旧提取替身）',
         }
         assessmentCalls += 1;
         expect(input.prompt).toContain('ASSESSMENT_REQUEST=');
+        // 用户未开启时成员综合不得使用内置 Web Search。
+        expect(input.allowWebSearch).toBe(false);
         expect(input.aiPreferences).toEqual({ modelId: 'gpt-6.1-sol', reasoningEffort: 'medium' });
         const request = parsePromptValue<AssessmentRequestV3>(input.prompt, 'ASSESSMENT_REQUEST', 'MEMBER_EVIDENCE_PACKAGE');
         const evidence = parsePromptValue<MemberEvidencePackageV3>(input.prompt, 'MEMBER_EVIDENCE_PACKAGE');

@@ -871,12 +871,15 @@ export type AiReasoningEffort = z.infer<typeof aiReasoningEffortSchema>;
 
 export const aiPreferencesSchema = z.object({
   modelId: z.string().min(1),
-  reasoningEffort: aiReasoningEffortSchema
+  reasoningEffort: aiReasoningEffortSchema,
+  // 成员综合是否允许模型使用内置 Web Search。搜索词无法在发送前由应用拦截，因此只有显式 true 才开启。
+  webSearchEnabled: z.boolean().optional()
 }).strict();
 export type AiPreferences = z.infer<typeof aiPreferencesSchema>;
 export const DEFAULT_AI_PREFERENCES: AiPreferences = {
   modelId: 'gpt-6.1-sol',
   reasoningEffort: 'medium'
+  // webSearchEnabled 缺省即关闭。
 };
 
 export const aiModelOptionSchema = z.object({

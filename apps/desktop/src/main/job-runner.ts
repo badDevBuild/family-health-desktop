@@ -409,7 +409,7 @@ export class ProcessingJobRunner extends EventEmitter {
               this.emit('changed');
             }, executionGuard, job.documentIds[0]!,
             analysisAiPreferences.modelId, analysisAiPreferences.reasoningEffort,
-            undefined, true, this.knowledgeTransport, 'model'
+            undefined, analysisAiPreferences.webSearchEnabled === true, this.knowledgeTransport, 'model'
           ).process(job.personId);
           if ('repairDiagnostics' in assessment && assessment.repairDiagnostics) {
             turnUsage.memberAssessmentRepairDiagnostics = assessment.repairDiagnostics;
