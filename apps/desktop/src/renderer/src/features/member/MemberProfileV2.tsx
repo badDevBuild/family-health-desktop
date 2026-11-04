@@ -963,7 +963,7 @@ export function MemberProfileV2({ snapshot, person, onSelectPerson, onOpenEviden
   return <div className="page-stack member-profile-v2">
     <MemberHeader snapshot={snapshot} person={person} onSelectPerson={onSelectPerson} onAddPerson={onAddPerson} onEditPerson={onEditPerson} onArchivedPeople={onArchivedPeople} onUploadReports={onUploadReports} onAddNote={onAddNote} onExport={onExport} onRefreshAssessment={onRefreshAssessment} />
     {person.acceptedFactCount > 0 && person.derivedStatus !== 'current'
-      && !snapshot.jobs.some((job) => job.personLabel === person.displayName
+      && !snapshot.jobs.some((job) => (job.personId ? job.personId === person.id : job.personLabel === person.displayName)
         && ['queued', 'running', 'waiting_auth', 'waiting_quota', 'waiting_user', 'retry_wait'].includes(job.status))
       && (person.assessmentRefreshStatus === 'optional_rules' ? <details className="assessment-refresh-note">
         <summary>现有健康解读可继续查看</summary>

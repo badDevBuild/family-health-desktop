@@ -483,6 +483,7 @@ function isSourceExtractionRepairIssue(issue: OpenExtractionReviewIssue): boolea
 
 export interface StoredJobSummary {
   id: string;
+  personId?: string | null;
   documentIds: string[];
   batchLabel: string;
   personLabel: string | null;
@@ -1221,6 +1222,7 @@ export class WorkspaceStore {
       this.db.pragma('foreign_keys = ON');
       this.db.pragma('journal_mode = WAL');
       this.db.pragma('synchronous = FULL');
+      this.db.pragma('secure_delete = FAST');
       const busyTimeoutMs = options.busyTimeoutMs ?? 5_000;
       if (!Number.isInteger(busyTimeoutMs) || busyTimeoutMs < 0 || busyTimeoutMs > 60_000) throw new Error('SQLITE_BUSY_TIMEOUT_INVALID');
       this.db.pragma(`busy_timeout = ${busyTimeoutMs}`);
@@ -6024,6 +6026,11 @@ export class WorkspaceStore {
     if (result.changes !== 1) throw new Error('AI_TRANSMISSION_NOT_OPEN');
   }
 
+  /** 尚未发往模型即被本地门禁或派发暂停拦截时，撤销未发出的 sending 占位，保持 not_sent。 */
+  cancelUnsentAiTransmission(id: string): void {
+    this.db.prepare(`DELETE FROM ai_transmissions WHERE id = ? AND status = 'sending'`).run(id);
+  }
+
   /** 真实终态原文在 JSON 解码前落盘；坏格式也可核查，绝不从解析结果重造原始回包。 */
   archiveAssessmentResponse(input: CompletedAssessmentResponse & {
     guard: JobExecutionGuard; documentId: string; transmissionId: string | null; stage: string;
@@ -6349,6 +6356,11 @@ export class WorkspaceStore {
         WHERE j.status='running' AND c.purpose='automatic_upload_processing' AND c.revoked_at IS NULL`)
         .all() as Array<{ id: string; person_id: string; checkpoint_json: string; scope_json: string }>;
       this.db.prepare(`
+        UPDATE ai_transmissions
+        SET status = 'unknown', finished_at = ?
+        WHERE status = 'sending'
+      `).run(timestamp);
+      this.db.prepare(`
         UPDATE job_attempts
         SET status = 'failed', error_code = 'APP_RESTART_INTERRUPTED', finished_at = ?
         WHERE status = 'running'
@@ -6603,6 +6615,10 @@ export class WorkspaceStore {
         this.db.prepare(`UPDATE jobs SET checkpoint_json=json_remove(checkpoint_json,'$.assessmentOutcome')
           WHERE id=? AND status='running' AND json_valid(checkpoint_json)`).run(jobId);
       }
+      if (status === 'succeeded' || status === 'completed_with_issues') {
+        this.db.prepare(`UPDATE jobs SET checkpoint_json=json_remove(checkpoint_json,'$.requestLimitRecovery','$.modelBusyRetry')
+          WHERE id=? AND status='running' AND json_valid(checkpoint_json)`).run(jobId);
+      }
       const result = this.db.prepare(`
         UPDATE jobs SET status = ?, lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
         WHERE id = ? AND status = 'running'
@@ -6689,12 +6705,18 @@ export class WorkspaceStore {
       memberAssessmentOutcome?: JobAssessmentOutcome | null;
     };
   }): void {
+    const normalizedErrorCode = !input.errorCode ? null
+      : /^[A-Za-z][A-Za-z0-9_:/.-]{0,120}$/.test(input.errorCode) ? input.errorCode
+      : /^(?:LOCAL_STORAGE_FULL|ENOSPC|SQLITE_FULL)\b/.test(input.errorCode) ? 'LOCAL_STORAGE_FULL'
+      : input.errorCode.startsWith('CODEX_RPC_ERROR:')
+        ? input.errorCode.replace(/(?:\/Users\/[^\s:'"]+|\/private\/[^\s:'"]+|[A-Za-z]:\\[^\s:'"]+)/g, '<path>').slice(0, 200)
+        : 'JOB_INTERNAL_ERROR';
     const result = this.db.prepare(`
       UPDATE job_attempts
       SET status = ?, error_code = ?, thread_id = ?, turn_id = ?, usage_json = ?, finished_at = ?
       WHERE id = ? AND status = 'running'
     `).run(
-      input.status, input.errorCode ?? null, input.threadId ?? null,
+      input.status, normalizedErrorCode, input.threadId ?? null,
       input.turnId ?? null, input.usage ? JSON.stringify(input.usage) : null,
       this.now().toISOString(), input.attemptId
     );
@@ -6782,6 +6804,7 @@ export class WorkspaceStore {
             : labels.failed;
       return {
         id: String(row.id),
+        personId: row.person_id === null ? null : String(row.person_id),
         documentIds: checkpoint.documentIds ?? [],
         batchLabel: `${row.consent_purpose === 'automatic_upload_processing' ? '上传后自动整理' : '手动处理'} · ${new Date(String(row.batch_created_at)).toLocaleString('zh-CN')}`,
         personLabel: row.person_label === null ? null : String(row.person_label),
@@ -10993,7 +11016,14 @@ export class WorkspaceStore {
   }
 
   async createDatabaseSnapshot(destination: string): Promise<void> {
-    await this.db.backup(destination);
+    const resolved = resolve(destination);
+    mkdirSync(dirname(resolved), { recursive: true, mode: 0o700 });
+    if (!this.db.inTransaction) {
+      rmSync(resolved, { force: true });
+      this.db.prepare('VACUUM INTO ?').run(resolved);
+      return;
+    }
+    await this.db.backup(resolved);
   }
 
   async createDatabaseBackup(targetPath: string): Promise<void> {

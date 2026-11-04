@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -55,6 +55,13 @@ describe('本机自动恢复点', () => {
     const store = new WorkspaceStore({ rootDirectory: root, now: () => new Date('2026-09-18T00:00:00Z') });
     await expect(getLocalRecoveryPointStatus(root)).resolves.toMatchObject({ pointCount: 1, latestAt: expect.any(String) });
     await expect(recoveryPointsReferenceSourceHash(root, sourceHash)).resolves.toBe(true);
+    const recoveryDir = join(root, 'recovery-points');
+    writeFileSync(join(recoveryDir, 'orphan.db.tmp'), 'tmp');
+    writeFileSync(join(recoveryDir, 'orphan.db-wal'), 'wal');
+    writeFileSync(join(recoveryDir, 'orphan.db-shm'), 'shm');
+    await ensureLocalRecoveryPoints({ store, now: new Date('2026-09-18T12:00:00Z') });
+    const afterCleanup = readdirSync(recoveryDir);
+    expect(afterCleanup.some((name) => name.startsWith('orphan.'))).toBe(false);
     store.close();
   });
 });

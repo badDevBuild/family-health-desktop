@@ -16,7 +16,8 @@ const safeServiceCodes = new Set([
   'invalid_json_schema', 'context_window_exceeded', 'max_output_tokens', 'insufficient_quota', 'quota_exceeded',
   'usage_limit_exceeded', 'usage_limit_reached', 'credit_balance_exhausted',
   'organization_spend_limit_exceeded', 'project_spend_limit_exceeded', 'organization_usage_limit_exceeded',
-  'rate_limit_exceeded', 'slow_down', 'invalid_api_key', 'authentication_error', 'permission_denied',
+  'rate_limit_exceeded', 'slow_down', 'too_many_requests', 'requests_per_minute_exceeded', 'tokens_per_minute_exceeded',
+  'invalid_api_key', 'authentication_error', 'permission_denied',
   'httpConnectionFailed', 'responseStreamConnectionFailed', 'responseStreamDisconnected', 'responseTooManyFailedAttempts'
 ]);
 
@@ -25,7 +26,9 @@ const quotaTags = new Set([
   'creditbalanceexhausted', 'organizationspendlimitexceeded', 'projectspendlimitexceeded',
   'organizationusagelimitexceeded'
 ]);
-const rateLimitTags = new Set(['ratelimitexceeded', 'slowdown']);
+const rateLimitTags = new Set([
+  'ratelimitexceeded', 'slowdown', 'toomanyrequests', 'requestsperminuteexceeded', 'tokensperminuteexceeded'
+]);
 // 采用运行时的结构化连接分类；重试通知的 message 可能只有 Reconnecting，不能依赖自由文案。
 const connectionFailureTags = new Set(['httpconnectionfailed', 'responsestreamconnectionfailed',
   'responsestreamdisconnected', 'responsetoomanyfailedattempts']);

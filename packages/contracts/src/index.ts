@@ -817,6 +817,7 @@ export type JobAssessmentOutcome = z.infer<typeof jobAssessmentOutcomeSchema>;
 
 export const jobSummarySchema = z.object({
   id: idSchema,
+  personId: idSchema.nullable().optional(),
   batchLabel: z.string(),
   personLabel: z.string().nullable(),
   stage: taskStageSchema,

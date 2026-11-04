@@ -235,4 +235,36 @@ describe('明确额度回执与通用自动恢复分离', () => {
     expect(f.claim()).toBeNull();
     expect(f.store.listStoredJobs()[0]!.status).toBe('cancelled');
   });
+
+  it('恢复成功后清除 requestLimitRecovery，原生异常文本归一为 JOB_INTERNAL_ERROR，未发出或中断传输正确收敛', () => {
+    const f = fixture();
+    const unsentId = f.store.beginAiTransmission({ guard: f.firstAttempt.guard, documentId: f.documentIds[1]!, stage: 'extract' });
+    f.store.cancelUnsentAiTransmission(unsentId);
+    expect(f.store.getDocumentAiTransmissionStatus(f.documentIds[1]!)).toBe('not_sent');
+    f.store.pauseRequestDispatch(f.firstAttempt.guard, 'CODEX_REQUEST_LIMITED_UNKNOWN');
+    f.store.finishJob(f.jobId, 'failed');
+    f.store.finishJobAttempt({
+      attemptId: f.firstAttempt.guard.attemptId,
+      status: 'failed',
+      errorCode: 'TypeError: The "data" argument must be of type string or an instance of Buffer'
+    });
+    const database = new Database(f.store.databasePath, { readonly: true });
+    expect(database.prepare('SELECT error_code FROM job_attempts WHERE id=?').get(f.firstAttempt.guard.attemptId))
+      .toEqual({ error_code: 'JOB_INTERNAL_ERROR' });
+    database.close();
+    f.store.finishJobAttempt = f.store.finishJobAttempt.bind(f.store);
+    const dbWrite = new Database(f.store.databasePath);
+    dbWrite.prepare('UPDATE job_attempts SET error_code=? WHERE id=?').run('CODEX_REQUEST_LIMITED_UNKNOWN', f.firstAttempt.guard.attemptId);
+    dbWrite.close();
+    f.store.retryFailedJob(f.jobId, undefined, f.accountFingerprint);
+    const resumed = f.claim()!;
+    expect(resumed.job.requestLimitRecovery).toBe(true);
+    f.store.beginAiTransmission({ guard: resumed.guard, documentId: f.documentIds[1]!, stage: 'extract' });
+    expect(f.store.getDocumentAiTransmissionStatus(f.documentIds[1]!)).toBe('sending');
+    f.store.finishJob(f.jobId, 'succeeded');
+    f.store.finishJobAttempt({ attemptId: resumed.guard.attemptId, status: 'succeeded' });
+    expect(persistedJob(f.store, f.jobId).checkpoint.requestLimitRecovery).toBeUndefined();
+    f.store.recoverInterruptedJobs();
+    expect(f.store.getDocumentAiTransmissionStatus(f.documentIds[1]!)).toBe('unknown');
+  });
 });

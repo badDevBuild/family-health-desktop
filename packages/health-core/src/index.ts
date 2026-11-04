@@ -16,7 +16,8 @@ export type AcceptanceOutcome =
   | { decision: 'reject'; reasons: string[] };
 
 export function stableHash(value: unknown): string {
-  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  const serialized = JSON.stringify(value);
+  return createHash('sha256').update(serialized ?? 'undefined').digest('hex');
 }
 
 export function validateCoverage(manifest: SourceManifest): string[] {

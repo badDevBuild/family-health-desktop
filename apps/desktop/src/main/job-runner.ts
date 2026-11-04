@@ -62,6 +62,7 @@ function assessmentReasonCode(reason: string): NonNullable<JobAssessmentOutcome[
 
 export class ProcessingJobRunner extends EventEmitter {
   private running = false;
+  private rerunRequested = false;
   private stopped = false;
   private dispatchStopped = false;
   private dispatchFailureCode: string | null = null;
@@ -99,11 +100,17 @@ export class ProcessingJobRunner extends EventEmitter {
   }
 
   async runAvailableJobs(store: WorkspaceStore): Promise<void> {
-    if (this.running || this.stopped || this.stoppedForLocalStorageFull) return;
+    if (this.stopped || this.stoppedForLocalStorageFull) return;
+    if (this.running) {
+      this.rerunRequested = true;
+      return;
+    }
     this.running = true;
-    this.dispatchStopped = false;
-    this.dispatchFailureCode = null;
     try {
+      do {
+        this.rerunRequested = false;
+        this.dispatchStopped = false;
+        this.dispatchFailureCode = null;
       const worker = async () => {
       try {
       while (true) {
@@ -510,9 +517,12 @@ export class ProcessingJobRunner extends EventEmitter {
             : state.quota.status === 'exhausted' || code.includes('QUOTA')
               ? 'waiting_quota'
               : 'failed';
-          store.finishJob(job.id, status);
-          store.finishJobAttempt({ attemptId, status, errorCode: code,
-            threadId: failure?.threadId ?? null, turnId: failure?.turnId ?? null, usage: turnUsage });
+          try {
+            store.finishJob(job.id, status);
+          } finally {
+            store.finishJobAttempt({ attemptId, status, errorCode: code,
+              threadId: failure?.threadId ?? null, turnId: failure?.turnId ?? null, usage: turnUsage });
+          }
           this.emit('terminal', { jobId: job.id, status });
           if (code === 'LOCAL_STORAGE_FULL') {
             // 失败回执已可靠保存：只停止本轮领取，释放空间后的显式手动重试仍可使用同一进程。
@@ -545,6 +555,7 @@ export class ProcessingJobRunner extends EventEmitter {
       const settled = await Promise.allSettled(workers);
       const failures = settled.flatMap((result) => result.status === 'rejected' ? [result.reason] : []);
       if (failures.length > 0) throw selectReportFailure(failures);
+      } while (this.rerunRequested && !this.stopped && !this.dispatchStopped && !this.stoppedForLocalStorageFull);
     } catch (error) {
       if (localResourceFailureCode(error) !== null) {
         this.stoppedForLocalStorageFull = true;

@@ -485,11 +485,14 @@ export class DirectOriginalExtractionPipeline {
       transmissionFinished = true;
       return { ...result, transmissionId, inputSignature };
     } catch (error) {
-      // 守住原始失败；传输已关闭或清理本身失败时，不用二次关闭异常掩盖原因。
+      // 守住原始失败；未实际发出的派发暂停撤销占位，其余中断统一收敛为 unknown，避免残留 sending。
       if (!transmissionFinished && this.store.isOpen()) try {
-        this.guard(documentId);
-        this.store.finishAiTransmission(transmissionId, 'unknown');
-      } catch { /* 撤权或执行已失效时保留旧未知回执，原始异常继续上抛。 */ }
+        if (error instanceof Error && ['CODEX_REQUEST_DISPATCH_PAUSED', 'JOB_RUNNER_STOPPED'].includes(error.message)) {
+          this.store.cancelUnsentAiTransmission(transmissionId);
+        } else {
+          this.store.finishAiTransmission(transmissionId, 'unknown');
+        }
+      } catch { /* 传输已关闭或清理本身失败时，不用二次关闭异常掩盖原始原因。 */ }
       throw error;
     }
   }
@@ -1337,8 +1340,27 @@ export class DirectOriginalExtractionPipeline {
     if (state.repairPartitionRecovery && (state.repairPartitionRecovery.requestSignature !== requestSignature
       || state.repairPartitionRecovery.originalReadingHash !== request.originalReadingHash
       || stableHash(state.repairPartitionRecovery.plan) !== stableHash(plan))) {
-      // 已保存分包不能在授权、事实版本、规则或目标变化后冒充当前读取；保留断点等待正式恢复。
-      throw new Error('DIRECT_ORIGINAL_REPAIR_RECOVERY_SCOPE_CHANGED');
+      const hasSavedResponse = state.repairPartitionRecovery.parts.some((part) => Boolean(part.recovery?.response));
+      if (hasSavedResponse || state.repairPartitionRecovery.originalReadingHash !== request.originalReadingHash) {
+        // 已保存分包不能在授权、事实版本、规则或目标变化后冒充当前读取；保留断点等待正式恢复。
+        throw new Error('DIRECT_ORIGINAL_REPAIR_RECOVERY_SCOPE_CHANGED');
+      }
+      const previousAttempts = new Map(state.repairPartitionRecovery.parts.map((part) => [part.index, part.recovery]));
+      state.repairPartitionRecovery = {
+        version: 1,
+        requestSignature,
+        originalReadingHash: request.originalReadingHash,
+        plan,
+        parts: packets.map((_, index) => {
+          const prior = previousAttempts.get(index);
+          const partSignature = directOriginalSourceRefinementPartSignature(refinementContext, plan, index);
+          return {
+            index,
+            ...(prior ? { recovery: { ...prior, requestSignature: partSignature } } : {})
+          };
+        })
+      };
+      this.saveCheckpoint(documentId, signature, state);
     }
     if (!state.repairPartitionRecovery) {
       if (state.repairRecovery?.response) throw new Error('DIRECT_ORIGINAL_REPAIR_RECOVERY_SCOPE_CHANGED');

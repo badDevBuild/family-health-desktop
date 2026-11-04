@@ -755,11 +755,14 @@ export class MemberAssessmentPipeline {
         transmissionId, inputSignature, ...result });
       return result;
     } catch (error) {
-      // 工作区可能已关闭或任务已撤权；清理失败不能制造迟到写入，也不覆盖真实传输异常。
-      try {
-        this.store.assertJobExecutionActive(this.executionGuard, this.transmissionDocumentId);
-        this.store.finishAiTransmission(transmissionId, 'unknown');
-      } catch { /* 仍保留既有 sending/未知回执，下一次恢复按终态未知处理。 */ }
+      // 工作区可能已关闭或任务已撤权；未发出的派发暂停撤销占位，其余收敛为 unknown。
+      if (this.store.isOpen()) try {
+        if (error instanceof Error && ['CODEX_REQUEST_DISPATCH_PAUSED', 'JOB_RUNNER_STOPPED'].includes(error.message)) {
+          this.store.cancelUnsentAiTransmission(transmissionId);
+        } else {
+          this.store.finishAiTransmission(transmissionId, 'unknown');
+        }
+      } catch { /* 仍保留既有回执，不覆盖真实传输异常。 */ }
       throw error;
     }
   }
@@ -796,13 +799,22 @@ export class MemberAssessmentPipeline {
     };
     assertInputStillAuthorized();
     const current = this.store.listMemberAssessmentSnapshots(personId, true)
-      .find((snapshot) => snapshot.inputSignature === request.inputSignature
-        && snapshot.promptVersion === MEMBER_ASSESSMENT_PROMPT_VERSION
+      .find((snapshot) => snapshot.promptVersion === MEMBER_ASSESSMENT_PROMPT_VERSION
         && snapshot.rulesVersion === MEMBER_ASSESSMENT_RULES_VERSION
         && snapshot.factRevision === built.factRevision
-        && snapshot.contextRevision === built.contextRevision);
+        && snapshot.contextRevision === built.contextRevision
+        && (snapshot.inputSignature === request.inputSignature
+          || (Boolean(this.executionGuard)
+            && snapshot.status === 'current'
+            && snapshot.reviewScopeSignature === built.reviewScopeSignature
+            && snapshot.modelId === this.modelId
+            && snapshot.reasoningEffort === this.reasoningEffort
+            && (evidencePackage.comparisonRequests ?? []).every((req) =>
+              snapshot.claims.some((claim) => claim.topicKey === req.topicKey && Boolean(claim.changeAssessment)))
+            && (evidencePackage.sourceInstructionRequests ?? []).every((req) =>
+              snapshot.actions.some((action) => action.sourceInstructionObservationId === req.observationId)))));
     if (current) return { status: 'skipped', reason: 'signature_current', callCount: 0,
-      snapshotId: current.id, ...executionBinding() };
+      snapshotId: current.id, ...executionBinding(), inputSignature: current.inputSignature };
     let calls = 0;
     // 两个阶段共享预算。前置依赖补救使用第二次机会后，P04 后不能再发第三次 P03。
     let repairTurns = 0;

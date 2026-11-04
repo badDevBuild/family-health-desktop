@@ -44,11 +44,43 @@ async function writeManifest(path: string, input: { kind: 'daily' | 'weekly'; cr
   await rename(temporary, path);
 }
 
+async function removeRecoveryDatabaseArtifacts(root: string, databaseFile: string): Promise<void> {
+  const baseName = databaseFile.slice(0, -3);
+  await Promise.all([
+    rm(join(root, databaseFile), { force: true }),
+    rm(join(root, `${databaseFile}-wal`), { force: true }),
+    rm(join(root, `${databaseFile}-shm`), { force: true }),
+    rm(join(root, `${baseName}.json`), { force: true }),
+    rm(join(root, `${baseName}.json.tmp`), { force: true })
+  ]);
+}
+
 async function rotate(root: string, kind: 'daily' | 'weekly', keep: number): Promise<void> {
   const files = (await readdir(root)).filter((name) => name.startsWith(`${kind}-`) && name.endsWith('.db')).sort().reverse();
   for (const databaseFile of files.slice(keep)) {
-    await rm(join(root, databaseFile), { force: true });
-    await rm(join(root, `${databaseFile.slice(0, -3)}.json`), { force: true });
+    await removeRecoveryDatabaseArtifacts(root, databaseFile);
+  }
+}
+
+async function rotateByMtime(root: string, kind: 'schema-upgrade' | 'processing-rebuild', keep: number): Promise<void> {
+  const names = (await readdir(root)).filter((name) => name.startsWith(`${kind}-`) && name.endsWith('.db'));
+  if (names.length <= keep) return;
+  const entries = await Promise.all(names.map(async (name) => ({ name, stats: await stat(join(root, name)) })));
+  entries.sort((left, right) => right.stats.mtimeMs - left.stats.mtimeMs || right.name.localeCompare(left.name));
+  for (const entry of entries.slice(keep)) {
+    await removeRecoveryDatabaseArtifacts(root, entry.name);
+  }
+}
+
+async function cleanupOrphanSidecars(root: string): Promise<void> {
+  const files = await readdir(root).catch(() => [] as string[]);
+  const dbFiles = new Set(files.filter((name) => name.endsWith('.db')));
+  for (const name of files) {
+    if (name.endsWith('.tmp') || name.endsWith('.tmp-wal') || name.endsWith('.tmp-shm')) {
+      await rm(join(root, name), { force: true });
+    } else if ((name.endsWith('.db-wal') || name.endsWith('.db-shm')) && !dbFiles.has(name.slice(0, -4))) {
+      await rm(join(root, name), { force: true });
+    }
   }
 }
 
@@ -87,6 +119,9 @@ export async function ensureLocalRecoveryPoints(input: {
   }
   await rotate(root, 'daily', 7);
   await rotate(root, 'weekly', 4);
+  await rotateByMtime(root, 'schema-upgrade', 3);
+  await rotateByMtime(root, 'processing-rebuild', 3);
+  await cleanupOrphanSidecars(root);
   return getLocalRecoveryPointStatus(input.store.rootDirectory);
 }
 

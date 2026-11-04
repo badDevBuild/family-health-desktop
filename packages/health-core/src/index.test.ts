@@ -4,6 +4,7 @@ import {
   canTransitionJob,
   determineInvalidation,
   evaluateObservationCandidate,
+  stableHash,
   validateCoverage
 } from './index.js';
 
@@ -41,6 +42,11 @@ const candidate: ObservationCandidate = {
 };
 
 describe('自动接纳规则', () => {
+  it('stableHash 对 undefined 返回稳定 64 位哈希且不抛原生异常', () => {
+    expect(stableHash(undefined)).toMatch(/^[a-f0-9]{64}$/);
+    expect(stableHash(undefined)).toBe(stableHash(undefined));
+  });
+
   it('拒绝不存在的证据引用', () => {
     const bad = { ...candidate, evidence: [{ sourceSpanId: 'made-up', quote: null }] };
     expect(evaluateObservationCandidate(bad, manifest, { personConsistent: true, overwritesUserLockedValue: false }))
