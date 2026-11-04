@@ -87,4 +87,18 @@ describe('综合完整原始回包留存', () => {
       expect(f.db.prepare('SELECT * FROM assessment_response_archives').all()).toHaveLength(0);
     } finally { f.close(); }
   });
+  it('过期清理遇到带发送收据的尝试时只脱敏保留，不违反外键', () => {
+    const f = fixture();
+    try {
+      f.store.finishAiTransmission(f.input.transmissionId, 'completed');
+      f.store.finishJob(f.guard.jobId, 'failed');
+      f.store.finishJobAttempt({ attemptId: f.guard.attemptId, status: 'failed', errorCode: 'CODEX_CONNECTION_FAILED' });
+      const future = new Date(Date.now() + 365 * 86_400_000).toISOString();
+      expect(() => f.store.cleanupTerminalTaskAttempts(future)).not.toThrow();
+      expect(f.db.prepare('SELECT model, error_code FROM job_attempts WHERE id=?').get(f.guard.attemptId))
+        .toEqual({ model: null, error_code: null });
+      expect(f.db.prepare('SELECT COUNT(*) AS n FROM ai_transmissions WHERE attempt_id=?').get(f.guard.attemptId))
+        .toEqual({ n: 1 });
+    } finally { f.close(); }
+  });
 });

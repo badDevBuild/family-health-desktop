@@ -6825,8 +6825,14 @@ export class WorkspaceStore {
       const remove = this.db.prepare('DELETE FROM job_attempts WHERE id=?');
       const minimize = this.db.prepare(`UPDATE job_attempts SET runtime_version=NULL,model=NULL,reasoning_effort=NULL,
         thread_id=NULL,turn_id=NULL,error_code=NULL,usage_json=NULL WHERE id=?`);
+      // 发送收据以 NOT NULL 外键引用尝试；有收据的尝试只能脱敏保留，否则删除会违反外键并让整次清理回滚。
+      const hasTransmission = this.db.prepare('SELECT 1 FROM ai_transmissions WHERE attempt_id=? LIMIT 1');
       let removed = 0;
       for (const row of rows) {
+        if (hasTransmission.get(String(row.id))) {
+          minimize.run(String(row.id));
+          continue;
+        }
         let value: unknown;
         try { value = (JSON.parse(String(row.checkpoint_json ?? '{}')) as { assessmentOutcome?: unknown }).assessmentOutcome; }
         catch { value = null; }
