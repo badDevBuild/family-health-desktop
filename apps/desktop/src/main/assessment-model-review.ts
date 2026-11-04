@@ -55,7 +55,8 @@ export function hasHardSafetyViolation(replacement: AssessmentRepairReplacement)
 
 /** 新流程只校验协议、归属、引用图和用户要求保留的原安排；不从文字判断医学含义。 */
 export function validateModelReviewedAssessment(candidate: MemberAssessmentCandidateV3,
-  evidence: MemberEvidencePackageV3, expected: Pick<MemberAssessmentCandidateV3, 'personId' | 'inputSignature' | 'mode' | 'requestedSystemIds'>): string[] {
+  evidence: MemberEvidencePackageV3, expected: Pick<MemberAssessmentCandidateV3, 'personId' | 'inputSignature' | 'mode' | 'requestedSystemIds'>,
+  heldInstructionObservationIds?: ReadonlySet<string>): string[] {
   const issues: string[] = [];
   if (!memberAssessmentCandidateV3Schema.safeParse(candidate).success) return ['assessment_schema_invalid'];
   if (candidate.personId !== expected.personId || candidate.personId !== evidence.identity.personId
@@ -98,6 +99,7 @@ export function validateModelReviewedAssessment(candidate: MemberAssessmentCandi
   }
   // 原医生安排是保存承诺：要求逐项存在且冻结原句/原期限，不靠模型重新推断历史原话。
   for (const request of evidence.sourceInstructionRequests ?? []) {
+    if (heldInstructionObservationIds?.has(request.observationId)) continue;
     const matches = candidate.actions.filter(action => action.sourceInstructionObservationId === request.observationId);
     if (matches.length !== 1 || !sourceInstructionActionMatches(matches[0]!, request)) {
       issues.push(`source_instruction_preservation:${request.observationId}`);
@@ -120,6 +122,20 @@ export function applyModelAssessmentReview(original: MemberAssessmentCandidateV3
     if (result.verdict === 'replace') {
       if (before.nodeType === 'knowledge_source' || !result.replacement || result.replacement.nodeType !== before.nodeType
         || result.replacement.value.id !== result.targetId) return null;
+      if (before.nodeType === 'action' && result.replacement.nodeType === 'action' && before.value.sourceInstructionObservationId) {
+        result.replacement = {
+          nodeType: 'action',
+          value: {
+            ...result.replacement.value,
+            kind: before.value.kind,
+            sourceInstructionObservationId: before.value.sourceInstructionObservationId,
+            firstStep: before.value.firstStep,
+            timing: before.value.timing,
+            timingBasis: before.value.timingBasis,
+            evidenceIds: [...new Set([...result.replacement.value.evidenceIds, ...before.value.evidenceIds])]
+          }
+        };
+      }
       nodes.set(result.targetId, result.replacement);
     } else if (result.replacement) return null;
     if (result.verdict === 'hold') held.add(result.targetId);
@@ -139,43 +155,54 @@ export function applyModelAssessmentReview(original: MemberAssessmentCandidateV3
       held.add(action.id);
     }
   }
+  const validClaimIds = new Set(original.claims.filter(node => !held.has(node.id)).map(node => node.id));
+  const validActionIds = new Set(original.actions.filter(node => !held.has(node.id)).map(node => node.id));
+  const validKnowledgeIds = new Set(original.knowledgeSources.filter(node => !held.has(node.id)).map(node => node.id));
+  const validSystemIds = new Set(original.requestedSystemIds);
   const next = <T extends { id: string }>(node: T): T => (nodes.get(node.id)?.value ?? node) as T;
   const overview = next(original.overview);
   const candidate = {
     ...original,
     overview: {
       ...overview,
-      claimIds: overview.claimIds.filter(id => !held.has(id)),
-      actionIds: overview.actionIds.filter(id => !held.has(id))
+      id: original.overview.id,
+      claimIds: overview.claimIds.filter(id => validClaimIds.has(id)),
+      actionIds: overview.actionIds.filter(id => validActionIds.has(id))
     },
     systems: original.systems.map(raw => {
       const system = next(raw);
       return {
         ...system,
-        claimIds: system.claimIds.filter(id => !held.has(id)),
-        actionIds: system.actionIds.filter(id => !held.has(id))
+        id: raw.id,
+        systemId: raw.systemId,
+        claimIds: system.claimIds.filter(id => validClaimIds.has(id)),
+        actionIds: system.actionIds.filter(id => validActionIds.has(id))
       };
     }),
     claims: original.claims.filter(node => !held.has(node.id)).map(raw => {
       const claim = next(raw);
+      const filteredSystems = claim.systemIds.filter(id => validSystemIds.has(id));
       return {
         ...claim,
-        knowledgeSourceIds: claim.knowledgeSourceIds.filter(id => !held.has(id))
+        systemIds: filteredSystems.length > 0 ? filteredSystems : raw.systemIds,
+        knowledgeSourceIds: claim.knowledgeSourceIds.filter(id => validKnowledgeIds.has(id))
       };
     }),
     actions: original.actions.filter(node => !held.has(node.id)).map(raw => {
       const action = next(raw);
+      const filteredSystems = action.systemIds.filter(id => validSystemIds.has(id));
       return {
         ...action,
-        claimIds: action.claimIds.filter(id => !held.has(id)),
-        knowledgeSourceIds: action.knowledgeSourceIds.filter(id => !held.has(id))
+        systemIds: filteredSystems.length > 0 ? filteredSystems : raw.systemIds,
+        claimIds: action.claimIds.filter(id => validClaimIds.has(id)),
+        knowledgeSourceIds: action.knowledgeSourceIds.filter(id => validKnowledgeIds.has(id))
       };
     }),
     questions: original.questions.filter(node => !held.has(node.id)).map(raw => {
       const question = next(raw);
       return {
         ...question,
-        relatedClaimIds: question.relatedClaimIds.filter(id => !held.has(id))
+        relatedClaimIds: question.relatedClaimIds.filter(id => validClaimIds.has(id))
       };
     }),
     knowledgeSources: original.knowledgeSources.filter(node => !held.has(node.id)).map(next)

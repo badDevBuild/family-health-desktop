@@ -264,7 +264,7 @@ describe('Antigravity 全链路双 Provider 运行时与契约', () => {
     expect(prompt).toContain('你必须使用只读文件读取工具（如 view_file / read_file）按下列 imageIndex 顺序查看对应的原页图片文件');
 
     const textOnlyPrompt = buildAntigravityPrompt('# P02\n请综合分析', [], false);
-    expect(textOnlyPrompt).toContain('严禁调用任何工具（包括文件读写、终端命令和网页搜索）');
+    expect(textOnlyPrompt).toContain('除系统内置的结构化输出提交外，本轮严禁调用任何文件读写、终端命令或网页搜索工具。');
   });
 
   it('CodexRuntimeManager 合并 Antigravity 模型列表并将 Antigravity 模型路由至 CLI 执行器', async () => {

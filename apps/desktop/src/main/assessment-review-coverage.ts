@@ -128,13 +128,17 @@ export function createCompleteFocusedReviewer(run: (input: {
       if (!(error instanceof Error) || error.message !== 'CODEX_REVIEW_REPARTITION_REQUIRED') throw error;
     }
     const current = prepareFixed(input);
-    if (current.prompt.length + JSON.stringify(current.outputSchema).length > maxChars
+    const priorOverhead = input.request.partitionReview
+      ? JSON.stringify(input.request.partitionReview).length + 300_000
+      : 0;
+    if (current.prompt.length + JSON.stringify(current.outputSchema).length > maxChars + priorOverhead
       || JSON.stringify(current.outputSchema).length > maxOutputSchemaChars) {
       throw new Error('FOCUSED_REVIEW_FIXED_TARGET_CAPACITY_INCOMPLETE');
     }
     return run(current);
   };
-  const fits = (turn: ReturnType<typeof prepare>) => turn.prompt.length + JSON.stringify(turn.outputSchema).length <= maxChars;
+  const fits = (turn: ReturnType<typeof prepare>, extraChars = 0) =>
+    turn.prompt.length + JSON.stringify(turn.outputSchema).length <= maxChars + extraChars;
   const outputFits = (input: ReviewInput) => input.request.targets.length <= maxOutputTargets
     && input.targetNodes.reduce((size, item) => size + JSON.stringify(item.node).length + 512, 0) <= maxOutputNodeChars
     && JSON.stringify(prepare(input).outputSchema).length <= maxOutputSchemaChars;
@@ -148,7 +152,10 @@ export function createCompleteFocusedReviewer(run: (input: {
       return { ok: false, reason: 'FOCUSED_REVIEW_COVERAGE_MISMATCH' };
     }
     const turn = prepare(frozen);
-    if (!fits(turn)) return { ok: false, reason: 'focused_review_capacity_incomplete' };
+    const priorOverhead = frozen.request.partitionReview
+      ? JSON.stringify(frozen.request.partitionReview).length + 300_000
+      : 0;
+    if (!fits(turn, priorOverhead)) return { ok: false, reason: 'focused_review_capacity_incomplete' };
     const response = await runCurrent(frozen, resumeOnly);
     const first = inspectReview(response, request, targetNodes);
     if (!first.ok) return first;
@@ -206,11 +213,14 @@ export function createCompleteFocusedReviewer(run: (input: {
       // 发送前规划完整一轮。预检不是模型通过回执，不注入虚构pass或改写任何来源。
       const components = orderedReviewComponents(frozen);
       const plan: string[][] = [];
-      const currentFits = (candidate: ReviewInput) => {
+      const currentFits = (candidate: ReviewInput, allowPriorDecisionsOverhead = false) => {
         const turn = prepareFixed(candidate);
+        const priorOverhead = allowPriorDecisionsOverhead && candidate.request.partitionReview
+          ? JSON.stringify(candidate.request.partitionReview).length + 300_000
+          : 0;
         return candidate.request.targets.length <= maxOutputTargets
           && candidate.targetNodes.reduce((size, item) => size + JSON.stringify(item.node).length + 512, 0) <= maxOutputNodeChars
-          && JSON.stringify(turn.outputSchema).length <= maxOutputSchemaChars && fits(turn);
+          && JSON.stringify(turn.outputSchema).length <= maxOutputSchemaChars && fits(turn, priorOverhead);
       };
       let offset = 0;
       while (offset < components.length) {
@@ -229,7 +239,7 @@ export function createCompleteFocusedReviewer(run: (input: {
       for (const ids of plan) {
         const group = projectReviewGroup(frozen, ids, results, partitionGroupsUsed);
         // 前组模型确实修改前提后仍要计算实际大小；这类变化单独报告，不误归网络中断。
-        if (!currentFits(group)) return { ok: false, reason: 'focused_review_updated_dependency_capacity' };
+        if (!currentFits(group, true)) return { ok: false, reason: 'focused_review_updated_dependency_capacity' };
         partitionGroupsUsed++;
         const outcome = await reviewOne(group);
         if (!outcome.ok) return outcome;

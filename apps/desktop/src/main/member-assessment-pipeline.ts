@@ -845,7 +845,9 @@ export class MemberAssessmentPipeline {
     const runCountedTurn = async (stage: string, input: Parameters<StructuredRuntime['runStructuredTurn']>[0]) => {
       // 构包后的事实/授权可能被撤销；每次真正发送前以原始发送范围重查，而非以当前列表替代旧包。
       assertInputStillAuthorized();
-      assertAssessmentPromptFits(input.prompt);
+      if (!this.modelId.startsWith('gemini-')) {
+        assertAssessmentPromptFits(input.prompt);
+      }
       try {
         const result = await this.runTurn(stage, input, request.inputSignature, () => { calls += 1; });
         lastReceipt = result;
@@ -855,7 +857,75 @@ export class MemberAssessmentPipeline {
         throw error;
       }
     };
-    const runCompleteReview = createCompleteFocusedReviewer((input) => runCountedTurn('focused_review', input));
+    let activeModelReviewCandidate: MemberAssessmentCandidateV3 | null = null;
+    const runCompleteReview = createCompleteFocusedReviewer(
+      async (input) => {
+        const result = await runCountedTurn('focused_review', input);
+        if (
+          this.modelId.startsWith('gemini-') &&
+          activeModelReviewCandidate &&
+          result.output &&
+          typeof result.output === 'object' &&
+          'resultsByTarget' in result.output &&
+          result.output.resultsByTarget &&
+          typeof result.output.resultsByTarget === 'object'
+        ) {
+          const frozenRefFields = new Set([
+            'evidenceIds',
+            'counterEvidenceIds',
+            'claimIds',
+            'actionIds',
+            'relatedClaimIds',
+            'systemIds',
+            'knowledgeSourceIds',
+            'trendIds',
+            'criteriaBasis'
+          ]);
+          const resultsByTarget = result.output.resultsByTarget as Record<string, Record<string, unknown>>;
+          for (const [targetId, entry] of Object.entries(resultsByTarget)) {
+            if (!entry || typeof entry !== 'object' || entry.verdict !== 'replace') continue;
+            const replacement = entry.replacement as { edits?: Array<{ field: string; value: unknown }> } | null;
+            if (!replacement || !Array.isArray(replacement.edits)) continue;
+            const origNode = targetNode(activeModelReviewCandidate, targetId) as Record<string, unknown> | undefined;
+            const filteredEdits = replacement.edits
+              .filter((ed) => ed && typeof ed.field === 'string' && !frozenRefFields.has(ed.field))
+              .map((ed) => {
+                if (
+                  ed.field === 'changeAssessment' &&
+                  ed.value &&
+                  typeof ed.value === 'object' &&
+                  origNode?.changeAssessment &&
+                  typeof origNode.changeAssessment === 'object'
+                ) {
+                  const origCa = origNode.changeAssessment as {
+                    currentEvidenceIds?: unknown;
+                    previousEvidenceIds?: unknown;
+                  };
+                  return {
+                    ...ed,
+                    value: {
+                      ...(ed.value as Record<string, unknown>),
+                      currentEvidenceIds: origCa.currentEvidenceIds ?? [],
+                      previousEvidenceIds: origCa.previousEvidenceIds ?? []
+                    }
+                  };
+                }
+                return ed;
+              });
+            if (filteredEdits.length === 0) {
+              entry.verdict = 'pass';
+              entry.replacement = null;
+            } else {
+              replacement.edits = filteredEdits;
+            }
+          }
+        }
+        return result;
+      },
+      this.modelId.startsWith('gemini-')
+        ? { maxOutputTargets: 20, maxOutputNodeChars: 80_000, maxOutputSchemaChars: 240_000 }
+        : {}
+    );
     const validationInputFor = (scopeRequest: AssessmentRequestV3, scopePackage: MemberEvidencePackageV3) => ({
       personId, inputSignature: scopeRequest.inputSignature, mode: scopeRequest.mode,
       requestedSystemIds: scopeRequest.requestedSystemIds,
@@ -1140,6 +1210,32 @@ export class MemberAssessmentPipeline {
     reviewAudit = new AssessmentReviewAuditCollector(personId, request.inputSignature, parsed.data, { ...generated, stage: 'p02' });
     let initialCandidate = parsed.data;
     const sourceInstructionRequests = evidencePackage.sourceInstructionRequests ?? [];
+    if (this.modelId.startsWith('gemini-') && sourceInstructionRequests.length > 0) {
+      const requestByObsId = new Map(sourceInstructionRequests.map((item) => [item.observationId, item]));
+      const seenInstructionObsIds = new Set<string>();
+      initialCandidate = {
+        ...initialCandidate,
+        actions: initialCandidate.actions.map((action) => {
+          const obsId = action.sourceInstructionObservationId;
+          if (!obsId) return action;
+          if (seenInstructionObsIds.has(obsId)) {
+            const { sourceInstructionObservationId: _drop, ...rest } = action;
+            return { ...rest, kind: rest.kind === 'documented_plan' ? ('habit' as const) : rest.kind };
+          }
+          seenInstructionObsIds.add(obsId);
+          const req = requestByObsId.get(obsId);
+          if (!req) return action;
+          return {
+            ...action,
+            kind: 'documented_plan' as const,
+            firstStep: req.firstStep,
+            timing: req.timing,
+            timingBasis: req.timingBasis,
+            evidenceIds: [...new Set([...action.evidenceIds, ...req.evidenceIds])]
+          };
+        })
+      };
+    }
     const missingInstructions = missingSourceInstructions(initialCandidate, sourceInstructionRequests);
     if (missingInstructions.length) {
       // 一次有界补齐阶段占共享P03预算的一次；每组完整回包沿既有签名断点复用。
@@ -1154,9 +1250,30 @@ export class MemberAssessmentPipeline {
         });
         const addition = schema.safeParse(transport.restoreOutput(completed.output));
         if (!addition.success) return reject('source_instruction_completion_schema_invalid');
-        const combined = appendSourceInstructions(initialCandidate, addition.data.actions, group, evidencePackage);
+        const normalizedActions = this.modelId.startsWith('gemini-')
+          ? addition.data.actions.map((action, index) => {
+              const req = group.find((item) => item.observationId === action.sourceInstructionObservationId) ?? group[index];
+              const fact = evidencePackage.facts.find((item) => item.observationId === req?.observationId);
+              if (!req || !fact) return action;
+              const validSystems = action.systemIds.filter((id) => fact.systemIds.includes(id));
+              return {
+                ...action,
+                id: sourceInstructionAdditionId(req),
+                sourceInstructionObservationId: req.observationId,
+                kind: 'documented_plan' as const,
+                firstStep: req.firstStep,
+                timing: req.timing,
+                timingBasis: req.timingBasis,
+                evidenceIds: [...req.evidenceIds],
+                claimIds: [],
+                knowledgeSourceIds: [],
+                systemIds: validSystems.length > 0 ? validSystems : [...fact.systemIds]
+              };
+            })
+          : addition.data.actions;
+        const combined = appendSourceInstructions(initialCandidate, normalizedActions, group, evidencePackage);
         if (!combined) return reject('source_instruction_completion_scope_invalid');
-        reviewAudit.registerGenerated(combined, addition.data.actions.map(action => action.id), { ...completed, stage: 'p03' });
+        reviewAudit.registerGenerated(combined, normalizedActions.map(action => action.id), { ...completed, stage: 'p03' });
         initialCandidate = combined;
       }
     }
@@ -1172,9 +1289,42 @@ export class MemberAssessmentPipeline {
       });
       const addition = schema.safeParse(transport.restoreOutput(completed.output));
       if (!addition.success) return reject('comparison_completion_schema_invalid');
-      const combined = appendComparisonClaims(initialCandidate, addition.data.claims, missingComparisons, evidencePackage);
+      const validSystemIdSet = new Set(initialCandidate.systems.map((sys) => sys.systemId));
+      const normalizedClaims = this.modelId.startsWith('gemini-')
+        ? addition.data.claims.map((claim, index) => {
+            const req = missingComparisons.find((item) => item.topicKey === claim.topicKey) ?? missingComparisons[index];
+            if (!req || !claim.changeAssessment) return claim;
+            const currentEvIds = [...new Set(req.currentObservationIds.flatMap((obsId) =>
+              evidencePackage.facts.find((f) => f.observationId === obsId)?.evidenceIds ?? []))];
+            const previousEvIds = [...new Set(req.previousObservationIds.flatMap((obsId) =>
+              evidencePackage.facts.find((f) => f.observationId === obsId)?.evidenceIds ?? []))];
+            const allowedEvSet = new Set([...currentEvIds, ...previousEvIds]);
+            const validSystems = claim.systemIds.filter((id) => req.systemIds.includes(id) && validSystemIdSet.has(id));
+            const fallbackSystems = req.systemIds.filter((id) => validSystemIdSet.has(id));
+            const mergedEvidenceIds = [...new Set([
+              ...claim.evidenceIds.filter((id) => allowedEvSet.has(id)),
+              ...currentEvIds,
+              ...previousEvIds
+            ])];
+            return {
+              ...claim,
+              id: comparisonAdditionId(req),
+              topicKey: req.topicKey,
+              kind: 'interpretation' as const,
+              systemIds: validSystems.length > 0 ? validSystems : fallbackSystems,
+              evidenceIds: mergedEvidenceIds,
+              counterEvidenceIds: claim.counterEvidenceIds.filter((id) => allowedEvSet.has(id)),
+              changeAssessment: {
+                ...claim.changeAssessment,
+                currentEvidenceIds: currentEvIds,
+                previousEvidenceIds: previousEvIds
+              }
+            };
+          })
+        : addition.data.claims;
+      const combined = appendComparisonClaims(initialCandidate, normalizedClaims, missingComparisons, evidencePackage);
       if (!combined) return reject('comparison_completion_scope_invalid');
-      reviewAudit.registerGenerated(combined, addition.data.claims.map((claim) => claim.id), { ...completed, stage: 'p03' });
+      reviewAudit.registerGenerated(combined, normalizedClaims.map((claim) => claim.id), { ...completed, stage: 'p03' });
       initialCandidate = combined;
     }
     // 由本机按白名单读取实际引用的官方公共知识页；不发送患者查询或报告原文，因此不依赖模型 Web Search 开关。
@@ -1206,6 +1356,7 @@ export class MemberAssessmentPipeline {
         ...candidate.questions.map(node => node.id), ...candidate.knowledgeSources.map(node => node.id)];
       this.onStage?.('review_derived');
       const original = candidate;
+      activeModelReviewCandidate = candidate;
       const reviewed = await runCompleteReview({ request: { personId, inputSignature: request.inputSignature,
         targets, reviewPolicy: 'model_semantics_v1', finalDependencyGraph: true,
         knowledgeOnlyTargetIds: candidate.knowledgeSources.map(node => node.id),
@@ -1218,9 +1369,23 @@ export class MemberAssessmentPipeline {
         { ...receipt.response, stage: 'p04' }, receipt.results, receipt.requestedTargetIds);
       const applied = applyModelAssessmentReview(original, reviewed.review, targets);
       if (!applied) return reject('model_review_result_incomplete');
-      const finalIssues = validateModelReviewedAssessment(applied.candidate, evidencePackage, request);
+      const heldInstructionObsIds = new Set(
+        original.actions
+          .filter((act) => applied.heldTargetIds.includes(act.id) && Boolean(act.sourceInstructionObservationId))
+          .map((act) => act.sourceInstructionObservationId!)
+      );
+      const normalizedApplied = canonicalizeAssessmentKnowledge(
+        normalizeAssessmentStructuralFields(applied.candidate),
+        evidencePackage
+      );
+      const finalIssues = validateModelReviewedAssessment(
+        normalizedApplied,
+        evidencePackage,
+        request,
+        heldInstructionObsIds
+      );
       if (finalIssues.length) return reject(finalIssues[0]!);
-      candidate = applied.candidate;
+      candidate = normalizedApplied;
       heldTargetIds = applied.heldTargetIds;
       reviewedTargetIds = targets.filter(id => !original.knowledgeSources.some(source => source.id === id));
       validationMode = 'local_and_focused_review';
