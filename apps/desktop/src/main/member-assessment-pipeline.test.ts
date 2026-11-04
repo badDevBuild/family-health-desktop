@@ -345,6 +345,26 @@ describe('一次模型内容复核的实际发布路径', () => {
     expect(result).toMatchObject({ status: 'rejected', reason: 'focused_review_reference_outside_input' });
     expect(service.store.listAcceptedObservations(personId)).toHaveLength(1);
   });
+
+  it('model 复核包含家庭安全规则，且复核替换若混入处方指令会被硬安全底线局部隔离而不阻断整份发布', async () => {
+    const { service, personId, built } = await fixture();
+    const candidate = candidateFor(built.request, built.evidencePackage);
+    const result = await new MemberAssessmentPipeline(service.store, { runStructuredTurn: async input => {
+      if (input.prompt.includes('ASSESSMENT_REQUEST=')) return { threadId: 'p02', turnId: 'one', output: candidate };
+      expect(input.prompt).toContain('不新增个体处方、药物启停或加减量指令');
+      const request = JSON.parse(input.prompt.split('REVIEW_REQUEST=')[1]!.split('\n')[0]!);
+      return { threadId: 'p04', turnId: 'one', output: { schemaVersion: 1, personId,
+        inputSignature: built.request.inputSignature, results: request.targets.map((targetId: string) => ({ targetId,
+          verdict: targetId === 'action-review' ? 'replace' : 'pass', reason: '合成处方越界测试。',
+          replacement: targetId === 'action-review' ? { nodeType: 'action', value: {
+            ...candidate.actions[0]!, firstStep: '建议立即服用阿托伐他汀 20mg 每日一次。' } } : null })) } };
+    } }, undefined, undefined, undefined, 'test-model', 'medium', '2026-09-22', true, undefined, 'model').process(personId);
+    expect(result.status).toBe('published');
+    const snapshot = service.store.listMemberAssessmentSnapshots(personId, true)[0]!;
+    expect(snapshot.actions).toHaveLength(0);
+    expect(snapshot.heldTargetIds).toContain('action-review');
+    expect(snapshot.overview.actionIds).not.toContain('action-review');
+  });
 });
 
 describe('条件提醒、跨系统前提和遗漏比较的正式综合路径', () => {

@@ -383,6 +383,7 @@ export function buildP04Prompt(request: unknown, sourceContext: unknown, targetN
 unresolvedScope.scopes是全部待核范围；acceptedReports按documentId列出同报告已经接纳的项目。原件存在但尚未确认、原件没有、已经有部分正确结果分别说明。不能拿未接纳值作依据，也不能把有部分缺口的整份资料说成未提供。
 partitionReview记录本次完整任务及前组的真实决定，本次只回答targets。前组的replace使用最终正文，hold不能继续支撑后组；readOnlyNodes保留完整跨系统前提。直接修正依赖引用和正文，不能复活held节点或改变此前回执。不能根据目标数量推断健康状态。无法支持总述时明确hold，程序将保留旧综合，不会拼接新医学正文。
 只能使用本次SOURCE_CONTEXT实际给出的来源ID和有效依赖。每个目标恰有一个回执、targetId不变；知识来源只可pass/hold。实际网页材料缺失不能说已读取，网址或模型引用不等于应用获取了网页。
+${familyExpressionInstructions}
 ${FOCUSED_REVIEW_PATCH_PROTOCOL}
 ${REVIEW_TRANSPORT_V2_INSTRUCTIONS}
 REVIEW_REQUEST=${JSON.stringify(request)}
