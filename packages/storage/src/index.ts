@@ -9,7 +9,7 @@ import { reportFindingPageScope } from './report-source-page-scope.js';
 import { accountReportReading, type ReportReadingAccountingInput } from './report-reading-accounting.js';
 export { accountReportReading, type ReportReadingAccountingInput } from './report-reading-accounting.js';
 import { reportReadingAuditSchema, type ReportReadingAudit, runtimeTurnRecoverySchema, runtimeRecoveryDiagnosticSchema,
-  type RuntimeTurnRecovery, type RuntimeRecoveryDiagnostic, reportSupplementScopeSchema, type ReportSupplementScope } from '@contracts';
+  type RuntimeTurnRecovery, type RuntimeRecoveryDiagnostic, reportSupplementScopeSchema, type ReportSupplementScope, type AiDataRecipient } from '@contracts';
 import { AUTOMATIC_UPLOAD_INTENTS_SQL, AutomaticUploadIntentStore } from './automatic-upload-intents.js';
 import { assessmentKnowledgeRetrievalDiagnosticSchema, type AssessmentKnowledgeRetrievalDiagnostic } from './assessment-knowledge-diagnostic.js';
 import { assessmentRejectionDiagnosticSchema, type AssessmentRejectionDiagnostic } from './assessment-rejection-diagnostic.js';
@@ -296,6 +296,8 @@ export interface WorkspaceStoreOptions {
   now?: () => Date;
   busyTimeoutMs?: number;
   failureInjector?: (point: 'after_source_object_insert' | 'during_schema_migration') => void;
+  /** 新建 AI 处理授权时的数据接收方；由当前所选模型的服务方决定，缺省为 Codex。 */
+  resolveDataRecipient?: () => AiDataRecipient;
 }
 
 export interface SourceObjectInput {
@@ -1199,6 +1201,7 @@ export class WorkspaceStore {
   private readonly db: Database.Database;
   private readonly now: () => Date;
   private readonly failureInjector?: WorkspaceStoreOptions['failureInjector'];
+  private readonly resolveDataRecipient: () => AiDataRecipient;
 
   constructor(options: WorkspaceStoreOptions) {
     this.rootDirectory = resolve(options.rootDirectory);
@@ -1207,6 +1210,7 @@ export class WorkspaceStore {
     this.schemaBackupDirectory = join(this.rootDirectory, 'recovery-points');
     this.now = options.now ?? (() => new Date());
     this.failureInjector = options.failureInjector;
+    this.resolveDataRecipient = options.resolveDataRecipient ?? (() => 'OpenAI/Codex');
     if (existsSync(this.databasePath)) {
       const probe = new Database(this.databasePath, { readonly: true, fileMustExist: true });
       try {
@@ -4001,6 +4005,8 @@ export class WorkspaceStore {
     allowScheduledAiProcessing: boolean;
     accountFingerprint: string | null;
     consentVersion: number;
+    /** 授权时确认的数据接收方；缺省为既有 Codex 路径。 */
+    recipient?: AiDataRecipient;
   }): InboxBindingSummary {
     const bindingId = randomUUID();
     const consentId = randomUUID();
@@ -4023,10 +4029,11 @@ export class WorkspaceStore {
       this.db.prepare(`
         INSERT INTO consents (
           id, scope_json, recipient, purpose, account_fingerprint, version, granted_at, revoked_at
-        ) VALUES (?, ?, 'OpenAI/Codex', ?, ?, ?, ?, NULL)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
       `).run(
         consentId,
         JSON.stringify(scope),
+        input.recipient ?? this.resolveDataRecipient(),
         input.allowScheduledAiProcessing ? 'scheduled_health_report_processing' : 'local_import_only',
         input.accountFingerprint,
         input.consentVersion,
@@ -4475,7 +4482,7 @@ export class WorkspaceStore {
     }
     const assertRepairConsent = (consentId: string | null | undefined): void => {
       const consent = consentId ? this.db.prepare(`SELECT scope_json, account_fingerprint FROM consents
-        WHERE id=? AND revoked_at IS NULL AND recipient='OpenAI/Codex' AND purpose='manual_health_report_processing'`)
+        WHERE id=? AND revoked_at IS NULL AND recipient IN ('OpenAI/Codex','Google/Antigravity') AND purpose='manual_health_report_processing'`)
         .get(consentId) as { scope_json: string; account_fingerprint: string | null } | undefined : undefined;
       const scope = consent ? JSON.parse(consent.scope_json) as { type?: string; documentIds?: string[]; personIds?: string[]; stages?: string[] } : null;
       if (!consent?.account_fingerprint || !scope || scope.type !== 'manual_batch'
@@ -4619,6 +4626,7 @@ export class WorkspaceStore {
     promptVersion: string;
     rulesVersion: string;
     authorizationEpoch: number;
+    recipient?: AiDataRecipient;
   }): { batchId: string; idempotent: boolean } {
     return this.db.transaction(() => {
       if (input.authorizationEpoch !== this.getAutomaticUploadAuthorizationEpoch()) {
@@ -4643,9 +4651,9 @@ export class WorkspaceStore {
       if (documentIds.some((id) => processingIds.has(id))) throw new Error('DOCUMENT_ALREADY_IN_PROCESSING');
       const consentId = randomUUID();
       this.db.prepare(`INSERT INTO consents
-        (id,scope_json,recipient,purpose,account_fingerprint,version,granted_at,revoked_at)
-        VALUES (?,?,'OpenAI/Codex','automatic_upload_processing',?,?,?,NULL)`)
-        .run(consentId, JSON.stringify({ type: 'manual_batch', automaticUpload: true,
+        (id,recipient,scope_json,purpose,account_fingerprint,version,granted_at,revoked_at)
+        VALUES (?,?,?,'automatic_upload_processing',?,?,?,NULL)`)
+        .run(consentId, input.recipient ?? this.resolveDataRecipient(), JSON.stringify({ type: 'manual_batch', automaticUpload: true,
           documentIds, personIds: [input.personId], uploadSources, includeRelevantHistory: true,
           includeCurrentMemberHistory: true, historicalObservationIds: this.listAcceptedObservations(input.personId).map((item) => item.id),
           stages: ['extract','review_facts','analyze','guidance','review_derived','system_analysis','system_review','publish'] }),
@@ -4777,6 +4785,12 @@ export class WorkspaceStore {
           OR json_extract(j.checkpoint_json,'$.modelBusyRetry.nextRetryAt')<=?) LIMIT 1`).get(this.now().toISOString()));
   }
 
+  /** 读取授权记录确认的数据接收方；执行前用来核对是否与实际模型服务方一致。 */
+  getConsentRecipient(consentId: string): string | null {
+    const row = this.db.prepare(`SELECT recipient FROM consents WHERE id = ?`).get(consentId) as { recipient: string } | undefined;
+    return row?.recipient ?? null;
+  }
+
   createManualProcessingConsent(input: {
     documentIds: string[];
     personIds: string[];
@@ -4786,6 +4800,7 @@ export class WorkspaceStore {
     assessmentOnly?: true;
     dateCorrectionDocumentId?: string;
     supplementScopes?: ReportSupplementScope[];
+    recipient?: AiDataRecipient;
   }): string {
     if (input.supplementScopes?.length && (input.assessmentOnly || input.dateCorrectionDocumentId
       || input.supplementScopes.some(scope => !input.documentIds.includes(scope.documentId)
@@ -4814,7 +4829,7 @@ export class WorkspaceStore {
     this.db.prepare(`
       INSERT INTO consents (
         id, scope_json, recipient, purpose, account_fingerprint, version, granted_at, revoked_at
-      ) VALUES (?, ?, 'OpenAI/Codex', 'manual_health_report_processing', ?, ?, ?, NULL)
+      ) VALUES (?, ?, ?, 'manual_health_report_processing', ?, ?, ?, NULL)
     `).run(
       id,
       JSON.stringify({
@@ -4829,6 +4844,7 @@ export class WorkspaceStore {
         stages: input.assessmentOnly ? ['analyze', 'review_derived', 'publish']
           : ['extract', 'review_facts', 'analyze', 'guidance', 'review_derived', 'system_analysis', 'system_review', 'publish']
       }),
+      input.recipient ?? this.resolveDataRecipient(),
       input.accountFingerprint,
       input.version,
       this.now().toISOString()
@@ -9960,7 +9976,7 @@ export class WorkspaceStore {
         if (!guard || !this.getJobRepairDocumentIds(guard.jobId).has(input.documentId)
           || supplement || dateCorrection) throw new Error('COMMITTED_MAINTENANCE_SCOPE_REQUIRED');
         const authorization = this.db.prepare(`SELECT j.stage, j.checkpoint_json, c.scope_json FROM jobs j
-          JOIN consents c ON c.id=? AND c.revoked_at IS NULL AND c.recipient='OpenAI/Codex'
+          JOIN consents c ON c.id=? AND c.revoked_at IS NULL AND c.recipient IN ('OpenAI/Codex','Google/Antigravity')
             AND c.purpose='manual_health_report_processing' WHERE j.id=?`).get(guard.consentId, guard.jobId) as {
           stage: string; checkpoint_json: string; scope_json: string;
         } | undefined;

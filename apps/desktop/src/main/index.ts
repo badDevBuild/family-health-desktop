@@ -11,6 +11,7 @@ import {
   accountStateSchema,
   adoptMemberAssessmentActionInputSchema,
   adoptLifestyleProposalInputSchema,
+  aiDataRecipientForModel,
   aiPreferencesSchema,
   aiSettingsSchema,
   archivePersonInputSchema,
@@ -165,7 +166,9 @@ function openPersonalWorkspace(rootDirectory: string, workspaceName: string): Pe
     workspaceName,
     () => new Date(),
     () => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
-    resolveLegacyDocConverter()
+    resolveLegacyDocConverter(),
+    // 新授权记录的接收方跟随当前所选模型的服务方（Codex 或 Antigravity）。
+    () => aiDataRecipientForModel(readDesktopState().aiPreferences.modelId)
   );
 }
 
@@ -1330,6 +1333,10 @@ function registerIpc(): void {
       return { ok: false, error: { code: 'DIRECTORY_SELECTION_EXPIRED', messageKey: 'inbox.selection_expired', retryable: true, correlationId: randomUUID() } };
     }
     const account = currentAccountState();
+    if (input.allowScheduledAiProcessing
+      && input.confirmedDataRecipient !== aiDataRecipientForModel(readDesktopState().aiPreferences.modelId)) {
+      return { ok: false, error: { code: 'CONSENT_RECIPIENT_MISMATCH', messageKey: 'inbox.binding_failed', retryable: true, correlationId: randomUUID() } };
+    }
     if (input.allowScheduledAiProcessing && account.status !== 'connected') {
       return { ok: false, error: { code: 'ACCOUNT_REQUIRED_FOR_AI_CONSENT', messageKey: 'inbox.account_required', retryable: true, action: 'login', correlationId: randomUUID() } };
     }
@@ -1457,6 +1464,7 @@ function registerIpc(): void {
     getWorkspace: () => activeWorkspaceMode === 'personal' ? personalWorkspace : null,
     isRebuildRunning: () => processingRebuildRunning,
     currentAccountState,
+    currentDataRecipient: () => aiDataRecipientForModel(readDesktopState().aiPreferences.modelId),
     ensureRecoveryPointBeforeWrite,
     runAvailableJobs: (workspace) => { void jobRunner?.runAvailableJobs(workspace.store); }
   }));

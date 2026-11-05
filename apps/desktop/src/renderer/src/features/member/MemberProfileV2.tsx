@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+import { useAiRecipient } from '../../ai-recipient';
 import { Activity, AlertTriangle, Archive, CalendarClock, Check, ChevronDown, ChevronRight, FileCheck2, FileText, LoaderCircle, Plus, RefreshCw, Search, ShieldCheck, Upload } from 'lucide-react';
 import type { AdoptLifestyleProposalInput, BodySystemDetailV2, BodySystemId, BodySystemSummaryV2, ConceptReviewBundle, DashboardSnapshot, HealthAction, HealthEventDetailV2, HealthEventV2, InboxItem, LifestylePlanV2, MemberAssessmentSnapshotV3, MemberEvidenceRef, MemberOverviewV2, MetricSeriesDetailV2, PersonSummary, Result, SetConceptMappingInput, UpdateReportMetadataInput } from '@contracts';
 import { assessmentChangeLabel } from '@contracts';
@@ -524,6 +525,7 @@ export function MemberProfileV2({ snapshot, person, onSelectPerson, onOpenEviden
   onDeleteDocument(document: InboxItem): void;
   onDeletedDocuments(): void;
 }) {
+  const recipient = useAiRecipient();
   const [tab, setTab] = useState<MemberTab>('overview');
   const [overview, setOverview] = useState<MemberOverviewV2 | null>(null);
   const [overallExpanded, setOverallExpanded] = useState(false);
@@ -1078,7 +1080,7 @@ export function MemberProfileV2({ snapshot, person, onSelectPerson, onOpenEviden
       {assessmentAdoptionError && <p role="alert" className="form-error">这项行动暂时没有加入。若资料已更新，请刷新成员档案后重试；原有行动未改变。</p>}
     </>}
     {!loading && tab === 'sources' && <section className="panel">
-      <div className="panel__heading"><div><span className="eyebrow">原始资料</span><h2>报告与原始资料</h2><p>上传后由 OpenAI/Codex 自动整理报告并生成健康看板，使用本次原件、该成员必要的既有记录和本人补充信息。</p></div><button className="primary-button" onClick={() => onUploadReports(person.id)}><Upload size={17} aria-hidden="true" /> 上传报告</button></div>
+      <div className="panel__heading"><div><span className="eyebrow">原始资料</span><h2>报告与原始资料</h2><p>上传后由 {recipient} 自动整理报告并生成健康看板，使用本次原件、该成员必要的既有记录和本人补充信息。</p></div><button className="primary-button" onClick={() => onUploadReports(person.id)}><Upload size={17} aria-hidden="true" /> 上传报告</button></div>
       <p className="body-copy">可查看原件，或管理哪些资料用于健康解读。</p>
       {personDocuments.length > 0 ? <div className="source-document-list">{personDocuments.map((document) => {
         const presentation = reportProcessingPresentation(document, snapshot.reviews);

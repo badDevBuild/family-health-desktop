@@ -64,6 +64,15 @@ describe('正式手动处理 IPC 范围传递', () => {
     expect(await f.handler(null, { ...request, documentIds: ['synthetic-doc'], readingScope: 'unresolved_pages' })).toMatchObject({ ok: false });
     expect(f.processNow).not.toHaveBeenCalled(); expect(f.runAvailableJobs).not.toHaveBeenCalled();
   });
+  it('确认的接收方必须等于当前模型服务方，不一致时不排队', async () => {
+    const f = fixture();
+    const handler = createProcessNowHandler({ ...f, currentDataRecipient: () => 'Google/Antigravity' });
+    expect(await handler(null, request)).toMatchObject({ ok: false, error: { code: 'CONSENT_RECIPIENT_MISMATCH' } });
+    expect(f.processNow).not.toHaveBeenCalled(); expect(f.runAvailableJobs).not.toHaveBeenCalled();
+    expect(await handler(null, { ...request, confirmedDataRecipient: 'Google/Antigravity' }))
+      .toEqual({ ok: true, data: { batchId: 'synthetic-batch' }, revision: 1 });
+    expect(f.processNow).toHaveBeenCalledTimes(1);
+  });
   it('非信任发送者和演示工作区不能调用正式服务', async () => {
     const f = fixture();
     f.validateSender.mockImplementationOnce(() => { throw new Error('UNTRUSTED_SENDER'); });

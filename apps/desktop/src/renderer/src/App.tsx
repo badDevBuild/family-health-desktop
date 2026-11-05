@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { AiRecipientContext, readingModelLabel, useAiRecipient } from './ai-recipient';
 import {
   Activity,
   Archive,
@@ -30,7 +31,7 @@ import {
   UsersRound,
   X
 } from 'lucide-react';
-import { DEFAULT_AI_PREFERENCES, updateActionScheduleInputSchema } from '@contracts';
+import { aiDataRecipientForModel, DEFAULT_AI_PREFERENCES, updateActionScheduleInputSchema } from '@contracts';
 import type { UpdateActionScheduleInput } from '@contracts';
 import type { ProcessingRebuildReceipt } from '@contracts';
 import type { ActionItem, AiModelOption, AiPreferences, AiReasoningEffort, BodySystemSummaryV2, CreateActionItemInput, CreateManualNoteInput, DashboardSnapshot, DeletedDocumentSummary, DiagnosticBundle, DisplayPreferences, ExportMemberSummaryInput, ImportFilesReceipt, InboxBindingSummary, InboxItem, JobSummary, ManualNote, MemberOverviewV2, Person, PersonSummary, ResolveReviewInput, ReviewIssue, UpdatePersonDisplayInput } from '@contracts';
@@ -283,6 +284,7 @@ function HomePage({ snapshot, selectedPersonId, onSelectPerson, onNavigate, onAd
   onNavigate(page: Page): void;
   onAddPerson(): void;
 }) {
+  const recipient = useAiRecipient();
   const selected = snapshot.persons.find((person) => person.id === selectedPersonId) ?? snapshot.persons[0];
   return (
     <div className="page-stack family-overview">
@@ -312,7 +314,7 @@ function HomePage({ snapshot, selectedPersonId, onSelectPerson, onNavigate, onAd
           <div>
             <span className="eyebrow">从第一份资料开始</span>
             <h2>为 {selected.displayName} 添加一份健康资料</h2>
-            <p>支持 PDF、图片、DOCX 和纯文本。上传后由 OpenAI/Codex 自动整理报告并生成健康看板。</p>
+            <p>支持 PDF、图片、DOCX 和纯文本。上传后由 {recipient} 自动整理报告并生成健康看板。</p>
           </div>
           <button className="primary-button" onClick={() => onNavigate('inbox')}><Plus size={18} /> 前往收件箱</button>
         </section>
@@ -494,10 +496,11 @@ function PersonalDocumentsView({ snapshot, personId, onOpenEvidence, onImport, o
   onDelete(document: InboxItem): void;
   onDeletedDocuments(): void;
 }) {
+  const recipient = useAiRecipient();
   const [visibleCount, setVisibleCount] = useState(50);
   const documents = snapshot.inbox.filter((item) => item.personId === personId);
   const visibleDocuments = documents.slice(0, visibleCount);
-  return <section className="panel"><div className="panel__heading"><div><span className="eyebrow">原始资料</span><h2>资料与证据</h2><p>上传后由 OpenAI/Codex 自动整理报告并生成健康看板，使用本次原件、该成员必要的既有记录和本人补充信息。</p></div><div className="button-row"><StatusBadge tone="neutral">显示 {Math.min(visibleCount, documents.length)} / {documents.length} 份</StatusBadge><button className="secondary-button" onClick={onDeletedDocuments}><Trash2 size={17} /> 已删除资料</button><button className="secondary-button" onClick={onImport}><Plus size={17} /> 添加资料</button></div></div>{documents.length > 0 ? <><div className="document-list">{visibleDocuments.map((document) => <article className="document-row" key={document.id}><button className="document-row__open" onClick={() => onOpenEvidence({ title: document.displayName, label: document.sourceLabel, quote: '正在打开原始资料…', meta: `${document.format} · 导入于 ${formatDateTime(document.discoveredAt)}`, documentId: document.id })}><span className="file-icon"><FileText size={20} /></span><span><strong>{document.displayName}</strong><small>{document.format} · {reportProcessingPresentation(document, snapshot.reviews).label} · 导入于 {formatDateTime(document.discoveredAt)}</small>{document.issue && <small>{document.issue}</small>}</span><ChevronRight size={17} /></button><div className="button-row">{document.status === 'ignored' ? <button className="text-button" onClick={() => onReinclude(document)}><RefreshCw size={15} /> 重新纳入</button> : <button className="text-button" onClick={() => onExclude(document)}><Archive size={15} /> 移出分析</button>}<button className="text-button danger-text" onClick={() => onDelete(document)}><Trash2 size={15} /> 删除本机档案</button></div></article>)}</div>{documents.length > visibleCount && <div className="dialog-actions"><button className="secondary-button" onClick={() => setVisibleCount((count) => count + 50)}>再显示 {Math.min(50, documents.length - visibleCount)} 份资料</button></div>}</> : <div className="table-empty"><FileText size={24} /><strong>还没有原始资料</strong><span>添加后的原始报告会保存在本机。</span></div>}</section>;
+  return <section className="panel"><div className="panel__heading"><div><span className="eyebrow">原始资料</span><h2>资料与证据</h2><p>上传后由 {recipient} 自动整理报告并生成健康看板，使用本次原件、该成员必要的既有记录和本人补充信息。</p></div><div className="button-row"><StatusBadge tone="neutral">显示 {Math.min(visibleCount, documents.length)} / {documents.length} 份</StatusBadge><button className="secondary-button" onClick={onDeletedDocuments}><Trash2 size={17} /> 已删除资料</button><button className="secondary-button" onClick={onImport}><Plus size={17} /> 添加资料</button></div></div>{documents.length > 0 ? <><div className="document-list">{visibleDocuments.map((document) => <article className="document-row" key={document.id}><button className="document-row__open" onClick={() => onOpenEvidence({ title: document.displayName, label: document.sourceLabel, quote: '正在打开原始资料…', meta: `${document.format} · 导入于 ${formatDateTime(document.discoveredAt)}`, documentId: document.id })}><span className="file-icon"><FileText size={20} /></span><span><strong>{document.displayName}</strong><small>{document.format} · {reportProcessingPresentation(document, snapshot.reviews).label} · 导入于 {formatDateTime(document.discoveredAt)}</small>{document.issue && <small>{document.issue}</small>}</span><ChevronRight size={17} /></button><div className="button-row">{document.status === 'ignored' ? <button className="text-button" onClick={() => onReinclude(document)}><RefreshCw size={15} /> 重新纳入</button> : <button className="text-button" onClick={() => onExclude(document)}><Archive size={15} /> 移出分析</button>}<button className="text-button danger-text" onClick={() => onDelete(document)}><Trash2 size={15} /> 删除本机档案</button></div></article>)}</div>{documents.length > visibleCount && <div className="dialog-actions"><button className="secondary-button" onClick={() => setVisibleCount((count) => count + 50)}>再显示 {Math.min(50, documents.length - visibleCount)} 份资料</button></div>}</> : <div className="table-empty"><FileText size={24} /><strong>还没有原始资料</strong><span>添加后的原始报告会保存在本机。</span></div>}</section>;
 }
 
 function GuideView() {
@@ -565,6 +568,7 @@ function InboxRefreshPrompt({ snapshot }: { snapshot: DashboardSnapshot; onRefre
 }
 
 function InboxPage({ snapshot, selectedPersonId, onImport, onDropFiles, onAssign, onIgnore, onOpenEvidence, onDirectories, onProcessingCenter }: { snapshot: DashboardSnapshot; selectedPersonId: string; onProcess(documentIds?: string[]): void; onImport(personId: string | null): void; onDropFiles(files: File[], personId: string | null): void; onAssign(documentIds: string[], personId: string): Promise<void>; onIgnore(documentIds: string[]): Promise<void>; onOpenEvidence(evidence: Evidence): void; onDirectories(): void; onProcessingCenter(): void }) {
+  const recipient = useAiRecipient();
   const [filter, setFilter] = useState<'all' | InboxItem['status']>('all');
   const [personFilter, setPersonFilter] = useState('all');
   const [uploadSelection, setUploadSelection] = useState<string | null>(null);
@@ -594,7 +598,7 @@ function InboxPage({ snapshot, selectedPersonId, onImport, onDropFiles, onAssign
     finally { setBulkBusy(false); }
   }
   return <div className="page-stack">
-    <section className="page-title-row"><div><span className="eyebrow">报告收件箱</span><h1>上传报告，查看健康看板</h1><p>上传后由 OpenAI/Codex 自动整理报告并生成健康看板。</p><p>将使用本次原件、该成员必要的既有记录和本人补充信息；不会自动修改本人计划。</p></div></section>
+    <section className="page-title-row"><div><span className="eyebrow">报告收件箱</span><h1>上传报告，查看健康看板</h1><p>上传后由 {recipient} 自动整理报告并生成健康看板。</p><p>将使用本次原件、该成员必要的既有记录和本人补充信息；不会自动修改本人计划。</p></div></section>
     {snapshot.workspaceMode === 'personal'
       ? <ReportUploadPanel persons={snapshot.persons} personId={dropPersonId} onSelectPerson={setUploadSelection} onImport={onImport} onDropFiles={onDropFiles} />
       : <button className="secondary-button" onClick={() => onImport(null)}><Plus size={17} /> 上传并整理</button>}
@@ -902,7 +906,7 @@ function AiPreferencesDialog({ preferences, onClose, onSave }: { preferences: Ai
   }, []);
   const selectedModel = models.find((model) => model.id === modelId) ?? null;
   const effortDescription = selectedModel?.supportedReasoningEfforts.find((item) => item.reasoningEffort === reasoningEffort)?.description ?? '';
-return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="member-dialog" role="dialog" aria-modal="true" aria-labelledby="ai-preferences-title"><header><div><span className="eyebrow">分析报告模型</span><h2 id="ai-preferences-title">模型与推理强度</h2></div><button className="icon-button" onClick={onClose} aria-label="关闭 AI 模型设置"><X size={19} /></button></header>{loading ? <div className="table-empty"><LoaderCircle size={24} className="spin" /><strong>正在读取当前账号可用模型</strong></div> : loadFailed ? <div className="info-callout compact"><CircleHelp size={18} /><div><strong>暂时无法读取模型列表</strong><p>请确认 Codex 已连接后重试。为避免保存无效组合，本次不会更改现有设置。</p></div></div> : <><label>模型<select aria-label="模型" value={modelId} onChange={(event) => { const next = models.find((model) => model.id === event.target.value); if (!next) return; setModelId(next.id); setReasoningEffort(next.defaultReasoningEffort); }}>{models.map((model) => <option key={model.id} value={model.id}>{model.displayName}</option>)}</select></label>{selectedModel?.description && <p>{selectedModel.description}</p>}<label>推理强度<select aria-label="推理强度" value={reasoningEffort} onChange={(event) => setReasoningEffort(event.target.value as AiReasoningEffort)}>{selectedModel?.supportedReasoningEfforts.map((option) => <option key={option.reasoningEffort} value={option.reasoningEffort}>{reasoningEffortLabels[option.reasoningEffort]}</option>)}</select></label>{effortDescription && <p>{effortDescription}</p>}<div className="info-callout compact"><ShieldCheck size={18} /><div><strong>默认：GPT-6.1-Sol · 中等推理</strong><p>此设置用于之后新生成的健康解读。报告原件固定由 GPT-6.1-Sol / medium 直接阅读，不使用本机 OCR 识别；已有结果不会自动重跑，正在处理的任务保持原设置。</p></div></div><label className="check-label"><input type="checkbox" aria-label="允许健康解读联网查询医学资料" checked={webSearchEnabled} onChange={(event) => setWebSearchEnabled(event.target.checked)} /><span>允许生成健康解读时联网查询通用医学资料（默认关闭）</span></label><p>开启后，模型可能把与病情相关的词语作为搜索词发送给搜索服务，应用无法在发送前逐条拦截。关闭时仍会从官方医学网站读取已引用的公共资料，不发送个人信息。</p></>}<div className="dialog-actions"><button className="secondary-button" onClick={onClose}>取消</button><button className="primary-button" disabled={loading || loadFailed || busy || !selectedModel} onClick={async () => { setBusy(true); try { if (await onSave({ modelId, reasoningEffort, webSearchEnabled })) onClose(); } finally { setBusy(false); } }}>{busy ? <LoaderCircle size={18} className="spin" /> : <Check size={18} />} 保存设置</button></div></section></div>;
+return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="member-dialog" role="dialog" aria-modal="true" aria-labelledby="ai-preferences-title"><header><div><span className="eyebrow">分析报告模型</span><h2 id="ai-preferences-title">模型与推理强度</h2></div><button className="icon-button" onClick={onClose} aria-label="关闭 AI 模型设置"><X size={19} /></button></header>{loading ? <div className="table-empty"><LoaderCircle size={24} className="spin" /><strong>正在读取当前账号可用模型</strong></div> : loadFailed ? <div className="info-callout compact"><CircleHelp size={18} /><div><strong>暂时无法读取模型列表</strong><p>请确认 Codex 已连接后重试。为避免保存无效组合，本次不会更改现有设置。</p></div></div> : <><label>模型<select aria-label="模型" value={modelId} onChange={(event) => { const next = models.find((model) => model.id === event.target.value); if (!next) return; setModelId(next.id); setReasoningEffort(next.defaultReasoningEffort); }}>{models.map((model) => <option key={model.id} value={model.id}>{model.displayName}</option>)}</select></label>{selectedModel?.description && <p>{selectedModel.description}</p>}<label>推理强度<select aria-label="推理强度" value={reasoningEffort} onChange={(event) => setReasoningEffort(event.target.value as AiReasoningEffort)}>{selectedModel?.supportedReasoningEfforts.map((option) => <option key={option.reasoningEffort} value={option.reasoningEffort}>{reasoningEffortLabels[option.reasoningEffort]}</option>)}</select></label>{effortDescription && <p>{effortDescription}</p>}<div className="info-callout compact"><ShieldCheck size={18} /><div><strong>默认：GPT-6.1-Sol · 中等推理</strong><p>此设置用于之后新生成的健康解读。选择 Codex 模型时，报告原件固定由 GPT-6.1-Sol / medium 直接阅读、资料发送给 OpenAI/Codex；选择 Antigravity 模型时，原件阅读与健康解读都使用所选模型、资料发送给 Google/Antigravity，切换后需重新确认发送授权。均不使用本机 OCR 识别；已有结果不会自动重跑，正在处理的任务保持原设置。</p></div></div><label className="check-label"><input type="checkbox" aria-label="允许健康解读联网查询医学资料" checked={webSearchEnabled} onChange={(event) => setWebSearchEnabled(event.target.checked)} /><span>允许生成健康解读时联网查询通用医学资料（默认关闭）</span></label><p>开启后，模型可能把与病情相关的词语作为搜索词发送给搜索服务，应用无法在发送前逐条拦截。关闭时仍会从官方医学网站读取已引用的公共资料，不发送个人信息。</p></>}<div className="dialog-actions"><button className="secondary-button" onClick={onClose}>取消</button><button className="primary-button" disabled={loading || loadFailed || busy || !selectedModel} onClick={async () => { setBusy(true); try { if (await onSave({ modelId, reasoningEffort, webSearchEnabled })) onClose(); } finally { setBusy(false); } }}>{busy ? <LoaderCircle size={18} className="spin" /> : <Check size={18} />} 保存设置</button></div></section></div>;
 }
 
 function AccountDialog({ snapshot, onClose, onConnect, onRefresh, onLogout }: {
@@ -919,9 +923,10 @@ function AccountDialog({ snapshot, onClose, onConnect, onRefresh, onLogout }: {
 }
 
 function PrivacyDialog({ snapshot, onClose, onDirectories, onBackup, onNotice }: { snapshot: DashboardSnapshot; onClose(): void; onDirectories(): void; onBackup(): void; onNotice(message: string): void }) {
+  const recipient = useAiRecipient();
   const [cleanupConfirmed, setCleanupConfirmed] = useState(false);
   const [cleanupBusy, setCleanupBusy] = useState(false);
-  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="workspace-dialog privacy-dialog" role="dialog" aria-modal="true" aria-labelledby="privacy-dialog-title"><header><div><span className="eyebrow">数据与隐私</span><h2 id="privacy-dialog-title">哪些留在本机，哪些会发送</h2></div><button className="icon-button" onClick={onClose} aria-label="关闭数据处理说明"><X size={19} /></button></header><div className="privacy-sections"><article><span className="settings-icon"><Archive size={19} /></span><div><strong>本机正式资料</strong><p>原始报告、检查结果、本人补充、备份和导出文件保存在这台电脑。请妥善保护电脑账户和导出文件。</p></div></article><article><span className="settings-icon"><Sparkles size={19} /></span><div><strong>OpenAI / Codex 处理</strong><p>选择成员后上传资料，即启动本次自动整理；上传区域会说明发送给 OpenAI/Codex 的内容。已授权目录按既定范围自动处理，无需逐阶段确认。读取报告时不使用网页搜索；生成健康解读时可能联网查询通用医学资料。</p></div></article><article><span className="settings-icon"><CircleHelp size={19} /></span><div><strong>搜索词的实际边界</strong><p>我们要求模型只搜索不含姓名、完整日期、报告原文、路径或可识别事实组合的通用医学问题。但内置 Web Search 的查询词目前无法由应用在发送前逐条拦截；若模型违反要求，敏感内容可能进入搜索服务。搜索结果不能替代或改写报告事实。</p></div></article><article><span className="settings-icon"><ShieldCheck size={19} /></span><div><strong>资料不会发送给应用开发者</strong><p>本版本没有把健康资料、操作统计或诊断日志上传到开发者服务器。系统通知也不会显示成员名、病名、指标或文件名。</p></div></article><article><span className="settings-icon"><CircleHelp size={19} /></span><div><strong>使用与隐私提醒</strong><p>应用依赖当前操作系统账户保护，没有第二层 App 解锁。AI 整理不等于医生审核，也不会自动预约、发药或代发资料。</p></div></article></div><div className="info-callout compact"><ShieldCheck size={18} /><div><strong>{snapshot.workspaceMode === 'personal' ? '你可以随时撤回目录授权' : '演示空间不包含真实健康资料'}</strong><p>{snapshot.workspaceMode === 'personal' ? '停用目录会停止监控，并撤回该目录后续的自动 AI 处理授权；已保存的本机档案不会因此删除。' : '建立个人工作区后，上传区域会说明发送范围；选择文件或拖入资料会启动自动整理。'}</p></div></div><div className="retention-box"><div><strong>清理到期临时资料</strong><p>清理超过 7 天的临时预览，以及超过 30 天且没有待核对事项的已结束处理记录。用于说明任务最终结果的最小完成凭据会保留，但不含会话编号、模型配置和详细调用用量。不会删除原始报告、检查结果、后续事项、授权记录或备份；Codex 会话不会自动删除。</p></div><label className="check-label"><input type="checkbox" checked={cleanupConfirmed} onChange={(event) => setCleanupConfirmed(event.target.checked)} /> 我已了解本次清理范围</label><button className="secondary-button" disabled={!cleanupConfirmed || cleanupBusy} onClick={async () => { setCleanupBusy(true); try { const result = await window.healthDesktop?.cleanupExpiredData(); if (result?.ok) { onNotice(`已清理 ${result.data.temporaryEntriesRemoved} 份临时资料和 ${result.data.terminalTaskAttemptsRemoved} 条到期处理记录；健康档案未删除。`); setCleanupConfirmed(false); } else if (result) onNotice('到期临时资料没有清理成功，请稍后重试。'); } finally { setCleanupBusy(false); } }}>{cleanupBusy ? <LoaderCircle size={18} className="spin" /> : <Archive size={18} />} 清理临时资料</button></div><div className="dialog-actions"><button className="secondary-button" onClick={() => { onClose(); onDirectories(); }}>管理目录授权</button><button className="secondary-button" onClick={() => { onClose(); onBackup(); }}>备份与恢复</button><button className="primary-button" onClick={onClose}>完成</button></div></section></div>;
+  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="workspace-dialog privacy-dialog" role="dialog" aria-modal="true" aria-labelledby="privacy-dialog-title"><header><div><span className="eyebrow">数据与隐私</span><h2 id="privacy-dialog-title">哪些留在本机，哪些会发送</h2></div><button className="icon-button" onClick={onClose} aria-label="关闭数据处理说明"><X size={19} /></button></header><div className="privacy-sections"><article><span className="settings-icon"><Archive size={19} /></span><div><strong>本机正式资料</strong><p>原始报告、检查结果、本人补充、备份和导出文件保存在这台电脑。请妥善保护电脑账户和导出文件。</p></div></article><article><span className="settings-icon"><Sparkles size={19} /></span><div><strong>{recipient} 处理</strong><p>选择成员后上传资料，即启动本次自动整理；上传区域会说明发送给 {recipient} 的内容。已授权目录按既定范围自动处理，无需逐阶段确认。读取报告时不使用网页搜索；生成健康解读时可能联网查询通用医学资料。</p></div></article><article><span className="settings-icon"><CircleHelp size={19} /></span><div><strong>搜索词的实际边界</strong><p>我们要求模型只搜索不含姓名、完整日期、报告原文、路径或可识别事实组合的通用医学问题。但内置 Web Search 的查询词目前无法由应用在发送前逐条拦截；若模型违反要求，敏感内容可能进入搜索服务。搜索结果不能替代或改写报告事实。</p></div></article><article><span className="settings-icon"><ShieldCheck size={19} /></span><div><strong>资料不会发送给应用开发者</strong><p>本版本没有把健康资料、操作统计或诊断日志上传到开发者服务器。系统通知也不会显示成员名、病名、指标或文件名。</p></div></article><article><span className="settings-icon"><CircleHelp size={19} /></span><div><strong>使用与隐私提醒</strong><p>应用依赖当前操作系统账户保护，没有第二层 App 解锁。AI 整理不等于医生审核，也不会自动预约、发药或代发资料。</p></div></article></div><div className="info-callout compact"><ShieldCheck size={18} /><div><strong>{snapshot.workspaceMode === 'personal' ? '你可以随时撤回目录授权' : '演示空间不包含真实健康资料'}</strong><p>{snapshot.workspaceMode === 'personal' ? '停用目录会停止监控，并撤回该目录后续的自动 AI 处理授权；已保存的本机档案不会因此删除。' : '建立个人工作区后，上传区域会说明发送范围；选择文件或拖入资料会启动自动整理。'}</p></div></div><div className="retention-box"><div><strong>清理到期临时资料</strong><p>清理超过 7 天的临时预览，以及超过 30 天且没有待核对事项的已结束处理记录。用于说明任务最终结果的最小完成凭据会保留，但不含会话编号、模型配置和详细调用用量。不会删除原始报告、检查结果、后续事项、授权记录或备份；Codex 会话不会自动删除。</p></div><label className="check-label"><input type="checkbox" checked={cleanupConfirmed} onChange={(event) => setCleanupConfirmed(event.target.checked)} /> 我已了解本次清理范围</label><button className="secondary-button" disabled={!cleanupConfirmed || cleanupBusy} onClick={async () => { setCleanupBusy(true); try { const result = await window.healthDesktop?.cleanupExpiredData(); if (result?.ok) { onNotice(`已清理 ${result.data.temporaryEntriesRemoved} 份临时资料和 ${result.data.terminalTaskAttemptsRemoved} 条到期处理记录；健康档案未删除。`); setCleanupConfirmed(false); } else if (result) onNotice('到期临时资料没有清理成功，请稍后重试。'); } finally { setCleanupBusy(false); } }}>{cleanupBusy ? <LoaderCircle size={18} className="spin" /> : <Archive size={18} />} 清理临时资料</button></div><div className="dialog-actions"><button className="secondary-button" onClick={() => { onClose(); onDirectories(); }}>管理目录授权</button><button className="secondary-button" onClick={() => { onClose(); onBackup(); }}>备份与恢复</button><button className="primary-button" onClick={onClose}>完成</button></div></section></div>;
 }
 
 function AboutDialog({ snapshot, onClose, onNotice }: { snapshot: DashboardSnapshot; onClose(): void; onNotice(message: string): void }) {
@@ -1038,6 +1043,7 @@ function ProcessingRebuildDialog({ snapshot, onClose, onStarted, onInspect }: {
   onStarted(receipt: ProcessingRebuildReceipt): void;
   onInspect(): void;
 }) {
+  const recipient = useAiRecipient();
   const [confirmedClear, setConfirmedClear] = useState(false);
   const [clearPersonalData, setClearPersonalData] = useState(false);
   const [confirmedSend, setConfirmedSend] = useState(false);
@@ -1131,10 +1137,10 @@ function ProcessingRebuildDialog({ snapshot, onClose, onStarted, onInspect }: {
         <article className="rebuild-boundary"><h3>这些结果会从头生成</h3><p>旧报告的提取事实、日期归属、健康解读、未采纳建议与报告核对记录会清理。以前人工确认过的报告数值也会清理，只保留在恢复点中；新流程不会沿用它们。</p>{clearPersonalData && <p>{scopePersonId ? '只清理所选成员的本人补充信息、手写记录、已采纳建议、个人计划、旧任务及发送回执；其他成员和无法单独归属的家庭记录保留。' : '本人补充信息、手写记录、已采纳建议、所有个人计划，以及旧任务、发送回执和通知也会清空，不会沿用到新的综合分析。'}</p>}</article>
         <label className="check-label"><input disabled={busy} type="checkbox" checked={clearPersonalData} onChange={(event) => { setClearPersonalData(event.target.checked); setConfirmedClear(false); setConfirmedSend(false); }} /> 同时清空本人补充和全部计划，仅保留原件和成员</label>
         <div className="info-callout compact"><ShieldCheck size={20} /><div><strong>先校验恢复备份，再清理旧结果</strong><p>应用会自动创建并校验本机恢复点。备份失败就不清理；重建过程中可以在处理中心查看进度。</p></div></div>
-        <article className="rebuild-boundary"><h3>本次发送给 OpenAI / Codex</h3><p>原始报告将直接交给 GPT-6.1-Sol / medium 阅读，不使用本机 OCR 识别或文字匹配来裁定报告内容。应用只准备完整页面、检查结构并保存结果，不需要重新上传文件。{clearPersonalData ? '综合分析只使用这轮重新接纳的事实，不沿用旧本人补充和计划。' : '按成员综合时还会使用已接纳事实和必要的本人补充。'}</p><p>读取报告不使用网页搜索。成员综合保留现有联网搜索设置；搜索词目前不能在发送前逐条拦截，模型若未遵守去标识化要求，敏感内容可能进入搜索服务。</p></article>
+        <article className="rebuild-boundary"><h3>本次发送给 {recipient}</h3><p>原始报告将直接交给 {readingModelLabel(recipient)} 阅读，不使用本机 OCR 识别或文字匹配来裁定报告内容。应用只准备完整页面、检查结构并保存结果，不需要重新上传文件。{clearPersonalData ? '综合分析只使用这轮重新接纳的事实，不沿用旧本人补充和计划。' : '按成员综合时还会使用已接纳事实和必要的本人补充。'}</p><p>读取报告不使用网页搜索。成员综合保留现有联网搜索设置；搜索词目前不能在发送前逐条拦截，模型若未遵守去标识化要求，敏感内容可能进入搜索服务。</p></article>
         <article className="rebuild-boundary"><h3>已确认的报告别名（可选）</h3><p>如果报告用了昵称或曾用名，可在这里确认它属于谁。空着也能重建；不要填写尚未确认的姓名。</p><label className="rebuild-field">对应成员<select disabled={busy} value={aliasPersonId} onChange={(event) => setAliasPersonId(event.target.value)}><option value="">请选择对应成员</option>{scopedPersons.map((person) => <option key={person.id} value={person.id}>{person.displayName}</option>)}</select></label><label className="rebuild-field">报告里的昵称或曾用名<input disabled={busy} type="text" autoComplete="off" maxLength={80} value={reportedAlias} onChange={(event) => setReportedAlias(event.target.value)} /></label>{aliasName && <p>{validAlias ? `提交即确认“${aliasName}”与所选成员是同一人。该确认只保存在本机，供以后识别同名报告使用。` : '请明确选择这个报告别名对应的成员。'}</p>}</article>
         <label className="check-label"><input disabled={busy} type="checkbox" checked={confirmedClear} onChange={(event) => setConfirmedClear(event.target.checked)} /> {clearPersonalData ? '我确认清理旧报告结果、本人补充、手写记录和全部计划，只保留原件、成员及本机恢复点' : '我确认清理旧报告结果，包括以前人工核对的值，并保留本机恢复点'}</label>
-        <label className="check-label"><input disabled={busy} type="checkbox" checked={confirmedSend} onChange={(event) => setConfirmedSend(event.target.checked)} /> 我授权将上述报告{clearPersonalData ? '' : '与必要本人补充'}发送给 OpenAI/Codex 直接阅读原件并重新综合，已了解搜索风险</label>
+        <label className="check-label"><input disabled={busy} type="checkbox" checked={confirmedSend} onChange={(event) => setConfirmedSend(event.target.checked)} /> 我授权将上述报告{clearPersonalData ? '' : '与必要本人补充'}发送给 {recipient} 直接阅读原件并重新综合，已了解搜索风险</label>
         {!personalWorkspace && <p className="field-error" role="status">演示工作区不能重建真实报告，请切换到个人工作区。</p>}
         {!connected && <p className="field-error" role="status">请先连接 Codex，再开始重建。</p>}
         {activeJob && <p className="field-error" role="status">有任务正在处理或等待开始，请先在处理中心停止这些任务。</p>}
@@ -1776,6 +1782,7 @@ function InboxDirectoriesDialog({ snapshot, onClose, onNotice }: {
   onClose(): void;
   onNotice(message: string): void;
 }) {
+  const recipient = useAiRecipient();
   const [bindings, setBindings] = useState<InboxBindingSummary[]>([]);
   const [selection, setSelection] = useState<{ selectionId: string; displayName: string } | null>(null);
   const [personId, setPersonId] = useState<string | null>(snapshot.persons[0]?.id ?? null);
@@ -1818,7 +1825,7 @@ function InboxDirectoriesDialog({ snapshot, onClose, onNotice }: {
         recursive,
         allowScheduledAiProcessing: allowAi,
         consentVersion: 1,
-        confirmedDataRecipient: 'OpenAI/Codex'
+        confirmedDataRecipient: recipient
       });
       if (!result.ok) {
         onNotice(result.error.code === 'ACCOUNT_REQUIRED_FOR_AI_CONSENT'
@@ -1867,7 +1874,7 @@ function InboxDirectoriesDialog({ snapshot, onClose, onNotice }: {
             <div><span className="eyebrow">待添加目录</span><h3>{selection.displayName}</h3></div>
             <label>资料默认归属<select value={personId ?? ''} onChange={(event) => setPersonId(event.target.value || null)}><option value="">公共待归属</option>{snapshot.persons.map((person) => <option key={person.id} value={person.id}>{person.displayName} · {person.relation}</option>)}</select></label>
             <label className="check-label"><input type="checkbox" checked={recursive} onChange={(event) => setRecursive(event.target.checked)} /> 包含子目录中的资料</label>
-            <label className="check-label"><input type="checkbox" checked={allowAi} disabled={snapshot.account.status !== 'connected'} onChange={(event) => setAllowAi(event.target.checked)} /> 允许日程任务把必要内容发送给 OpenAI/Codex 处理</label>
+            <label className="check-label"><input type="checkbox" checked={allowAi} disabled={snapshot.account.status !== 'connected'} onChange={(event) => setAllowAi(event.target.checked)} /> 允许日程任务把必要内容发送给 {recipient} 处理</label>
             {snapshot.account.status === 'connected' && <p>联网搜索可能误带入健康信息，应用目前无法在发送前阻止。启用 AI 处理前，请确认你接受这项风险。</p>}
             <p>{snapshot.account.status === 'connected' ? '这项授权绑定当前 Codex 账户、所选目录和成员；综合分析会带入该成员已有的相关检查结果和必要的本人补充，并可能使用内置 Web Search。应用要求只搜索通用医学问题，但目前无法在发送前逐条检查真实搜索词；停用目录会撤回后续授权。' : '当前未连接 Codex，因此只能先启用本地导入。连接后可重新授权自动处理。'}</p>
             <div className="dialog-actions"><button className="secondary-button" onClick={() => setSelection(null)}>取消</button><button className="primary-button" disabled={busy} onClick={() => void confirmDirectory()}>{busy ? <LoaderCircle size={18} className="spin" /> : <Check size={18} />} 确认启用</button></div>
@@ -1902,6 +1909,7 @@ function AssessmentProcessConsentDialog({ snapshot, personId, conflictingScope, 
   personId: string;
   conflictingScope: boolean;
 }) {
+  const recipient = useAiRecipient();
   const [target] = useState(() => {
     const person = snapshot.persons.find((member) => member.id === personId);
     return { personId, personLabel: person?.displayName ?? '无法确认的成员',
@@ -1935,12 +1943,12 @@ function AssessmentProcessConsentDialog({ snapshot, personId, conflictingScope, 
     <section className="member-dialog process-consent-dialog" role="dialog" aria-modal="true" aria-busy={busy} aria-labelledby="process-consent-title">
       <header><div><span className="eyebrow">仅更新成员综合</span><h2 id="process-consent-title">确认发送范围</h2></div><button className="icon-button" style={{ minWidth: 44, minHeight: 44 }} disabled={busy} onClick={onClose} aria-label="关闭处理确认"><X size={19} /></button></header>
       <p style={{ fontSize: 16 }}>本次仅为 <strong>{target.personLabel}</strong> 更新健康解读和日常建议。</p>
-      <p style={{ fontSize: 16 }}>将使用这位成员<strong>已经保存的检查事实、必要的报告原句和本人补充</strong>，发送给 <strong>OpenAI/Codex</strong> 生成综合说明。</p>
+      <p style={{ fontSize: 16 }}>将使用这位成员<strong>已经保存的检查事实、必要的报告原句和本人补充</strong>，发送给 <strong>{recipient}</strong> 生成综合说明。</p>
       <p style={{ fontSize: 16 }}>本次不处理新资料。已完成的报告不会重新上传或提取，也不会重新读取原文件；不读取新报告，不处理其他成员。</p>
       {memberJobActive ? <p role="alert" style={{ fontSize: 16 }}>这位成员已有处理任务，完成后可再更新健康解读；本次不会重复建立任务。</p>
         : !validTarget && <p role="alert" style={{ fontSize: 16 }}>无法核验原先选择的成员或其已有检查事实，不能开始。请取消后重新打开；不会改为处理其他成员或全部资料。</p>}
       <p style={{ fontSize: 16 }}>综合分析可能联网搜索。健康信息可能被误带入搜索查询，应用目前无法在发送前阻止；授权前请确认你接受这项风险。</p>
-      <div className="consent-facts" style={{ fontSize: 16 }}><span><ShieldCheck size={17} /> 仅使用上述成员已有的资料</span><span><FileCheck2 size={17} /> 收件箱中的待处理报告不在本次范围</span><span><FileCheck2 size={17} /> 报告结果与健康解读分别保存</span><span><Sparkles size={17} /> 使用当前 Codex 账户额度，额度规则可能变化</span></div>
+      <div className="consent-facts" style={{ fontSize: 16 }}><span><ShieldCheck size={17} /> 仅使用上述成员已有的资料</span><span><FileCheck2 size={17} /> 收件箱中的待处理报告不在本次范围</span><span><FileCheck2 size={17} /> 报告结果与健康解读分别保存</span><span><Sparkles size={17} /> {recipient === 'Google/Antigravity' ? '使用本机 Antigravity 登录账户的模型额度' : '使用当前 Codex 账户额度，额度规则可能变化'}</span></div>
       <label className="check-label" style={{ fontSize: 16 }}><input type="checkbox" checked={confirmed} disabled={busy || !validTarget || awaitingFreshSnapshot}
         onChange={(event) => {
           setConfirmedScope(event.target.checked && validTarget && !awaitingFreshSnapshot && person
@@ -1974,6 +1982,7 @@ function AssessmentProcessConsentDialog({ snapshot, personId, conflictingScope, 
 }
 
 function DocumentProcessConsentDialog({ snapshot, documentIds, onClose, onConfirm, onLogin }: ProcessConsentDialogProps) {
+  const recipient = useAiRecipient();
   const [supplementOnly, setSupplementOnly] = useState(false);
   const [supplementPageTexts, setSupplementPageTexts] = useState<Record<string, string>>({});
   // 只捕获这次入口已经明确给出的成员与资料；后续快照变化不能把新资料扩进授权集合。
@@ -2082,9 +2091,9 @@ function DocumentProcessConsentDialog({ snapshot, documentIds, onClose, onConfir
           </label>)}
           {invalidPages && <p role="alert">请填写不重复的正整数页码，以逗号分隔。</p>}
         </div>}
-        {repairCount > 0 ? <p style={{ fontSize: 16 }}>将重新核对 {repairCount} 份有待核实内容或日期对应的报告。{scopedSupplement ? '应用只发送现有问题引用所对应的完整原页；无法确定问题页时会停止，不会自动改成整份重读。' : '应用会重读整份报告；'}原始报告的必要内容可能再次发送给 <strong>OpenAI/Codex</strong>。已有报告结果会保留，确认清楚的新内容会补充到档案。成员综合会复用<strong>该成员已有的相关检查结果和必要的本人补充</strong>，原始资料仍保存在本机。</p> : <p style={{ fontSize: 16 }}>{readyCount > 0 ? `将处理 ${readyCount} 份${documentIds ? '选中的' : ''}已归属新资料` : '本次不处理新资料'}{derivedRefreshCount > 0 ? `，并为 ${refreshPersons.map((person) => person.displayName).join('、')}刷新综合说明` : ''}。{readyCount === 0 ? '已完成的报告不会重新上传或提取；' : '新资料会先提取；'}成员综合会复用<strong>该成员已有的相关检查结果和必要的本人补充</strong>。这些必要内容会发送给 <strong>OpenAI/Codex</strong>，原始资料仍保存在本机。</p>}
+        {repairCount > 0 ? <p style={{ fontSize: 16 }}>将重新核对 {repairCount} 份有待核实内容或日期对应的报告。{scopedSupplement ? '应用只发送现有问题引用所对应的完整原页；无法确定问题页时会停止，不会自动改成整份重读。' : '应用会重读整份报告；'}原始报告的必要内容可能再次发送给 <strong>{recipient}</strong>。已有报告结果会保留，确认清楚的新内容会补充到档案。成员综合会复用<strong>该成员已有的相关检查结果和必要的本人补充</strong>，原始资料仍保存在本机。</p> : <p style={{ fontSize: 16 }}>{readyCount > 0 ? `将处理 ${readyCount} 份${documentIds ? '选中的' : ''}已归属新资料` : '本次不处理新资料'}{derivedRefreshCount > 0 ? `，并为 ${refreshPersons.map((person) => person.displayName).join('、')}刷新综合说明` : ''}。{readyCount === 0 ? '已完成的报告不会重新上传或提取；' : '新资料会先提取；'}成员综合会复用<strong>该成员已有的相关检查结果和必要的本人补充</strong>。这些必要内容会发送给 <strong>{recipient}</strong>，原始资料仍保存在本机。</p>}
         <p style={{ fontSize: 16 }}>综合分析可能联网搜索。健康信息可能被误带入搜索查询，应用目前无法在发送前阻止；授权前请确认你接受这项风险。</p>
-        <div className="consent-facts" style={{ fontSize: 16 }}><span><ShieldCheck size={17} /> 不发送未归属资料或本次范围外的成员资料</span><span><FileCheck2 size={17} /> 历史检查结果只使用上述成员的资料</span><span><FileCheck2 size={17} /> 报告结果与健康解读分别保存</span><span><Sparkles size={17} /> 使用当前 Codex 账户额度，额度规则可能变化</span></div>
+        <div className="consent-facts" style={{ fontSize: 16 }}><span><ShieldCheck size={17} /> 不发送未归属资料或本次范围外的成员资料</span><span><FileCheck2 size={17} /> 历史检查结果只使用上述成员的资料</span><span><FileCheck2 size={17} /> 报告结果与健康解读分别保存</span><span><Sparkles size={17} /> {recipient === 'Google/Antigravity' ? '使用本机 Antigravity 登录账户的模型额度' : '使用当前 Codex 账户额度，额度规则可能变化'}</span></div>
         <label className="check-label" style={{ fontSize: 16 }}><input type="checkbox" checked={confirmed} disabled={busy || processingCount === 0 || unresolvedScope || invalidPages}
           onChange={(event) => setConfirmedScope(event.target.checked ? scopeSignature : null)} /> 我确认本次接收方、用途和资料范围</label>
         {!connected && <div className="info-callout compact"><ShieldCheck size={18} /><div><strong>Codex 尚未连接</strong><p>先完成官方登录，才会建立本次处理授权和任务。</p></div></div>}
@@ -2157,6 +2166,8 @@ export default function App() {
   const [desktopBehavior, setDesktopBehavior] = useState<DesktopBehavior>({ stayInTray: null, openAtLogin: false, notificationsEnabled: true });
   const [displayPreferences, setDisplayPreferences] = useState<DisplayPreferences>({ fontScale: 'standard', reduceMotion: false, dateStyle: 'friendly' });
   const [aiPreferences, setAiPreferences] = useState<AiPreferences>(DEFAULT_AI_PREFERENCES);
+  // 授权文案与提交的接收方都跟随当前所选模型的服务方。
+  const recipient = aiDataRecipientForModel(aiPreferences.modelId);
   const [recoveryStatus, setRecoveryStatus] = useState<RecoveryStatus>({ pointCount: 0, totalBytes: 0, latestAt: null });
 
   useLayoutEffect(() => {
@@ -2457,7 +2468,7 @@ export default function App() {
     const refreshOnly = readyDocuments.length === 0 && repairDocuments.length === 0;
     let result;
     try {
-      result = await window.healthDesktop.processNow({ consentVersion: 1, confirmedDataRecipient: 'OpenAI/Codex',
+      result = await window.healthDesktop.processNow({ consentVersion: 1, confirmedDataRecipient: recipient,
         ...(assessmentOnly ? { assessmentPersonId, expectedAssessmentDataRevision } : { documentIds, ...(readingScope ? { readingScope, ...(supplementPages?.length ? { supplementPages } : {}) } : {}) }) });
     } catch {
       setToast('暂时无法建立处理批次，请稍后重试。'); return false;
@@ -2501,7 +2512,7 @@ export default function App() {
     if (person.dataRevision !== expectedDataRevision) return refreshScope();
     try {
       const result = await window.healthDesktop.processNow({ purpose: 'date_correction', dateCorrectionDocumentId: documentId,
-        expectedDateCorrectionDataRevision: expectedDataRevision, consentVersion: 1, confirmedDataRecipient: 'OpenAI/Codex' });
+        expectedDateCorrectionDataRevision: expectedDataRevision, consentVersion: 1, confirmedDataRecipient: recipient });
       if (!result.ok) {
         if (result.error.code === 'DATE_CORRECTION_SCOPE_CHANGED') return refreshScope();
         setToast(result.error.code === 'DOCUMENT_ALREADY_IN_PROCESSING' ? '这份报告正在处理中，请在处理中心查看。'
@@ -2903,7 +2914,7 @@ export default function App() {
   const shellClasses = ['app-shell', evidence ? 'has-evidence' : '', displayPreferences.fontScale === 'large' ? 'font-large' : '', displayPreferences.reduceMotion ? 'reduce-motion' : ''].filter(Boolean).join(' ');
 
   return (
-    <div className={shellClasses}>
+    <AiRecipientContext.Provider value={recipient}><div className={shellClasses}>
       <Sidebar page={page} setPage={setPage} snapshot={snapshot} onWorkspace={() => setWorkspaceDialogOpen(true)} />
       <div className="app-main">
         <Topbar snapshot={snapshot} onLogin={() => void handleLogin()} onProcessing={() => setPage('processing')} />
@@ -2957,6 +2968,6 @@ export default function App() {
         ? { title: reviewDialog.title, label: '门诊报告.docx · 标题块', quote: '姓名：林×（信息不完整）', meta: '文件夹归属与正文身份不能唯一匹配；确认前不会写入成员档案。' }
         : { title: reviewDialog.title, label: '本机导入资料', quote: '正在打开原始资料…', meta: reviewDialog.description, sourceSpanId: reviewDialog.evidenceRefs[0] ?? null, documentId: reviewDialog.documentId })} onResolve={handleResolveReview} />}
       {toast && <div className="toast" role="status">{toast}</div>}
-    </div>
+    </div></AiRecipientContext.Provider>
   );
 }

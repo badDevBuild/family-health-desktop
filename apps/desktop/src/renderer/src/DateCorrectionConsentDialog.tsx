@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react';
+import { useAiRecipient } from './ai-recipient';
 import { CalendarClock, FileCheck2, LoaderCircle, ShieldCheck, X } from 'lucide-react';
 import type { DashboardSnapshot } from '@contracts';
 
@@ -14,6 +15,7 @@ export interface DateCorrectionConsentDialogProps {
 
 /** 授权单份原件日期核实及同成员综合，不接收用户提供的“正确日期”。 */
 export function DateCorrectionConsentDialog({ snapshot, documentId, onClose, onLogin, onConfirm }: DateCorrectionConsentDialogProps) {
+  const recipient = useAiRecipient();
   const [target] = useState(() => {
     const document = snapshot.inbox.find((item) => item.id === documentId);
     const person = snapshot.persons.find((member) => member.id === document?.personId);
@@ -83,8 +85,8 @@ export function DateCorrectionConsentDialog({ snapshot, documentId, onClose, onL
         <button className="icon-button" style={{ minWidth: 44, minHeight: 44 }} disabled={busy} onClick={onClose} aria-label="关闭日期核实确认"><X size={19} /></button>
       </header>
       <p style={{ fontSize: 16 }}>仅核实 <strong>{target.personLabel}</strong> 的这份报告：<strong>{target.documentLabel}</strong>。</p>
-      <p style={{ fontSize: 16 }}>将把这份报告的<strong>完整原件发送给 OpenAI/Codex，独立读取两次</strong>，核对报告日期及各项目的检查日期。由模型根据原件判断，无需你输入正确日期。</p>
-      <p style={{ fontSize: 16 }}>核实后，还会把 <strong>{target.personLabel}</strong> 当前 <strong>{person?.acceptedFactCount ?? 0} 条已保存的检查事实、必要的报告原句和本人补充</strong> 发送给同一接收方 <strong>OpenAI/Codex</strong>，更新这位成员的综合解读。</p>
+      <p style={{ fontSize: 16 }}>将把这份报告的<strong>完整原件发送给 {recipient}，独立读取两次</strong>，核对报告日期及各项目的检查日期。由模型根据原件判断，无需你输入正确日期。</p>
+      <p style={{ fontSize: 16 }}>核实后，还会把 <strong>{target.personLabel}</strong> 当前 <strong>{person?.acceptedFactCount ?? 0} 条已保存的检查事实、必要的报告原句和本人补充</strong> 发送给同一接收方 <strong>{recipient}</strong>，更新这位成员的综合解读。</p>
       <p style={{ fontSize: 16 }}>后续综合不重新发送其他报告原件，不改变其他成员的资料与解读。</p>
       <p style={{ fontSize: 16 }}>综合解读沿用既有联网设置。如启用联网搜索，健康信息可能被误带入搜索查询，应用目前无法在发送前拦截实际查询词；授权前请确认你接受这项风险。</p>
       <div className="consent-facts" style={{ fontSize: 16, padding: 16 }}>
@@ -100,7 +102,7 @@ export function DateCorrectionConsentDialog({ snapshot, documentId, onClose, onL
               ? { signature: scopeSignature, dataRevision: person.dataRevision } : null);
             setSubmissionError(false);
             if (!awaitingFreshSnapshot) setRejectedRevision(null);
-          }} /> 我授权向 OpenAI/Codex 发送这一份完整原件进行两次独立日期核实，并使用上述当前成员已有资料更新综合解读
+          }} /> 我授权向 {recipient} 发送这一份完整原件进行两次独立日期核实，并使用上述当前成员已有资料更新综合解读
       </label>
       {!connected && <p style={{ fontSize: 16 }}>请先连接 Codex，再确认本次发送范围。</p>}
       {submissionError && <p role="alert" className="form-error" style={{ fontSize: 16 }}>暂时无法确认日期核实任务。不会自动重试；请先查看处理中心，或稍后重新打开并授权。</p>}

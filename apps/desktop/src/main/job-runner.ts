@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { WorkspaceStore } from '@storage';
 import { stableHash } from '@core';
-import { DEFAULT_AI_PREFERENCES, isAntigravityModelId, type AiPreferences, type JobAssessmentOutcome } from '@contracts';
+import { DEFAULT_AI_PREFERENCES, aiDataRecipientForModel, isAntigravityModelId, type AiPreferences, type JobAssessmentOutcome } from '@contracts';
 import { CodexRuntimeManager } from './codex-runtime.js';
 import { MemberAssessmentPipeline, type AssessmentRepairDiagnostic } from './member-assessment-pipeline.js';
 import { DirectOriginalExtractionPipeline } from './direct-original-extraction.js';
@@ -188,8 +188,13 @@ export class ProcessingJobRunner extends EventEmitter {
             outcome: 'retained' | 'held' | 'dependency_repaired' | 'dependency_held' }>,
           memberAssessmentOutcome: null as JobAssessmentOutcome | null
         };
+        // 授权确认的接收方必须与本任务冻结的模型服务方一致；切换服务方后需重新确认。
+        const consentRecipient = job.consentId ? store.getConsentRecipient(job.consentId) : null;
         const assertCurrentAccount = () => {
           if (this.stopped) throw new Error('JOB_RUNNER_STOPPED');
+          if (consentRecipient && consentRecipient !== aiDataRecipientForModel(activeAiPreferences.modelId)) {
+            throw new Error('CONSENT_RECIPIENT_MISMATCH');
+          }
           if (this.stoppedForLocalStorageFull) throw new Error('LOCAL_STORAGE_FULL');
           const current = this.runtime.getState();
           if (current.status !== 'connected' || !current.displayLabel) throw new Error('CODEX_AUTH_REQUIRED');

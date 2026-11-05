@@ -968,6 +968,15 @@ export function isAntigravityModelId(modelId: string | null | undefined): boolea
   return normalizeAntigravityModelFamily(modelId) !== null;
 }
 
+/** 健康资料的实际接收方。授权记录必须与执行时所用模型的服务方一致。 */
+export const AI_DATA_RECIPIENTS = ['OpenAI/Codex', 'Google/Antigravity'] as const;
+export const aiDataRecipientSchema = z.enum(AI_DATA_RECIPIENTS);
+export type AiDataRecipient = z.infer<typeof aiDataRecipientSchema>;
+
+export function aiDataRecipientForModel(modelId: string | null | undefined): AiDataRecipient {
+  return isAntigravityModelId(modelId) ? 'Google/Antigravity' : 'OpenAI/Codex';
+}
+
 export function resolveAntigravityCliModel(modelId: string, reasoningEffort: AiReasoningEffort): {
   cliModel: string;
   cliEffort: 'low' | 'medium' | 'high';
@@ -1203,7 +1212,7 @@ export const confirmInboxBindingInputSchema = z.object({
   recursive: z.boolean(),
   allowScheduledAiProcessing: z.boolean(),
   consentVersion: z.literal(1),
-  confirmedDataRecipient: z.literal('OpenAI/Codex')
+  confirmedDataRecipient: aiDataRecipientSchema
 }).strict();
 
 export type ConfirmInboxBindingInput = z.infer<typeof confirmInboxBindingInputSchema>;
@@ -1214,7 +1223,7 @@ export const disableInboxBindingInputSchema = z.object({
 
 export const processNowInputSchema = z.object({
   consentVersion: z.literal(1),
-  confirmedDataRecipient: z.literal('OpenAI/Codex'),
+  confirmedDataRecipient: aiDataRecipientSchema,
   documentIds: z.array(idSchema).min(1).max(100).optional(),
   readingScope: z.literal('unresolved_pages').optional(),
   supplementPages: z.array(z.object({ documentId: idSchema,

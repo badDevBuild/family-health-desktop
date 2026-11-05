@@ -352,7 +352,8 @@ describe('Antigravity 全链路双 Provider 运行时与契约', () => {
   it('当用户选择 Antigravity 模型时，原件提取(P01/P03)与成员综合(P02/P04)全链路均通过 Antigravity 模型入库并发布', async () => {
     const root = mkdtempSync(join(tmpdir(), 'family-health-agy-e2e-'));
     directories.push(root);
-    const service = new PersonalWorkspaceService(root, 'Antigravity全链路工作区', () => new Date('2026-10-14T00:00:00Z'));
+    const service = new PersonalWorkspaceService(root, 'Antigravity全链路工作区', () => new Date('2026-10-14T00:00:00Z'),
+      undefined, null, () => 'Google/Antigravity');
     services.push(service);
     const personId = service.ensurePrimaryMember({ displayName: '测试成员', relation: '本人' });
 
@@ -466,5 +467,32 @@ describe('Antigravity 全链路双 Provider 运行时与契约', () => {
     } finally {
       db.close();
     }
+  });
+
+  it('授权确认的接收方是 OpenAI/Codex 时，切换到 Antigravity 模型不会发送任何资料', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'family-health-agy-consent-'));
+    directories.push(root);
+    // 缺省接收方解析器：授权时界面确认的是 OpenAI/Codex。
+    const service = new PersonalWorkspaceService(root, '接收方核对工作区', () => new Date('2026-10-14T00:00:00Z'));
+    services.push(service);
+    const personId = service.ensurePrimaryMember({ displayName: '测试成员', relation: '本人' });
+    const account: AccountState = {
+      status: 'connected', displayLabel: 'Antigravity CLI',
+      quota: { status: 'unknown', primaryUsedPercent: null, secondaryUsedPercent: null, resetsAt: null },
+      runtimeVersion: 'antigravity-cli', lastCheckedAt: '2026-10-14T00:00:00Z'
+    };
+    await service.importFilesAndProcess([{ path: '/tmp/合成体检报告.txt', bytes: Buffer.from('检查日期：2024-01-02\nLDL-C 3.6 mmol/L') }],
+      personId, { accountState: account, consentVersion: 1 });
+    let turns = 0;
+    const runtime = { getState: () => account, runStructuredTurn: async () => { turns += 1; throw new Error('不应调用模型'); } } as unknown as CodexRuntimeManager;
+    await new ProcessingJobRunner(runtime, () => ({ modelId: 'gemini-4-argon', reasoningEffort: 'medium', webSearchEnabled: false }))
+      .runAvailableJobs(service.store);
+    expect(turns).toBe(0);
+    expect(service.store.listStoredJobs()[0]).toMatchObject({ status: 'waiting_user' });
+    const db = new Database(service.store.databasePath, { readonly: true });
+    try {
+      const attempts = db.prepare('SELECT error_code FROM job_attempts').all() as Array<{ error_code: string | null }>;
+      expect(attempts.map((attempt) => attempt.error_code)).toContain('CONSENT_RECIPIENT_MISMATCH');
+    } finally { db.close(); }
   });
 });

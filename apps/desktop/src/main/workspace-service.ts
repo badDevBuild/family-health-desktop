@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { basename } from 'node:path';
 import type { UpdateActionScheduleInput } from '@contracts';
-import { processNowInputSchema, type ProcessNowInput } from '@contracts';
+import { processNowInputSchema, type AiDataRecipient, type ProcessNowInput } from '@contracts';
 import type { AccountState, ActionItem, ActionStatus, AdoptMemberAssessmentActionInput, AdoptedActionReceipt, AdoptLifestyleProposalInput, ArchivePersonInput, BodySystemDetailV2, BodySystemId, BodySystemSummaryV2, ConceptMappingReceipt, ConceptReviewBundle, CreateActionItemInput, CreateManualNoteInput, CreatePersonInput, DashboardSnapshot, DeleteDocumentInput, HealthEventDetailV2, HealthEventRelationReceipt, HealthEventV2, ImportFilesReceipt, InboxBindingSummary, LifestylePlanV2, LifestyleProposalDecisionReceipt, MemberAssessmentSnapshotV3, MemberEvidenceBundle, MemberEvidenceRef, MemberOverviewV2, MergeHealthEventsInput, MetricSeriesDetailV2, MetricSeriesSummary, ObservationCandidate, ReportMetadataCorrectionReceipt, RestorePersonInput, SetConceptMappingInput, SetDocumentInclusionInput, SetLifestyleProposalDecisionInput, SplitHealthEventInput, SystemAnalysisSnapshot, SystemEvidenceBundle, UndoConceptMappingInput, UndoHealthEventRelationInput, UndoReportMetadataInput, UpdatePersonDisplayInput, UpdateReportMetadataInput, UpdateScheduleInput } from '@contracts';
 import { bodySystemDetailV2Schema, bodySystemSummaryV2Schema, conceptMappingReceiptSchema, conceptReviewBundleSchema, containsProcessNarrative, dashboardSnapshotSchema, formatResult, healthEventDetailV2Schema, healthEventV2Schema, lifestylePlanV2Schema, memberAssessmentSnapshotV3Schema, memberEvidenceBundleSchema, memberOverviewV2Schema, metricSeriesDetailV2Schema, presentAssessmentText } from '@contracts';
 import { bodySystemRegistry, buildMetricSeries as buildMetricSeriesV2, classifyHealthEventType, conceptDictionary, evaluateObservationCandidate, linkConceptToSystems, linkLegacyCandidateToSystems, sameAdoptedActionScope, stableHash, type TrendObservationInput } from '@core';
@@ -356,9 +356,10 @@ export class PersonalWorkspaceService {
     readonly workspaceName: string,
     private readonly now: () => Date = () => new Date(),
     private readonly timeZoneProvider: () => string = () => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
-    private readonly legacyDocConverter: LegacyDocConverter | null = null
+    private readonly legacyDocConverter: LegacyDocConverter | null = null,
+    resolveDataRecipient: () => AiDataRecipient = () => 'OpenAI/Codex'
   ) {
-    this.store = new WorkspaceStore({ rootDirectory, now });
+    this.store = new WorkspaceStore({ rootDirectory, now, resolveDataRecipient });
     this.store.recoverInterruptedJobs();
     // 正常工作区启动时仅升级旧自动签发日期投影；只读页面轮询不触发结果修订。
     this.store.upgradeDirectOriginalReportDateProjection();

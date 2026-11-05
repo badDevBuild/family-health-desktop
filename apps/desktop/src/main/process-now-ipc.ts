@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { processNowInputSchema, type AccountState, type Result } from '@contracts';
+import { processNowInputSchema, type AccountState, type AiDataRecipient, type Result } from '@contracts';
 import type { PersonalWorkspaceService } from './workspace-service.js';
 
 type ProcessingWorkspace = Pick<PersonalWorkspaceService, 'processNow' | 'store'>;
@@ -10,6 +10,8 @@ export function createProcessNowHandler<Event>(dependencies: {
   getWorkspace: () => ProcessingWorkspace | null;
   isRebuildRunning: () => boolean;
   currentAccountState: () => AccountState;
+  /** 当前所选模型对应的数据接收方；缺省视为 Codex，兼容旧调用方。 */
+  currentDataRecipient?: () => AiDataRecipient;
   ensureRecoveryPointBeforeWrite: () => Promise<void>;
   runAvailableJobs: (workspace: ProcessingWorkspace) => void;
 }) {
@@ -22,6 +24,10 @@ export function createProcessNowHandler<Event>(dependencies: {
     try {
       if (dependencies.isRebuildRunning()) throw new Error('PROCESSING_REBUILD_BUSY');
       const input = processNowInputSchema.parse(rawInput);
+      // 用户确认的接收方必须等于实际将收到资料的服务方，否则需要在新设置下重新确认。
+      if (input.confirmedDataRecipient !== (dependencies.currentDataRecipient?.() ?? 'OpenAI/Codex')) {
+        throw new Error('CONSENT_RECIPIENT_MISMATCH');
+      }
       const account = dependencies.currentAccountState();
       await dependencies.ensureRecoveryPointBeforeWrite();
       // 备份等待期间切换工作区或账户，不能把旧确认交给新工作区执行。
