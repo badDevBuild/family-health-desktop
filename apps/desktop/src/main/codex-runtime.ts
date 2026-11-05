@@ -885,17 +885,36 @@ export class CodexRuntimeManager extends EventEmitter {
     });
 
     const runner = this.options.runAntigravityTurn ?? runAntigravityCliTurn;
-    const agyResult = await runner({
-      executable: executable ?? '',
-      workingDirectory: this.options.workingDirectory,
-      prompt: input.prompt,
-      ...(input.imagePaths ? { imagePaths: input.imagePaths } : {}),
-      outputSchema: input.outputSchema,
-      aiPreferences: input.aiPreferences,
-      allowWebSearch: input.allowWebSearch === true,
-      timeoutMs: input.timeoutMs ?? this.options.requestTimeoutMs ?? HEALTH_MODEL_TURN_TIMEOUT_MS,
-      signal: context.controller.signal
-    });
+    let agyResult: AntigravityCliTurnResult;
+    try {
+      agyResult = await runner({
+        executable: executable ?? '',
+        workingDirectory: this.options.workingDirectory,
+        prompt: input.prompt,
+        ...(input.imagePaths ? { imagePaths: input.imagePaths } : {}),
+        outputSchema: input.outputSchema,
+        aiPreferences: input.aiPreferences,
+        allowWebSearch: input.allowWebSearch === true,
+        timeoutMs: input.timeoutMs ?? this.options.requestTimeoutMs ?? HEALTH_MODEL_TURN_TIMEOUT_MS,
+        signal: context.controller.signal
+      });
+    } catch (error) {
+      if (recoveryState && ['turn_starting', 'turn_running'].includes(recoveryState.phase)) {
+        const details = getCodexTurnFailureDetails(error);
+        try {
+          persist({
+            ...recoveryState,
+            phase: 'turn_terminal',
+            threadId: details?.threadId ?? recoveryState.threadId ?? pendingThreadId,
+            turnId: details?.turnId ?? `agy-failed-${Date.now().toString(36)}`,
+            terminalStatus: context.getCancelled() ? 'interrupted' : 'failed'
+          });
+        } catch {
+          // 忽略恢复状态落盘失败，保留原始执行异常
+        }
+      }
+      throw error;
+    }
     const modelFinishedAtMs = Date.now();
     if (context.getCancelled()) throw context.getCancelled()!;
     if (this.state.status === 'connected') {
