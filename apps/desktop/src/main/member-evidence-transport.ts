@@ -10,8 +10,14 @@ const SHARED_EVIDENCE_THRESHOLD_CHARS = 900_000;
 /** 接口文本上限为 1,048,576 字符；留出协议与规则余量，不截断医学资料。 */
 export const MAX_ASSESSMENT_PROMPT_CHARS = 1_000_000;
 
-export function assertAssessmentPromptFits(prompt: string): void {
-  if (prompt.length > MAX_ASSESSMENT_PROMPT_CHARS) throw new Error('MEMBER_ASSESSMENT_INPUT_TOO_LARGE');
+/**
+ * Antigravity（agy CLI）路径的工程上限：当前最大成员的 P04 分组连同前组回执约 1.3M 字符，
+ * 留出余量但不放开到无界，避免超出模型上下文后被静默截断。
+ */
+export const MAX_ANTIGRAVITY_ASSESSMENT_PROMPT_CHARS = 1_500_000;
+
+export function assertAssessmentPromptFits(prompt: string, maxChars = MAX_ASSESSMENT_PROMPT_CHARS): void {
+  if (prompt.length > maxChars) throw new Error('MEMBER_ASSESSMENT_INPUT_TOO_LARGE');
 }
 
 export function isAssessmentContextLimit(error: unknown): boolean {

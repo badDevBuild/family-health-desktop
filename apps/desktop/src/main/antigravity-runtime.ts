@@ -342,7 +342,6 @@ export function buildAntigravityPrompt(
   }
   if (optimizedPrompt.includes('\nREVIEW_MATERIAL=')) {
     rules.push(
-      '- 【P04 复核最小改动与高吞吐原则】：原候选节点（TARGET_NODES）同由高规格模型生成；若节点的医学事实、趋势方向、适用条件及结论方向已基本准确，请一律判定为 verdict="pass"（replacement=null，reason 简明控制在 35 字以内），严禁对已合格节点做润色式 replace 重写！仅当存在实质性事实错误、数值张冠李戴、方向相反或关键条件缺失时才使用 verdict="replace"。',
       '- 【重要：JSON 属性名冒号转义规则】：因底层工具调用语法限制，resultsByTarget 对象的属性名（key）严禁包含冒号 ":"！当目标的 targetId 含有冒号 ":" 时（如 "system:cardiovascular"、"claim:liver_health"、"action:diet"），在 resultsByTarget 的属性名（key）中必须严格按 JSON Schema 将 ":" 写为 "_COLON_"（例如属性名写为 "system_COLON_cardiovascular"）。'
     );
   }
@@ -565,7 +564,7 @@ function tryExtractValidJsonFromEnvelope(envelope: AntigravityCliEnvelope | null
 }
 
 function isTransientAntigravityError(diagnosticText: string): boolean {
-  return /UNAVAILABLE|\b503\b|No\s+capacity\s+available|stream\s+was\s+interrupted|stream\s+idle\s+timeout|Malformed\s+function\s+call|exceeded\s+the\s+output\s+token\s+limit/iu.test(
+  return /UNAVAILABLE|\b503\b|No\s+capacity\s+available|stream\s+was\s+interrupted|stream\s+idle\s+timeout|Malformed\s+function\s+call/iu.test(
     diagnosticText
   );
 }
@@ -624,7 +623,7 @@ async function runSingleAntigravityCliTurn(input: AntigravityCliTurnInput): Prom
       '【重要：输入载荷溢出分片接续说明】',
       `因完整输入超过 CLI 单条消息内联上限，紧接上文末尾的剩余 JSON 字符已无损保存在以下 ${overflowFilePaths.length} 个只读分片文件中（每个文件均 <= 38KB、<= 300 行，单次 read_file 即可完整读取）：`,
       ...overflowFilePaths.map((p, idx) => `  [overflowPart=${idx + 1}] ${p}`),
-      '请先并行调用 read_file 读取上述全部只读分片文件（将文件内的纯为防单行过长而插入的换行符去掉后，按顺序直接拼接在上文末尾），还原完整 JSON 输入后再输出最终结构化结果；严禁因未读取上述溢出分片文件而将任何目标判为 hold。'
+      '请先并行调用 read_file 读取上述全部只读分片文件（将文件内的纯为防单行过长而插入的换行符去掉后，按顺序直接拼接在上文末尾），还原完整 JSON 输入后再输出最终结构化结果；若未能完整读取全部分片，涉及的目标应判为 hold，不得在缺少输入时判 pass。'
     ].join('\n');
     effectivePrintPrompt = `${head.replace(
       '除系统内置的结构化输出提交外，本轮严禁调用任何文件读写、终端命令或网页搜索工具。',

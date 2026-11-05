@@ -97,7 +97,9 @@ function changesEarlierPremise(input: ReviewInput, first: ClinicalFocusedReviewV
 export function createCompleteFocusedReviewer(run: (input: {
   prompt: string; outputSchema: Record<string, unknown>; allowWebSearch: boolean; resumeOnly?: boolean;
 }) => Promise<TurnResponse>, options: { maxRequestChars?: number; maxPartitionGroups?: number;
-  maxOutputTargets?: number; maxOutputNodeChars?: number; maxOutputSchemaChars?: number } = {}):
+  maxOutputTargets?: number; maxOutputNodeChars?: number; maxOutputSchemaChars?: number;
+  /** 分组复核时为前组回执额外预留的字符数；缺省 0，仅 Antigravity 路径开启。 */
+  partitionReviewReserveChars?: number } = {}):
   (input: ReviewInput) => Promise<ReviewOutcome> {
   let coverageRecoveryUsed = false;
   let partitionGroupsUsed = 0;
@@ -108,6 +110,10 @@ export function createCompleteFocusedReviewer(run: (input: {
   const maxOutputTargets = options.maxOutputTargets ?? 8;
   const maxOutputNodeChars = options.maxOutputNodeChars ?? 32_000;
   const maxOutputSchemaChars = options.maxOutputSchemaChars ?? 120_000;
+  const reserveChars = options.partitionReviewReserveChars ?? 0;
+  const partitionOverhead = (request: ReviewRequest) => reserveChars > 0 && request.partitionReview
+    ? JSON.stringify(request.partitionReview).length + reserveChars
+    : 0;
   const prepare = ({ request, sourceContext, targetNodes }: ReviewInput) => ({
     prompt: buildP04Prompt({ ...request, replacementBindings: focusedReviewEditBindings(targetNodes) }, sourceContext, targetNodes),
     outputSchema: focusedReviewOutputSchema(request, { request, sourceContext, targetNodes }), allowWebSearch: false
@@ -128,9 +134,7 @@ export function createCompleteFocusedReviewer(run: (input: {
       if (!(error instanceof Error) || error.message !== 'CODEX_REVIEW_REPARTITION_REQUIRED') throw error;
     }
     const current = prepareFixed(input);
-    const priorOverhead = input.request.partitionReview
-      ? JSON.stringify(input.request.partitionReview).length + 300_000
-      : 0;
+    const priorOverhead = partitionOverhead(input.request);
     if (current.prompt.length + JSON.stringify(current.outputSchema).length > maxChars + priorOverhead
       || JSON.stringify(current.outputSchema).length > maxOutputSchemaChars) {
       throw new Error('FOCUSED_REVIEW_FIXED_TARGET_CAPACITY_INCOMPLETE');
@@ -152,9 +156,7 @@ export function createCompleteFocusedReviewer(run: (input: {
       return { ok: false, reason: 'FOCUSED_REVIEW_COVERAGE_MISMATCH' };
     }
     const turn = prepare(frozen);
-    const priorOverhead = frozen.request.partitionReview
-      ? JSON.stringify(frozen.request.partitionReview).length + 300_000
-      : 0;
+    const priorOverhead = partitionOverhead(frozen.request);
     if (!fits(turn, priorOverhead)) return { ok: false, reason: 'focused_review_capacity_incomplete' };
     const response = await runCurrent(frozen, resumeOnly);
     const first = inspectReview(response, request, targetNodes);
@@ -215,9 +217,7 @@ export function createCompleteFocusedReviewer(run: (input: {
       const plan: string[][] = [];
       const currentFits = (candidate: ReviewInput, allowPriorDecisionsOverhead = false) => {
         const turn = prepareFixed(candidate);
-        const priorOverhead = allowPriorDecisionsOverhead && candidate.request.partitionReview
-          ? JSON.stringify(candidate.request.partitionReview).length + 300_000
-          : 0;
+        const priorOverhead = allowPriorDecisionsOverhead ? partitionOverhead(candidate.request) : 0;
         return candidate.request.targets.length <= maxOutputTargets
           && candidate.targetNodes.reduce((size, item) => size + JSON.stringify(item.node).length + 512, 0) <= maxOutputNodeChars
           && JSON.stringify(turn.outputSchema).length <= maxOutputSchemaChars && fits(turn, priorOverhead);

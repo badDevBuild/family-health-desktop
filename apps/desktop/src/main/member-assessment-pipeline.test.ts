@@ -6098,7 +6098,9 @@ describe('MemberAssessmentPipeline', () => {
 
 
 describe('原安排遗漏的真实生成、复核及发布对账路径', () => {
-  it.each(['pass', 'hold', 'wrong-source'] as const)('缺项补齐一次后必须经过P04：%s', async (verdict) => {
+  // Antigravity 模型同样不能把标错来源的补齐按顺序硬绑到请求的医嘱上。
+  it.each((['test-model', 'gemini-4-argon'] as const).flatMap(model => (['pass', 'hold', 'wrong-source'] as const)
+    .map(verdict => [model, verdict] as const)))('缺项补齐一次后必须经过P04：%s / %s', async (model, verdict) => {
     const rawText = '若复查仍异常，医生建议3个月后回原门诊；未复查前不要自行调整。';
     const { service, personId, built, fact } = await fixtureSourceInstruction(rawText);
     const ldl = built.evidencePackage.facts.find(item => item.originalName === 'LDL-C')!;
@@ -6112,7 +6114,7 @@ describe('原安排遗漏的真实生成、复核及发布对账路径', () => {
     }) }, undefined, undefined, undefined, 'test-model', 'medium', '2026-09-22').process(personId))
       .toMatchObject({ status: 'published' });
     const previous = service.store.listMemberAssessmentSnapshots(personId, true)[0]!;
-    const currentInput = buildMemberAssessmentInput(service.store, personId, { modelId: 'test-model', reasoningEffort: 'medium',
+    const currentInput = buildMemberAssessmentInput(service.store, personId, { modelId: model, reasoningEffort: 'medium',
       analysisReferenceDate: '2026-09-22', webSearchAllowed: true });
     const expected = currentInput.evidencePackage.sourceInstructionRequests!;
     expect(expected).toHaveLength(1);
@@ -6134,7 +6136,7 @@ describe('原安排遗漏的真实生成、复核及发布对账路径', () => {
       reviews++;
       expect(input.prompt).toContain(`source_instruction_role_review:${addition.id}`);
       return { threadId: 'new', turnId: 'p04', output: focusedOutputFor(input.prompt, reviewed, [], verdict === 'hold' ? [addition.id] : []) };
-    } }, undefined, undefined, undefined, 'test-model', 'medium', '2026-09-22').process(personId);
+    } }, undefined, undefined, undefined, model, 'medium', '2026-09-22').process(personId);
     expect(additions).toBe(1);
     expect(service.store.listAcceptedObservations(personId)).toEqual(beforeFacts);
     const published = service.store.listMemberAssessmentSnapshots(personId, true)[0]!;

@@ -406,7 +406,7 @@ describe('pipeline prompts', () => {
   });
 
   it('V3 综合明确使用授权全历史，复核不再设置专门用药校验', () => {
-    expect(MEMBER_ASSESSMENT_PROMPT_VERSION).toBe('member-assessment-v65');
+    expect(MEMBER_ASSESSMENT_PROMPT_VERSION).toBe('member-assessment-v66');
     const prompt = buildP02Prompt({ newDocumentIds: ['doc-new'] }, { facts: [] });
     expect(prompt).toContain('不能只看 newDocumentIds');
     expect(prompt).toContain('不能用上次分析摘要代替历史事实');
@@ -460,7 +460,7 @@ describe('pipeline prompts', () => {
     expect(HEALTH_RUNTIME_PROMPT_V3).not.toContain('允许直接写“报告已明确诊断为……”“现有资料符合');
     expect(RUNTIME_PROMPT_VERSION).toBe('health-runtime-v4');
     expect(ASSESSMENT_VALIDATION_RULES_VERSION).toBe('assessment-validation-v53');
-    expect(MEMBER_ASSESSMENT_RULES_VERSION).toBe(`lean-health-v3.75+${ASSESSMENT_VALIDATION_RULES_VERSION}`);
+    expect(MEMBER_ASSESSMENT_RULES_VERSION).toBe(`lean-health-v3.76+${ASSESSMENT_VALIDATION_RULES_VERSION}`);
   });
 
   it('行动依赖反映真实前提，而非主题相关；同次复核必须闭合最终依赖', () => {
