@@ -15,3 +15,8 @@ export function useAiRecipient(): AiDataRecipient {
 export function readingModelLabel(recipient: AiDataRecipient): string {
   return recipient === 'Google/Antigravity' ? '所选 Antigravity 模型' : 'GPT-6.1-Sol / medium';
 }
+
+/** 面向顶栏、连接弹窗与设置页的简短服务方名称。 */
+export function aiServiceShortLabel(recipient: AiDataRecipient): 'Antigravity' | 'Codex' {
+  return recipient === 'Google/Antigravity' ? 'Antigravity' : 'Codex';
+}

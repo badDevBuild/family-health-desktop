@@ -3052,4 +3052,33 @@ describe('App member display editing', () => {
     await waitFor(() => expect(screen.getByText('恢复已停止；当前工作区保持不变。')).toBeTruthy());
     expect(screen.getByRole('dialog', { name: '保护本机家庭健康档案' })).toBeTruthy();
   });
+
+  it('当所选模型属于 Google/Antigravity 时，顶栏与账户连接弹窗显示 Antigravity 已连接', async () => {
+    const snapshot = createPersonalSnapshot();
+    snapshot.account = {
+      ...snapshot.account,
+      status: 'connected',
+      displayLabel: 'Antigravity CLI（Google/Antigravity）',
+      quota: { ...snapshot.account.quota, status: 'unknown', primaryUsedPercent: null }
+    };
+    installBridge(snapshot, {
+      getBootstrap: async () => ({
+        platform: 'darwin',
+        versions: { app: '0.1.0', electron: '38', chrome: '140', node: '22' },
+        desktopBehavior: { stayInTray: null, openAtLogin: false, notificationsEnabled: true },
+        displayPreferences: { fontScale: 'standard' as const, reduceMotion: false, dateStyle: 'friendly' as const },
+        aiPreferences: { modelId: 'gemini-4-argon', reasoningEffort: 'medium' as const, webSearchEnabled: false },
+        recoveryStatus: { pointCount: 0, totalBytes: 0, latestAt: null }
+      }),
+      refreshAccount: async () => ({ ok: true, data: snapshot.account })
+    });
+    render(<App />);
+
+    const topbarBtn = await screen.findByRole('button', { name: 'Antigravity 已连接' });
+    expect(topbarBtn).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '设置' }));
+    fireEvent.click(await screen.findByRole('button', { name: /账户与 AI/ }));
+    expect(await screen.findByRole('dialog', { name: 'Antigravity 连接' })).toBeTruthy();
+    expect(screen.getByText(/当前连接：Antigravity CLI（Google\/Antigravity）/)).toBeTruthy();
+  });
 });

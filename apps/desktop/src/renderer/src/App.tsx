@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AiRecipientContext, readingModelLabel, useAiRecipient } from './ai-recipient';
+import { AiRecipientContext, aiServiceShortLabel, readingModelLabel, useAiRecipient } from './ai-recipient';
 import {
   Activity,
   Archive,
@@ -174,15 +174,18 @@ function Sidebar({ page, setPage, snapshot, onWorkspace }: {
 }
 
 function Topbar({ snapshot, onLogin, onProcessing }: { snapshot: DashboardSnapshot; onLogin(): void; onProcessing(): void }) {
+  const recipient = useAiRecipient();
+  const serviceName = aiServiceShortLabel(recipient);
   const accountPresentation = snapshot.account.status === 'connected'
-    ? { label: 'Codex 已连接', className: 'ai-state is-connected' }
+    ? { label: `${serviceName} 已连接`, className: 'ai-state is-connected' }
     : snapshot.account.status === 'connecting'
-      ? { label: '正在连接 Codex', className: 'ai-state is-connecting' }
+      ? { label: `正在连接 ${serviceName}`, className: 'ai-state is-connecting' }
       : snapshot.account.status === 'expired'
-        ? { label: 'Codex 需重连', className: 'ai-state is-error' }
+        ? { label: `${serviceName} 需重连`, className: 'ai-state is-error' }
         : snapshot.account.status === 'error'
-          ? { label: 'Codex 不可用', className: 'ai-state is-error' }
-          : { label: 'Codex 待连接', className: 'ai-state' };
+          ? { label: `${serviceName} 不可用`, className: 'ai-state is-error' }
+          : { label: `${serviceName} 待连接`, className: 'ai-state' };
+  const buttonTitle = recipient === 'Google/Antigravity' ? 'Antigravity CLI' : (snapshot.account.displayLabel ?? undefined);
   return (
     <header className="topbar">
       <div className={snapshot.workspaceMode === 'demo' ? 'demo-banner' : 'demo-banner is-personal'}>
@@ -195,7 +198,7 @@ function Topbar({ snapshot, onLogin, onProcessing }: { snapshot: DashboardSnapsh
           {snapshot.jobs.some((job) => ['running', 'waiting_auth', 'waiting_quota'].includes(job.status)
             || (job.canRetry && job.status === 'failed')) && <i />}
         </button>
-        <button className={accountPresentation.className} aria-label={accountPresentation.label} onClick={onLogin} title={snapshot.account.displayLabel ?? undefined}>
+        <button className={accountPresentation.className} aria-label={accountPresentation.label} onClick={onLogin} title={buttonTitle}>
           <span className="ai-state__dot" />
           <span>{accountPresentation.label}</span>
           <ChevronDown size={15} />
@@ -848,10 +851,13 @@ function ExportSummaryDialog({ snapshot, selectedPersonId, onClose, onExport }: 
 }
 
 function SettingsPage({ snapshot, desktopBehavior, displayPreferences, aiPreferences, recoveryStatus, onAccount, onAi, onDirectories, onSchedule, onBackup, onDesktop, onDisplay, onPrivacy, onAbout }: { snapshot: DashboardSnapshot; desktopBehavior: DesktopBehavior; displayPreferences: DisplayPreferences; aiPreferences: AiPreferences; recoveryStatus: RecoveryStatus; onAccount(): void; onAi(): void; onDirectories(): void; onSchedule(): void; onBackup(): void; onDesktop(): void; onDisplay(): void; onPrivacy(): void; onAbout(): void }) {
+  const recipient = useAiRecipient();
+  const serviceName = aiServiceShortLabel(recipient);
+  const displayAccountLabel = recipient === 'Google/Antigravity' ? 'Antigravity CLI' : snapshot.account.displayLabel;
   const accountText = snapshot.account.status === 'connected'
-    ? `已连接${snapshot.account.displayLabel ? ` · ${snapshot.account.displayLabel}` : ''}`
+    ? `已连接${displayAccountLabel ? ` · ${displayAccountLabel}` : ''}`
     : snapshot.account.status === 'connecting' ? '请在官方浏览器页面完成登录'
-      : snapshot.account.displayLabel ?? '尚未连接 Codex';
+      : displayAccountLabel ?? `尚未连接 ${serviceName}`;
   const accountAction = snapshot.account.status === 'connected' ? '刷新状态' : snapshot.account.status === 'connecting' ? '等待完成' : '连接账户';
   const groups = [
     { id: 'reading', title: '阅读与提醒', description: '把字号、动画和桌面提醒调到适合自己的状态。', items: [
@@ -871,13 +877,13 @@ function SettingsPage({ snapshot, desktopBehavior, displayPreferences, aiPrefere
     ] }
   ];
   return <div className="page-stack settings-page">
-    <section className="page-title-row"><div><span className="eyebrow">设置</span><h1>应用与隐私设置</h1><p>退出 Codex 不会删除健康档案；更换账户或扩大目录范围需要重新确认。</p></div></section>
+    <section className="page-title-row"><div><span className="eyebrow">设置</span><h1>应用与隐私设置</h1><p>退出 {serviceName} 不会删除健康档案；更换账户或扩大目录范围需要重新确认。</p></div></section>
     <nav className="settings-jump-links" aria-label="设置分类">{groups.map((group) => <button key={group.id} onClick={() => scrollToReadingSection(`settings-${group.id}`)}>{group.title}</button>)}</nav>
     {groups.map((group) => <section className="section-block settings-group" id={`settings-${group.id}`} tabIndex={-1} aria-labelledby={`settings-${group.id}-title`} key={group.id}>
       <div className="section-heading"><div><h2 id={`settings-${group.id}-title`}>{group.title}</h2><p>{group.description}</p></div></div>
       <div className="panel settings-list">{group.items.map(({ icon: Icon, title, text, action, onClick }) => <button key={title} onClick={onClick}><span className="settings-icon"><Icon size={20} aria-hidden="true" /></span><span><strong>{title}</strong><small>{text}</small></span><span className="settings-action">{action}<ChevronRight size={16} aria-hidden="true" /></span></button>)}</div>
     </section>)}
-    <section className="panel boundary-card"><div><ShieldCheck size={24} /><span><h3>资料与健康解读</h3><p>资料保存在这台电脑。授权 AI 整理时，必要内容会通过你的 Codex 账户发送给 OpenAI；健康解读不能代替医生面诊。</p></span></div><button className="secondary-button" onClick={onPrivacy}>查看数据处理说明</button></section>
+    <section className="panel boundary-card"><div><ShieldCheck size={24} /><span><h3>资料与健康解读</h3><p>资料保存在这台电脑。授权 AI 整理时，必要内容会通过你的 {serviceName} 账户发送给 {recipient}；健康解读不能代替医生面诊。</p></span></div><button className="secondary-button" onClick={onPrivacy}>查看数据处理说明</button></section>
   </div>;
 }
 
@@ -916,10 +922,13 @@ function AccountDialog({ snapshot, onClose, onConnect, onRefresh, onLogout }: {
   onRefresh(): Promise<void>;
   onLogout(): Promise<boolean>;
 }) {
+  const recipient = useAiRecipient();
+  const serviceName = aiServiceShortLabel(recipient);
   const [confirmedLogout, setConfirmedLogout] = useState(false);
   const [busy, setBusy] = useState(false);
   const connected = snapshot.account.status === 'connected';
-  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="member-dialog" role="dialog" aria-modal="true" aria-labelledby="account-dialog-title"><header><div><span className="eyebrow">账户与 AI</span><h2 id="account-dialog-title">Codex 连接</h2></div><button className="icon-button" onClick={onClose} aria-label="关闭账户设置"><X size={19} /></button></header><p>{connected ? `当前连接：${snapshot.account.displayLabel ?? 'ChatGPT Codex'}` : snapshot.account.status === 'connecting' ? '正在等待官方浏览器登录完成。' : '连接使用 Codex 管理的官方浏览器登录，不需要复制令牌或配置 API Key。'}</p><dl className="detail-list"><div><dt>连接状态</dt><dd>{connected ? '已连接' : snapshot.account.status === 'connecting' ? '等待登录' : '未连接'}</dd></div><div><dt>额度状态</dt><dd>{snapshot.account.quota.status === 'available' ? '可用' : snapshot.account.quota.status === 'low' ? '余额偏低' : snapshot.account.quota.status === 'exhausted' ? '已耗尽' : '暂时无法查询，请刷新连接状态'}</dd></div></dl>{connected && <><div className="info-callout compact"><ShieldCheck size={18} /><div><strong>退出不删除本机健康档案</strong><p>退出会暂停待发送任务，并撤回现有目录和手动批次的 AI 处理授权。之后即使连接另一个账户，也需要重新确认发送范围。</p></div></div><label className="check-label"><input type="checkbox" checked={confirmedLogout} onChange={(event) => setConfirmedLogout(event.target.checked)} /> 我确认退出 Codex，并暂停现有 AI 处理授权</label></>}<div className="dialog-actions"><button className="secondary-button" onClick={onClose}>关闭</button>{connected ? <><button className="secondary-button" disabled={busy} onClick={async () => { setBusy(true); try { await onRefresh(); } finally { setBusy(false); } }}><RefreshCw size={17} /> 刷新状态</button><button className="primary-button danger-button" disabled={!confirmedLogout || busy} onClick={async () => { setBusy(true); try { if (await onLogout()) onClose(); } finally { setBusy(false); } }}><X size={17} /> 退出 Codex</button></> : <button className="primary-button" disabled={snapshot.account.status === 'connecting'} onClick={onConnect}><Sparkles size={17} /> {snapshot.account.status === 'connecting' ? '等待登录完成' : '使用 ChatGPT 登录'}</button>}</div></section></div>;
+  const currentLabel = recipient === 'Google/Antigravity' ? 'Antigravity CLI（Google/Antigravity）' : (snapshot.account.displayLabel ?? 'ChatGPT Codex');
+  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="member-dialog" role="dialog" aria-modal="true" aria-labelledby="account-dialog-title"><header><div><span className="eyebrow">账户与 AI</span><h2 id="account-dialog-title">{serviceName} 连接</h2></div><button className="icon-button" onClick={onClose} aria-label="关闭账户设置"><X size={19} /></button></header><p>{connected ? `当前连接：${currentLabel}` : snapshot.account.status === 'connecting' ? '正在等待官方浏览器登录完成。' : `连接使用 ${serviceName} 管理的官方浏览器登录，不需要复制令牌或配置 API Key。`}</p><dl className="detail-list"><div><dt>连接状态</dt><dd>{connected ? '已连接' : snapshot.account.status === 'connecting' ? '等待登录' : '未连接'}</dd></div><div><dt>额度状态</dt><dd>{snapshot.account.quota.status === 'available' ? '可用' : snapshot.account.quota.status === 'low' ? '余额偏低' : snapshot.account.quota.status === 'exhausted' ? '已耗尽' : '暂时无法查询，请刷新连接状态'}</dd></div></dl>{connected && <><div className="info-callout compact"><ShieldCheck size={18} /><div><strong>退出不删除本机健康档案</strong><p>退出会暂停待发送任务，并撤回现有目录和手动批次的 AI 处理授权。之后即使连接另一个账户，也需要重新确认发送范围。</p></div></div><label className="check-label"><input type="checkbox" checked={confirmedLogout} onChange={(event) => setConfirmedLogout(event.target.checked)} /> 我确认退出 {serviceName}，并暂停现有 AI 处理授权</label></>}<div className="dialog-actions"><button className="secondary-button" onClick={onClose}>关闭</button>{connected ? <><button className="secondary-button" disabled={busy} onClick={async () => { setBusy(true); try { await onRefresh(); } finally { setBusy(false); } }}><RefreshCw size={17} /> 刷新状态</button><button className="primary-button danger-button" disabled={!confirmedLogout || busy} onClick={async () => { setBusy(true); try { if (await onLogout()) onClose(); } finally { setBusy(false); } }}><X size={17} /> 退出 {serviceName}</button></> : <button className="primary-button" disabled={snapshot.account.status === 'connecting'} onClick={onConnect}><Sparkles size={17} /> {snapshot.account.status === 'connecting' ? '等待登录完成' : '使用 ChatGPT 登录'}</button>}</div></section></div>;
 }
 
 function PrivacyDialog({ snapshot, onClose, onDirectories, onBackup, onNotice }: { snapshot: DashboardSnapshot; onClose(): void; onDirectories(): void; onBackup(): void; onNotice(message: string): void }) {
@@ -930,6 +939,8 @@ function PrivacyDialog({ snapshot, onClose, onDirectories, onBackup, onNotice }:
 }
 
 function AboutDialog({ snapshot, onClose, onNotice }: { snapshot: DashboardSnapshot; onClose(): void; onNotice(message: string): void }) {
+  const recipient = useAiRecipient();
+  const serviceName = aiServiceShortLabel(recipient);
   const [diagnostic, setDiagnostic] = useState<DiagnosticBundle | null>(null);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
@@ -939,7 +950,7 @@ function AboutDialog({ snapshot, onClose, onNotice }: { snapshot: DashboardSnaps
     });
     return () => { active = false; };
   }, []);
-  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="member-dialog about-dialog" role="dialog" aria-modal="true" aria-labelledby="about-dialog-title"><header><div><span className="eyebrow">关于与诊断</span><h2 id="about-dialog-title">家庭健康看板</h2></div><button className="icon-button" onClick={onClose} aria-label="关闭关于信息"><X size={19} /></button></header><p>版本 0.1.0 · 本机 Beta 构建。下列诊断预览只有计数和运行状态，不包含报告正文、成员姓名、文件名、路径、凭据或登录链接。</p><dl className="detail-list"><div><dt>Codex 状态</dt><dd>{snapshot.account.status === 'connected' ? '已连接' : snapshot.account.status === 'connecting' ? '等待官方登录' : '未连接'}</dd></div><div><dt>连接组件版本</dt><dd>{diagnostic?.application.runtimeVersion ?? 'codex-cli 0.160.1'}</dd></div><div><dt>工作区计数</dt><dd>{diagnostic ? `${diagnostic.workspace.personCount} 位成员 · ${diagnostic.workspace.documentCount} 份资料 · ${diagnostic.taskSummary.total} 个任务` : '正在生成脱敏预览…'}</dd></div><div><dt>发行状态</dt><dd>未签名本机测试构建</dd></div></dl><div className="consent-facts"><span><FileCheck2 size={17} /> 关键依赖许可随应用附带在 THIRD_PARTY_NOTICES.md</span><span><ShieldCheck size={17} /> 当前只验证了 macOS arm64；x64、Windows、签名和公证仍需目标环境</span><span><CircleHelp size={17} /> 诊断文件只保存到你选择的本机位置，不自动上传或创建 Issue</span></div><div className="dialog-actions"><button className="secondary-button" disabled={!diagnostic || busy} onClick={async () => { setBusy(true); try { const result = await window.healthDesktop?.exportDiagnostic(); if (result?.ok && result.data) onNotice(`已保存 ${result.data.displayName}；它不包含健康正文或凭据。`); else if (result && !result.ok) onNotice('脱敏诊断信息没有保存，请稍后重试。'); } finally { setBusy(false); } }}>{busy ? <LoaderCircle size={18} className="spin" /> : <Archive size={18} />} 预览后保存诊断</button><button className="primary-button" onClick={onClose}>完成</button></div></section></div>;
+  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="member-dialog about-dialog" role="dialog" aria-modal="true" aria-labelledby="about-dialog-title"><header><div><span className="eyebrow">关于与诊断</span><h2 id="about-dialog-title">家庭健康看板</h2></div><button className="icon-button" onClick={onClose} aria-label="关闭关于信息"><X size={19} /></button></header><p>版本 0.1.0 · 本机 Beta 构建。下列诊断预览只有计数和运行状态，不包含报告正文、成员姓名、文件名、路径、凭据或登录链接。</p><dl className="detail-list"><div><dt>{serviceName} 状态</dt><dd>{snapshot.account.status === 'connected' ? '已连接' : snapshot.account.status === 'connecting' ? '等待官方登录' : '未连接'}</dd></div><div><dt>连接组件版本</dt><dd>{recipient === 'Google/Antigravity' ? 'antigravity-cli' : (diagnostic?.application.runtimeVersion ?? 'codex-cli 0.160.1')}</dd></div><div><dt>工作区计数</dt><dd>{diagnostic ? `${diagnostic.workspace.personCount} 位成员 · ${diagnostic.workspace.documentCount} 份资料 · ${diagnostic.taskSummary.total} 个任务` : '正在生成脱敏预览…'}</dd></div><div><dt>发行状态</dt><dd>未签名本机测试构建</dd></div></dl><div className="consent-facts"><span><FileCheck2 size={17} /> 关键依赖许可随应用附带在 THIRD_PARTY_NOTICES.md</span><span><ShieldCheck size={17} /> 当前只验证了 macOS arm64；x64、Windows、签名和公证仍需目标环境</span><span><CircleHelp size={17} /> 诊断文件只保存到你选择的本机位置，不自动上传或创建 Issue</span></div><div className="dialog-actions"><button className="secondary-button" disabled={!diagnostic || busy} onClick={async () => { setBusy(true); try { const result = await window.healthDesktop?.exportDiagnostic(); if (result?.ok && result.data) onNotice(`已保存 ${result.data.displayName}；它不包含健康正文或凭据。`); else if (result && !result.ok) onNotice('脱敏诊断信息没有保存，请稍后重试。'); } finally { setBusy(false); } }}>{busy ? <LoaderCircle size={18} className="spin" /> : <Archive size={18} />} 预览后保存诊断</button><button className="primary-button" onClick={onClose}>完成</button></div></section></div>;
 }
 
 function DesktopBehaviorDialog({ behavior, onClose, onSave }: { behavior: DesktopBehavior; onClose(): void; onSave(input: { stayInTray: boolean; openAtLogin: boolean; notificationsEnabled: boolean }): Promise<boolean> }) {
@@ -2724,7 +2735,8 @@ export default function App() {
   }
 
   async function handleLogin() {
-    if (!window.healthDesktop) { setToast('请在桌面应用中连接 Codex。'); return; }
+    const serviceName = aiServiceShortLabel(recipient);
+    if (!window.healthDesktop) { setToast(`请在桌面应用中连接 ${serviceName}。`); return; }
     if (snapshot.account.status === 'connecting') {
       setToast('登录仍在等待浏览器完成；完成后这里会自动更新。');
       return;
@@ -2735,18 +2747,18 @@ export default function App() {
         setSnapshot((current) => ({ ...current, account: refreshed.data }));
         setToast('账户与额度状态已刷新。');
       } else {
-        setToast('暂时无法刷新 Codex 状态，本地健康档案仍可正常查看。');
+        setToast(`暂时无法刷新 ${serviceName} 状态，本地健康档案仍可正常查看。`);
       }
       return;
     }
     const result = await window.healthDesktop.startLogin();
     if (result.ok) {
-      setToast('已在浏览器打开 Codex 官方登录流程；完成后这里会自动更新。');
+      setToast(`已在浏览器打开 ${serviceName} 官方登录流程；完成后这里会自动更新。`);
       return;
     }
     setToast(result.error.code === 'CODEX_RUNTIME_UNAVAILABLE'
-      ? '当前构建尚未捆绑 Codex 运行时；本地档案仍可使用，AI 处理暂不可用。'
-      : '无法启动 Codex 官方登录流程，请稍后重试。');
+      ? `当前构建尚未捆绑 ${serviceName} 运行时；本地档案仍可使用，AI 处理暂不可用。`
+      : `无法启动 ${serviceName} 官方登录流程，请稍后重试。`);
   }
 
   async function handleLogout(): Promise<boolean> {
