@@ -54,4 +54,33 @@ describe('P04 引用修订只许删减', () => {
     constrainReviewReferenceEdits(output, nodes);
     expect(output.results[0]).toMatchObject({ verdict: 'pass' });
   });
+
+  it('聚合节点修订时自动将内部 claimIds/actionIds 裁剪回原节点子集并对齐 originalNodeHash', () => {
+    const sysNode = { id: 'system:cardiovascular', systemId: 'cardiovascular', claimIds: ['c1', 'c2'], actionIds: ['a1'] };
+    const output = {
+      resultsByTarget: {
+        'system:cardiovascular': {
+          targetId: 'system:cardiovascular',
+          verdict: 'replace',
+          reason: '精简摘要',
+          replacement: {
+            nodeType: 'system',
+            originalNodeHash: 'wrong-hash',
+            edits: [
+              { field: 'summary', value: '更新后的系统摘要' },
+              { field: 'claimIds', value: ['c1', 'c3'] }
+            ]
+          }
+        }
+      }
+    };
+    constrainReviewReferenceEdits(output, (id) => (id === 'system:cardiovascular' ? sysNode : undefined));
+    const entry = output.resultsByTarget['system:cardiovascular']!;
+    expect(entry.verdict).toBe('replace');
+    expect(entry.replacement?.originalNodeHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(entry.replacement?.edits).toEqual([
+      { field: 'summary', value: '更新后的系统摘要' },
+      { field: 'claimIds', value: ['c1'] }
+    ]);
+  });
 });

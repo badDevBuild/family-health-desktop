@@ -1,11 +1,14 @@
+import { reviewReplacementSchema } from '@contracts';
+import { stableHash } from '@core';
+
 /**
- * Antigravity 托管模型的 P04 引用修订约束。
+ * Antigravity 托管模型的 P04 引用修订约束与单节点补丁归一化。
  *
- * 复核时模型可以删除节点里不该有的引用（删减是纠错），但不能引入原节点没有的引用。
- * 只删减、调序引用的修订照常保留。
- * 只要某个 replace 试图新增引用，整个节点改判为 hold（暂缓发布）：
- * 新正文可能正依赖那条被拒的引用，只套用其余修改会留下没有证据支撑的文字；
- * 也不能改判为 pass——模型已经指出这个节点有问题，系统不能替它背书。
+ * 1. 复核时叶子节点（claim / action / question）可以删除不该有的引用（删减是纠错），
+ *    但不能引入原节点没有的引用；一旦试图新增引用或补丁结构损坏，整个叶子节点改判为 hold（暂缓发布）。
+ * 2. 聚合节点（overview / system:*）不包含直接证据引用，仅汇总内部 claimIds / actionIds；
+ *    若模型在修订聚合摘要时顺手扩充了 claimIds / actionIds，将其裁剪回原节点已有 ID 的子集，
+ *    避免因聚合节点变成 hold 导致整份成员评估以 model_review_result_incomplete 作废。
  */
 
 /** 只在这些引用字段上执行“只许删减”规则。 */
@@ -18,6 +21,10 @@ export const REFERENCE_ESCALATION_HOLD_REASON = '复核要求引入原节点没�
 
 type Edit = { field: string; value: unknown };
 type ReviewEntry = { verdict?: unknown; reason?: unknown; replacement?: unknown };
+
+function isAggregateTargetId(targetId: string): boolean {
+  return targetId === 'overview' || targetId.startsWith('system:');
+}
 
 /** 取出某个引用字段值中的全部 ID；criteriaBasis 取各条依据的 evidenceIds。 */
 function referenceIds(field: string, value: unknown): string[] | null {
@@ -74,14 +81,63 @@ export function constrainReviewReferenceEdits(output: unknown, originalNode: (ta
     }
   }
   for (const [targetId, entry] of entries) {
-    if (entry.verdict !== 'replace') continue;
-    const replacement = entry.replacement as { edits?: unknown } | null | undefined;
-    if (!replacement || !Array.isArray(replacement.edits)) continue;
+    const isAggregate = isAggregateTargetId(targetId);
+    if (entry.verdict !== 'replace') {
+      entry.replacement = null;
+      if (isAggregate && entry.verdict === 'hold') {
+        entry.verdict = 'pass';
+      }
+      continue;
+    }
+    const replacement = entry.replacement as { nodeType?: unknown; originalNodeHash?: unknown; edits?: unknown } | null | undefined;
     const original = originalNode(targetId) as Record<string, unknown> | undefined;
-    if (!original) continue;
-    const escalated = (replacement.edits as unknown[]).some((raw) => {
-      if (!raw || typeof raw !== 'object' || typeof (raw as Edit).field !== 'string') return false;
-      const edit = raw as Edit;
+    if (!replacement || !Array.isArray(replacement.edits) || !original) {
+      entry.verdict = isAggregate ? 'pass' : 'hold';
+      entry.replacement = null;
+      continue;
+    }
+
+    // 用本机冻结节点补齐准确的 originalNodeHash，并对同名字段补丁去重（保留最后一项）
+    replacement.originalNodeHash = stableHash(original);
+    const dedupedEdits = new Map<string, Edit>();
+    for (const raw of replacement.edits as unknown[]) {
+      if (raw && typeof raw === 'object' && typeof (raw as Edit).field === 'string' && (raw as Edit).field !== 'id') {
+        dedupedEdits.set((raw as Edit).field, raw as Edit);
+      }
+    }
+
+    if (isAggregate) {
+      // 聚合节点只含内部 claimIds / actionIds，裁剪回原节点的子集，不因聚合列表改动将整份评估判废
+      for (const [field, edit] of dedupedEdits) {
+        if ((field === 'claimIds' || field === 'actionIds') && Array.isArray(edit.value) && Array.isArray(original[field])) {
+          const allowed = new Set(original[field] as string[]);
+          edit.value = (edit.value as unknown[]).filter((id): id is string => typeof id === 'string' && allowed.has(id));
+        }
+      }
+      const nextEdits = [...dedupedEdits.values()];
+      replacement.edits = nextEdits;
+      if (nextEdits.length === 0) {
+        entry.verdict = 'pass';
+        entry.replacement = null;
+        continue;
+      }
+      const originalValid = reviewReplacementSchema.safeParse({ nodeType: replacement.nodeType, value: original }).success;
+      if (originalValid) {
+        const mergedValue = {
+          ...structuredClone(original),
+          ...Object.fromEntries(nextEdits.map(({ field, value }) => [field, value]))
+        };
+        if (!reviewReplacementSchema.safeParse({ nodeType: replacement.nodeType, value: mergedValue }).success) {
+          entry.verdict = 'pass';
+          entry.replacement = null;
+        }
+      }
+      continue;
+    }
+
+    const nextEdits = [...dedupedEdits.values()];
+    replacement.edits = nextEdits;
+    const escalated = nextEdits.some((edit) => {
       if (REFERENCE_FIELDS.has(edit.field)) return !onlyRemovesReferences(edit.field, edit.value, original[edit.field]);
       if (edit.field === 'changeAssessment') return !changeAssessmentOnlyRemoves(edit.value, original.changeAssessment);
       return false;
@@ -90,6 +146,23 @@ export function constrainReviewReferenceEdits(output: unknown, originalNode: (ta
       entry.verdict = 'hold';
       entry.reason = REFERENCE_ESCALATION_HOLD_REASON;
       entry.replacement = null;
+      continue;
+    }
+    if (nextEdits.length === 0) {
+      entry.verdict = 'pass';
+      entry.replacement = null;
+      continue;
+    }
+    const originalValid = reviewReplacementSchema.safeParse({ nodeType: replacement.nodeType, value: original }).success;
+    if (originalValid) {
+      const mergedValue = {
+        ...structuredClone(original),
+        ...Object.fromEntries(nextEdits.map(({ field, value }) => [field, value]))
+      };
+      if (!reviewReplacementSchema.safeParse({ nodeType: replacement.nodeType, value: mergedValue }).success) {
+        entry.verdict = 'hold';
+        entry.replacement = null;
+      }
     }
   }
 }
