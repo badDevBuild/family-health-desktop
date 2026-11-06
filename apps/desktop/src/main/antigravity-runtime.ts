@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { extname, join } from 'node:path';
 import { resolveAntigravityCliModel, type AiPreferences } from '@contracts';
 import { HEALTH_MODEL_TURN_TIMEOUT_MS } from './ai-runtime-policy.js';
 import {
@@ -384,30 +384,71 @@ function classifyAntigravityFailure(
   return new CodexTurnFailure({ ...receiptBase, code: 'CODEX_TURN_FAILED' });
 }
 
+function extractEnvelopeObject(candidate: unknown): AntigravityCliEnvelope | null {
+  if (!isJsonRecord(candidate)) return null;
+  if (candidate.event === 'result' && isJsonRecord(candidate.result)) {
+    return candidate.result as AntigravityCliEnvelope;
+  }
+  if ('status' in candidate || 'structured_output' in candidate || 'response' in candidate) {
+    return candidate as AntigravityCliEnvelope;
+  }
+  return null;
+}
+
 function parseAntigravityEnvelope(stdout: string): AntigravityCliEnvelope | null {
   const trimmed = stdout.trim();
   if (!trimmed) return null;
   try {
     const parsed = JSON.parse(trimmed) as unknown;
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as AntigravityCliEnvelope;
-    }
+    const direct = extractEnvelopeObject(parsed);
+    if (direct) return direct;
   } catch {
-    const lines = trimmed.split('\n').map((line) => line.trim()).filter(Boolean);
-    for (let index = lines.length - 1; index >= 0; index -= 1) {
-      const line = lines[index]!;
-      if (!line.startsWith('{') || !line.endsWith('}')) continue;
-      try {
-        const parsed = JSON.parse(line) as unknown;
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          return parsed as AntigravityCliEnvelope;
-        }
-      } catch {
-        // 继续向前查找最后一个合法的 JSON envelope 行
-      }
+    // 多行 NDJSON 流式输出按倒序查找 result envelope
+  }
+  const lines = trimmed.split('\n').map((line) => line.trim()).filter(Boolean);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index]!;
+    if (!line.startsWith('{') || !line.endsWith('}')) continue;
+    try {
+      const parsed = JSON.parse(line) as unknown;
+      const extracted = extractEnvelopeObject(parsed);
+      if (extracted) return extracted;
+    } catch {
+      // 继续向前查找最后一个合法的 JSON envelope 行
     }
   }
   return null;
+}
+
+const ANTIGRAVITY_ENV_ALLOWLIST = [
+  'HOME', 'PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'USER', 'LOGNAME', 'SHELL', 'TERM',
+  'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+  'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
+  'AGY_ACCOUNT'
+] as const;
+
+export function buildAntigravitySafeEnv(sourceEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const safe: NodeJS.ProcessEnv = { NO_COLOR: '1' };
+  for (const key of ANTIGRAVITY_ENV_ALLOWLIST) {
+    const value = sourceEnv[key];
+    if (typeof value === 'string' && value.length > 0) {
+      safe[key] = value;
+    }
+  }
+  return safe;
+}
+
+function removeBrainConversation(conversationId: string | null | undefined): void {
+  if (typeof conversationId !== 'string' || !/^[a-f0-9-]{16,64}$/iu.test(conversationId)) return;
+  try {
+    const convDir = join(homedir(), '.gemini', 'antigravity-cli', 'brain', conversationId);
+    if (existsSync(convDir)) {
+      rmSync(convDir, { recursive: true, force: true });
+    }
+  } catch {
+    // 忽略清理异常
+  }
 }
 
 const claimedBrainConversationIds = new Set<string>();
@@ -573,7 +614,10 @@ async function runSingleAntigravityCliTurn(input: AntigravityCliTurnInput): Prom
   if (!input.executable || !existsSync(input.executable)) {
     throw new Error('CODEX_RUNTIME_UNAVAILABLE');
   }
-  mkdirSync(input.workingDirectory, { recursive: true, mode: 0o700 });
+  const turnId = `agy-turn-${randomUUID()}`;
+  const turnTempDir = join(input.workingDirectory, turnId);
+  mkdirSync(turnTempDir, { recursive: true, mode: 0o700 });
+
   const { cliModel, cliEffort } = resolveAntigravityCliModel(
     input.aiPreferences.modelId,
     input.aiPreferences.reasoningEffort
@@ -581,22 +625,26 @@ async function runSingleAntigravityCliTurn(input: AntigravityCliTurnInput): Prom
   const timeoutMs = input.timeoutMs ?? HEALTH_MODEL_TURN_TIMEOUT_MS;
   const timeoutSeconds = Math.max(30, Math.ceil(timeoutMs / 1000));
   const normalizedSchema = toAntigravityOutputSchema(input.outputSchema);
-  const imageDirectories = [...new Set((input.imagePaths ?? []).map((imagePath) => dirname(imagePath)))];
-  const args: string[] = [
-    '--model', cliModel,
-    '--effort', cliEffort,
-    '--mode', 'accept-edits',
-    '--dangerously-skip-permissions',
-    '--disable-slash-commands',
-    '--output-format', 'json',
-    '--json-schema', JSON.stringify(normalizedSchema),
-    '--print-timeout', `${timeoutSeconds}s`
-  ];
-  for (const directory of imageDirectories) {
-    args.push('--add-dir', directory);
+  const schemaPath = join(turnTempDir, 'schema.json');
+  writeFileSync(schemaPath, JSON.stringify(normalizedSchema), { encoding: 'utf8', mode: 0o600 });
+
+  const stagedImagePaths: string[] = [];
+  for (let idx = 0; idx < (input.imagePaths ?? []).length; idx += 1) {
+    const rawImgPath = input.imagePaths![idx]!;
+    if (existsSync(rawImgPath)) {
+      const stagedPath = join(turnTempDir, `page-${idx}${extname(rawImgPath) || '.png'}`);
+      copyFileSync(rawImgPath, stagedPath);
+      stagedImagePaths.push(stagedPath);
+    } else {
+      stagedImagePaths.push(rawImgPath);
+    }
   }
-  const turnId = `agy-turn-${randomUUID()}`;
-  const fullPrompt = buildAntigravityPrompt(input.prompt, input.imagePaths, input.allowWebSearch === true);
+
+  const fullPrompt = buildAntigravityPrompt(
+    input.prompt,
+    stagedImagePaths.length > 0 ? stagedImagePaths : input.imagePaths,
+    input.allowWebSearch === true
+  );
   const { head, overflowChunks } = splitPromptByUtf8Bytes(
     fullPrompt,
     INLINE_HEAD_UTF8_BYTES,
@@ -604,17 +652,9 @@ async function runSingleAntigravityCliTurn(input: AntigravityCliTurnInput): Prom
   );
   const overflowFilePaths: string[] = [];
   let effectivePrintPrompt = head;
-  try {
-    mkdirSync(input.workingDirectory, { recursive: true, mode: 0o700 });
-  } catch {
-    // 忽略虚拟目录创建异常
-  }
   if (overflowChunks.length > 0) {
-    if (!imageDirectories.includes(input.workingDirectory)) {
-      args.push('--add-dir', input.workingDirectory);
-    }
     for (let idx = 0; idx < overflowChunks.length; idx += 1) {
-      const filePath = join(input.workingDirectory, `${turnId}-overflow-${idx + 1}.txt`);
+      const filePath = join(turnTempDir, `overflow-${idx + 1}.txt`);
       writeFileSync(filePath, overflowChunks[idx]!, { encoding: 'utf8', mode: 0o600 });
       overflowFilePaths.push(filePath);
     }
@@ -630,29 +670,50 @@ async function runSingleAntigravityCliTurn(input: AntigravityCliTurnInput): Prom
       '除系统内置的结构化输出提交及读取文末列出的只读溢出分片文件（read_file）外，本轮严禁调用任何写文件、终端命令或网页搜索工具。'
     )}${overflowNotice}`;
   }
-  args.push('--print', effectivePrintPrompt);
+
+  const args: string[] = [
+    '--model', cliModel,
+    '--effort', cliEffort,
+    '--sandbox',
+    '--disable-slash-commands',
+    '--input-format', 'stream-json',
+    '--output-format', 'stream-json',
+    '--json-schema', schemaPath,
+    '--print-timeout', `${timeoutSeconds}s`
+  ];
+  if (stagedImagePaths.length > 0 || overflowFilePaths.length > 0) {
+    args.push('--add-dir', turnTempDir);
+  }
 
   return new Promise<AntigravityCliTurnResult>((resolve, reject) => {
-    const removeOverflowFiles = () => {
-      for (const filePath of overflowFilePaths) {
-        try {
-          unlinkSync(filePath);
-        } catch {
-          // 忽略已删除文件
-        }
+    const removeTurnWorkspace = () => {
+      try {
+        rmSync(turnTempDir, { recursive: true, force: true });
+      } catch {
+        // 忽略已删除目录
       }
     };
     if (input.signal?.aborted) {
-      removeOverflowFiles();
+      removeTurnWorkspace();
       const reason = input.signal.reason;
       reject(reason instanceof Error ? reason : new Error('CODEX_TURN_INTERRUPTED'));
       return;
     }
 
     const child = spawn(input.executable, args, {
-      cwd: input.workingDirectory,
-      stdio: ['ignore', 'pipe', 'pipe']
+      cwd: turnTempDir,
+      env: buildAntigravitySafeEnv(),
+      stdio: ['pipe', 'pipe', 'pipe']
     });
+
+    const stdinPayload = `${JSON.stringify({
+      event: 'user',
+      message: { role: 'user', content: effectivePrintPrompt }
+    })}\n`;
+    child.stdin?.on('error', () => {
+      // 忽略子进程提前关闭 stdin
+    });
+    child.stdin?.end(stdinPayload, 'utf8');
 
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
@@ -677,6 +738,23 @@ async function runSingleAntigravityCliTurn(input: AntigravityCliTurnInput): Prom
         }
       }, 2_000);
       forceKillTimer.unref?.();
+    };
+
+    const cleanup = (extraConversationId?: string | null) => {
+      clearTimeout(wallClockTimer);
+      if (finishPollTimer) {
+        clearInterval(finishPollTimer);
+      }
+      if (forceKillTimer) {
+        clearTimeout(forceKillTimer);
+        forceKillTimer = null;
+      }
+      input.signal?.removeEventListener('abort', onAbort);
+      removeTurnWorkspace();
+      removeBrainConversation(lockedConversationId.current);
+      if (extraConversationId) {
+        removeBrainConversation(extraConversationId);
+      }
     };
 
     const onAbort = () => {
@@ -710,7 +788,7 @@ async function runSingleAntigravityCliTurn(input: AntigravityCliTurnInput): Prom
             );
             if (extracted) {
               settled = true;
-              cleanup();
+              cleanup(extracted.threadId);
               terminateChild();
               resolve(extracted);
             }
@@ -718,23 +796,18 @@ async function runSingleAntigravityCliTurn(input: AntigravityCliTurnInput): Prom
         : null;
     finishPollTimer?.unref?.();
 
-    const cleanup = () => {
-      clearTimeout(wallClockTimer);
-      if (finishPollTimer) {
-        clearInterval(finishPollTimer);
-      }
-      if (forceKillTimer) {
-        clearTimeout(forceKillTimer);
-        forceKillTimer = null;
-      }
-      input.signal?.removeEventListener('abort', onAbort);
-      removeOverflowFiles();
-    };
-
     input.signal?.addEventListener('abort', onAbort, { once: true });
 
     child.stdout?.on('data', (chunk: Buffer) => {
       stdoutChunks.push(chunk);
+      if (!lockedConversationId.current) {
+        const text = chunk.toString('utf8');
+        const match = /"event"\s*:\s*"init"[^\n]*?"conversation_id"\s*:\s*"([a-f0-9-]{16,64})"/iu.exec(text);
+        if (match?.[1]) {
+          lockedConversationId.current = match[1];
+          claimedBrainConversationIds.add(match[1]);
+        }
+      }
     });
     child.stderr?.on('data', (chunk: Buffer) => {
       stderrChunks.push(chunk);
@@ -750,15 +823,16 @@ async function runSingleAntigravityCliTurn(input: AntigravityCliTurnInput): Prom
     child.on('close', (code) => {
       if (settled) return;
       settled = true;
-      cleanup();
       if (timedOut) {
+        cleanup();
         reject(new Error('CODEX_TURN_TIMEOUT'));
         return;
       }
       const stdout = Buffer.concat(stdoutChunks).toString('utf8');
       const stderr = Buffer.concat(stderrChunks).toString('utf8');
       const envelope = parseAntigravityEnvelope(stdout);
-      const threadId = safeThreadId(envelope?.conversation_id);
+      const rawConvId = typeof envelope?.conversation_id === 'string' ? envelope.conversation_id : null;
+      const threadId = safeThreadId(rawConvId ?? lockedConversationId.current);
       const usage = envelope?.usage;
       const inputTokens = typeof usage?.input_tokens === 'number' && Number.isFinite(usage.input_tokens)
         ? usage.input_tokens : null;
@@ -771,6 +845,7 @@ async function runSingleAntigravityCliTurn(input: AntigravityCliTurnInput): Prom
       if (code !== 0 || !envelope || envelope.status !== 'SUCCESS') {
         const salvaged = tryExtractValidJsonFromEnvelope(envelope);
         if (salvaged) {
+          cleanup(rawConvId);
           resolve({
             threadId,
             turnId,
@@ -791,10 +866,12 @@ async function runSingleAntigravityCliTurn(input: AntigravityCliTurnInput): Prom
             true
           );
           if (transcriptSalvaged) {
+            cleanup(rawConvId);
             resolve(transcriptSalvaged);
             return;
           }
         }
+        cleanup(rawConvId);
         const diagnosticText = `${stderr}\n${typeof envelope?.error === 'string' ? envelope.error : JSON.stringify(envelope?.error ?? '')}`;
         if (process.env.FAMILY_HEALTH_DEBUG_AGY === '1') {
           console.error('[AGY_DEBUG_FAILURE]', { code, stderr: stderr.slice(0, 1000), error: envelope?.error, stdoutHead: stdout.slice(0, 500) });
@@ -815,11 +892,13 @@ async function runSingleAntigravityCliTurn(input: AntigravityCliTurnInput): Prom
 
       const totalTokens = typeof usage?.total_tokens === 'number' ? usage.total_tokens : null;
       if (totalTokens !== null && totalTokens <= 0) {
+        cleanup(rawConvId);
         reject(new CodexTurnFailure({ threadId, turnId, code: 'CODEX_TURN_FAILED' }));
         return;
       }
 
       const extracted = tryExtractValidJsonFromEnvelope(envelope);
+      cleanup(rawConvId);
       if (!extracted) {
         if (typeof envelope.response === 'string' && envelope.response.trim().length > 0) {
           reject(new Error('CODEX_STRUCTURED_OUTPUT_INVALID'));

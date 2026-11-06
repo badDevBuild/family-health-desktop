@@ -15,7 +15,7 @@ import {
   type MemberAssessmentCandidateV3,
   type MemberEvidencePackageV3
 } from '@contracts';
-import { buildAntigravityPrompt } from './antigravity-runtime.js';
+import { buildAntigravityPrompt, buildAntigravitySafeEnv } from './antigravity-runtime.js';
 import { CodexRuntimeManager } from './codex-runtime.js';
 import { decodeDirectOriginalInput } from './direct-original-input.js';
 import { encodeDirectOriginalReading, encodeDirectOriginalRepair } from './direct-original-wire.js';
@@ -265,6 +265,28 @@ describe('Antigravity 全链路双 Provider 运行时与契约', () => {
 
     const textOnlyPrompt = buildAntigravityPrompt('# P02\n请综合分析', [], false);
     expect(textOnlyPrompt).toContain('除系统内置的结构化输出提交外，本轮严禁调用任何文件读写、终端命令或网页搜索工具。');
+  });
+
+  it('构造 Antigravity 子进程环境变量时仅保留必要系统与代理白名单，过滤其它宿主私钥与令牌', () => {
+    const safeEnv = buildAntigravitySafeEnv({
+      HOME: '/Users/test',
+      PATH: '/usr/local/bin:/usr/bin',
+      HTTPS_PROXY: 'http://127.0.0.1:7890',
+      AGY_ACCOUNT: 'work',
+      OPENAI_API_KEY: 'sk-secret',
+      GITHUB_TOKEN: 'ghp_secret',
+      AWS_SECRET_ACCESS_KEY: 'aws_secret'
+    });
+    expect(safeEnv).toEqual({
+      HOME: '/Users/test',
+      PATH: '/usr/local/bin:/usr/bin',
+      HTTPS_PROXY: 'http://127.0.0.1:7890',
+      AGY_ACCOUNT: 'work',
+      NO_COLOR: '1'
+    });
+    expect(safeEnv.OPENAI_API_KEY).toBeUndefined();
+    expect(safeEnv.GITHUB_TOKEN).toBeUndefined();
+    expect(safeEnv.AWS_SECRET_ACCESS_KEY).toBeUndefined();
   });
 
   it('CodexRuntimeManager 合并 Antigravity 模型列表并将 Antigravity 模型路由至 CLI 执行器', async () => {
