@@ -864,10 +864,20 @@ export class MemberAssessmentPipeline {
     const runCompleteReview = createCompleteFocusedReviewer(
       async (input) => {
         const result = await runCountedTurn('focused_review', input);
-        // 只许删减引用；试图新增原节点没有的引用时整节点暂缓，不改判为通过。
+        // 约束引用不得超出本人本轮真实证据与节点目录；若引用了目录外虚构 ID 则整节点暂缓。
         if (isAntigravityModelId(this.modelId) && activeModelReviewCandidate) {
           const candidate = activeModelReviewCandidate;
-          constrainReviewReferenceEdits(result.output, (id) => targetNode(candidate, id));
+          constrainReviewReferenceEdits(result.output, (id) => targetNode(candidate, id), {
+            evidenceIds: new Set(evidencePackage.evidenceCatalog.map((item) => item.id)),
+            claimIds: new Set(candidate.claims.map((item) => item.id)),
+            actionIds: new Set(candidate.actions.map((item) => item.id)),
+            systemIds: new Set(request.requestedSystemIds),
+            knowledgeSourceIds: new Set([
+              ...evidencePackage.knowledge.map((item) => item.id),
+              ...candidate.knowledgeSources.map((item) => item.id)
+            ]),
+            trendIds: new Set(evidencePackage.trends.map((item) => item.id))
+          });
         }
         return result;
       },

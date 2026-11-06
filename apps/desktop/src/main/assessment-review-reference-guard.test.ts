@@ -83,4 +83,14 @@ describe('P04 引用修订只许删减', () => {
       { field: 'claimIds', value: ['c1'] }
     ]);
   });
+
+  it('传入本人真实证据池时允许在池内补绑证据，但引用池外虚构 ID 仍整节点暂缓', () => {
+    const withinPool = review([{ field: 'evidenceIds', value: ['ev-1', 'ev-catalog-3'] }]);
+    constrainReviewReferenceEdits(withinPool, nodes, { evidenceIds: new Set(['ev-1', 'ev-2', 'ev-catalog-3']) });
+    expect(entryOf(withinPool).verdict).toBe('replace');
+
+    const outsidePool = review([{ field: 'evidenceIds', value: ['ev-1', 'ev-hallucinated-999'] }]);
+    constrainReviewReferenceEdits(outsidePool, nodes, { evidenceIds: new Set(['ev-1', 'ev-2', 'ev-catalog-3']) });
+    expect(entryOf(outsidePool).verdict).toBe('hold');
+  });
 });

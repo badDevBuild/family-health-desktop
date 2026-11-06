@@ -19,6 +19,15 @@ const REFERENCE_FIELDS = new Set([
 
 export const REFERENCE_ESCALATION_HOLD_REASON = '复核要求引入原节点没有的引用，已暂缓发布';
 
+export interface AllowedReferencePool {
+  evidenceIds?: ReadonlySet<string>;
+  claimIds?: ReadonlySet<string>;
+  actionIds?: ReadonlySet<string>;
+  systemIds?: ReadonlySet<string>;
+  knowledgeSourceIds?: ReadonlySet<string>;
+  trendIds?: ReadonlySet<string>;
+}
+
 type Edit = { field: string; value: unknown };
 type ReviewEntry = { verdict?: unknown; reason?: unknown; replacement?: unknown };
 
@@ -44,29 +53,56 @@ function referenceIds(field: string, value: unknown): string[] | null {
   return null;
 }
 
-/** 新值里的 ID 必须全部来自原值；无法识别结构时按新增处理。 */
-function onlyRemovesReferences(field: string, value: unknown, original: unknown): boolean {
+function poolForField(field: string, pool?: AllowedReferencePool): ReadonlySet<string> | undefined {
+  if (!pool) return undefined;
+  if (
+    field === 'evidenceIds' ||
+    field === 'counterEvidenceIds' ||
+    field === 'criteriaBasis' ||
+    field === 'currentEvidenceIds' ||
+    field === 'previousEvidenceIds'
+  ) {
+    return pool.evidenceIds;
+  }
+  if (field === 'claimIds' || field === 'relatedClaimIds') return pool.claimIds;
+  if (field === 'actionIds') return pool.actionIds;
+  if (field === 'systemIds') return pool.systemIds;
+  if (field === 'knowledgeSourceIds') return pool.knowledgeSourceIds;
+  if (field === 'trendIds') return pool.trendIds;
+  return undefined;
+}
+
+/** 新值里的 ID 必须全部来自原值或本人本轮真实存在的证据/节点池；无法识别结构时按越界处理。 */
+function withinAllowedReferences(field: string, value: unknown, original: unknown, pool?: AllowedReferencePool): boolean {
   const next = referenceIds(field, value);
   const before = referenceIds(field, original);
   if (!next || !before) return false;
-  const allowed = new Set(before);
+  const extra = poolForField(field, pool);
+  const allowed = new Set<string>(before);
+  if (extra) {
+    for (const id of extra) allowed.add(id);
+  }
   return next.every(id => allowed.has(id));
 }
 
-/** changeAssessment 的两期证据同样只许删减。 */
-function changeAssessmentOnlyRemoves(value: unknown, original: unknown): boolean {
+/** changeAssessment 的两期证据同样受本人真实证据池约束。 */
+function changeAssessmentWithinAllowed(value: unknown, original: unknown, pool?: AllowedReferencePool): boolean {
   if (!value || typeof value !== 'object') return true;
   const next = value as Record<string, unknown>;
   const before = (original && typeof original === 'object' ? original : {}) as Record<string, unknown>;
   return ['currentEvidenceIds', 'previousEvidenceIds']
-    .every(field => onlyRemovesReferences(field, next[field] ?? [], before[field] ?? []));
+    .every(field => withinAllowedReferences(field, next[field] ?? [], before[field] ?? [], pool));
 }
 
 /**
  * 原地约束一份 P04 回包（resultsByTarget 或 results 两种格式均可）。
- * originalNode 按 targetId 返回复核前的冻结节点。
+ * originalNode 按 targetId 返回复核前的冻结节点；pool 可选提供本轮本人真实存在的证据与节点 ID 池。
  */
-export function constrainReviewReferenceEdits(output: unknown, originalNode: (targetId: string) => unknown): void {
+export function constrainReviewReferenceEdits(
+  output: unknown,
+  originalNode: (targetId: string) => unknown,
+  pool?: AllowedReferencePool
+): void {
   if (!output || typeof output !== 'object') return;
   const container = output as { resultsByTarget?: unknown; results?: unknown };
   const entries: Array<[string, ReviewEntry]> = [];
@@ -107,10 +143,14 @@ export function constrainReviewReferenceEdits(output: unknown, originalNode: (ta
     }
 
     if (isAggregate) {
-      // 聚合节点只含内部 claimIds / actionIds，裁剪回原节点的子集，不因聚合列表改动将整份评估判废
+      // 聚合节点只含内部 claimIds / actionIds，裁剪回允许集合，不因聚合列表改动将整份评估判废
       for (const [field, edit] of dedupedEdits) {
         if ((field === 'claimIds' || field === 'actionIds') && Array.isArray(edit.value) && Array.isArray(original[field])) {
-          const allowed = new Set(original[field] as string[]);
+          const allowed = new Set<string>(original[field] as string[]);
+          const extra = poolForField(field, pool);
+          if (extra) {
+            for (const id of extra) allowed.add(id);
+          }
           edit.value = (edit.value as unknown[]).filter((id): id is string => typeof id === 'string' && allowed.has(id));
         }
       }
@@ -138,8 +178,8 @@ export function constrainReviewReferenceEdits(output: unknown, originalNode: (ta
     const nextEdits = [...dedupedEdits.values()];
     replacement.edits = nextEdits;
     const escalated = nextEdits.some((edit) => {
-      if (REFERENCE_FIELDS.has(edit.field)) return !onlyRemovesReferences(edit.field, edit.value, original[edit.field]);
-      if (edit.field === 'changeAssessment') return !changeAssessmentOnlyRemoves(edit.value, original.changeAssessment);
+      if (REFERENCE_FIELDS.has(edit.field)) return !withinAllowedReferences(edit.field, edit.value, original[edit.field], pool);
+      if (edit.field === 'changeAssessment') return !changeAssessmentWithinAllowed(edit.value, original.changeAssessment, pool);
       return false;
     });
     if (escalated) {
