@@ -72,6 +72,10 @@ describe('正式手动处理 IPC 范围传递', () => {
     expect(await handler(null, { ...request, confirmedDataRecipient: 'Google/Antigravity' }))
       .toEqual({ ok: true, data: { batchId: 'synthetic-batch' }, revision: 1 });
     expect(f.processNow).toHaveBeenCalledTimes(1);
+
+    const customApiHandler = createProcessNowHandler({ ...f, currentDataRecipient: () => 'API (api.siliconflow.cn)' });
+    expect(await customApiHandler(null, { ...request, confirmedDataRecipient: 'API (api.siliconflow.cn)' }))
+      .toEqual({ ok: true, data: { batchId: 'synthetic-batch' }, revision: 1 });
   });
   it('非信任发送者和演示工作区不能调用正式服务', async () => {
     const f = fixture();

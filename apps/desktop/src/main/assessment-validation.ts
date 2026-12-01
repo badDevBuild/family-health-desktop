@@ -15,6 +15,7 @@ export interface AssessmentValidationInput {
   mode: MemberAssessmentCandidateV3['mode'];
   requestedSystemIds: BodySystemId[];
   evidenceCatalog: MemberEvidenceRef[];
+  pendingReferenceRangeFacts?: Array<{ observationId: string; originalName: string }>;
   trendIds: string[];
   catalogKnowledgeIds: string[];
   criteriaSets: Array<{
@@ -231,6 +232,46 @@ export function visibleAssessmentTextFields(node: AssessmentVisibleNode): Array<
   return fields.flatMap(([field, text]) => text === null ? [] : [{ field, text }]);
 }
 
+const rangeJudgment = /(?:正常(?:范围|区间|水平)?|(?:明显|轻度|稍)?偏[高低]|异常|超标|达标|低于参考|高于参考|超出参考|[进回落]入参考|风险(?:升高|降低|增加|偏高|偏低|较高|较低))/u;
+const rangeUncertainty = /(?:待核|未确认|未核实|尚不明确|(?:无法|不能|不足以|暂难)(?:据此)?(?:判断|评估|确认|说明)|是否|有待确认)/u;
+
+/** 有独立日期与口径时保留数值对照；待核栏目不能给分级或疾病判断提供依据。 */
+function pendingReferenceRangeIssues(candidate: MemberAssessmentCandidateV3, input: AssessmentValidationInput): string[] {
+  if (!input.pendingReferenceRangeFacts?.length) return [];
+  const pending = new Map(input.pendingReferenceRangeFacts.map((fact) => [fact.observationId, fact]));
+  const references = new Map(input.evidenceCatalog.map((ref) => [ref.id, ref]));
+  const claimRefs = new Map(candidate.claims.map((claim) => [claim.id, [
+    ...claim.evidenceIds, ...claim.changeAssessment?.currentEvidenceIds ?? [], ...claim.changeAssessment?.previousEvidenceIds ?? []
+  ]]));
+  const nodeRefs = (node: AssessmentVisibleNode) => [
+    ...('evidenceIds' in node ? node.evidenceIds : []),
+    ...('claimIds' in node ? node.claimIds : 'relatedClaimIds' in node ? node.relatedClaimIds : [])
+      .flatMap((id) => claimRefs.get(id) ?? [])
+  ];
+  const nodes = [candidate.overview, ...candidate.systems, ...candidate.claims, ...candidate.actions, ...candidate.questions];
+  return nodes.flatMap((node) => {
+    const evidenceIds = claimRefs.get(node.id) ?? nodeRefs(node);
+    const relevant = evidenceIds.flatMap((id) => {
+      const observationId = references.get(id)?.observationId;
+      const fact = observationId ? pending.get(observationId) : undefined;
+      return fact ? [fact] : [];
+    });
+    if (!relevant.length) return [];
+    const hasIndependentSupport = evidenceIds.some((id) => {
+      const ref = references.get(id);
+      return ref && (ref.kind === 'user_note' || ref.observationId && !pending.has(ref.observationId));
+    });
+    const unsupportedField = 'changeAssessment' in node && node.changeAssessment?.basis === 'reference_status'
+      || !hasIndependentSupport && ('diagnosticStatus' in node && node.diagnosticStatus !== null
+        || 'status' in node && node.status === 'no_signal_in_scope');
+    const unsupportedText = visibleAssessmentTextFields(node).some(({ text }) =>
+      text.split(/[。；;，,！？!?\n]|但(?:是)?|同时|并且/u).some((clause) => rangeJudgment.test(clause)
+        && !rangeUncertainty.test(clause)
+        && (!hasIndependentSupport || relevant.some((fact) => clause.includes(fact.originalName)))));
+    return unsupportedField || unsupportedText ? [`pending_reference_range_inference:${node.id}`] : [];
+  });
+}
+
 export function hasHighConsequenceNodeAssertion(node: AssessmentVisibleNode): boolean {
   return visibleAssessmentTextFields(node).some(({ text }) => hasHighConsequenceAssertion(text));
 }
@@ -387,7 +428,8 @@ export function validateAssessmentCandidate(
     ...findProcessNarrativeIssues(candidate),
     ...findInvalidAssessmentComparisons(candidate, input.evidenceCatalog),
     ...findAssessmentSemanticIssues(candidate, input.evidenceCatalog),
-    ...findMissingExamScopeIssues(candidate, input.evidenceCatalog)
+    ...findMissingExamScopeIssues(candidate, input.evidenceCatalog),
+    ...pendingReferenceRangeIssues(candidate, input)
   ];
   const focusedReviewReasons: string[] = [];
   if (candidate.personId !== input.personId || candidate.inputSignature !== input.inputSignature

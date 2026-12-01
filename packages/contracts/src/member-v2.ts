@@ -193,6 +193,10 @@ export const conceptMappingReceiptSchema = z.object({
 }).strict();
 export type ConceptMappingReceipt = z.infer<typeof conceptMappingReceiptSchema>;
 
+/** 缺省用于以前未单独保存参考范围状态的记录。 */
+export const referenceRangeStatusSchema = z.enum(['pending_review', 'not_printed']);
+export type ReferenceRangeStatus = z.infer<typeof referenceRangeStatusSchema>;
+
 export const trendPointV2Schema = z.object({
   id: idSchema,
   observationId: idSchema,
@@ -206,6 +210,8 @@ export const trendPointV2Schema = z.object({
   unit: z.string().nullable(),
   referenceLow: z.number().finite().nullable(),
   referenceHigh: z.number().finite().nullable(),
+  referenceRangeStatus: referenceRangeStatusSchema.optional(),
+  detectionLimitRaw: z.string().min(1).refine((value) => value.trim().length > 0).optional(),
   abnormalFlag: z.enum(['high', 'low', 'positive', 'negative', 'normal', 'unknown']),
   comparable: z.boolean(),
   comparabilityReasons: z.array(z.string().min(1)),
@@ -440,6 +446,7 @@ export const memberOverviewV2Schema = z.object({
   sourceUrgentNotices: z.array(sourceUrgentNoticeSchema).max(3),
   currentSymptomNotices: z.array(currentSymptomNoticeSchema).max(2),
   acceptedFactCount: z.number().int().nonnegative(),
+  unresolvedReportCount: z.number().int().nonnegative().optional(),
   unclassifiedFactCount: z.number().int().nonnegative(),
   eventCount: z.number().int().nonnegative(),
   attentionSystemIds: z.array(bodySystemIdSchema),
@@ -539,6 +546,8 @@ export const healthEventDetailV2Schema = healthEventV2Schema.extend({
     id: idSchema,
     label: z.string().min(1),
     value: z.string().min(1),
+    referenceRangeStatus: referenceRangeStatusSchema.optional(),
+    detectionLimitRaw: z.string().min(1).optional(),
     time: clinicalTimeSchema.default({
       value: null, endValue: null, precision: 'unknown', role: 'unknown', source: 'unknown', displayLabel: '检查日期未记录'
     }),
@@ -551,6 +560,8 @@ export const healthEventDetailV2Schema = healthEventV2Schema.extend({
       id: idSchema,
       label: z.string().min(1),
       value: z.string().min(1),
+      referenceRangeStatus: referenceRangeStatusSchema.optional(),
+      detectionLimitRaw: z.string().min(1).optional(),
       evidence: memberEvidenceRefSchema
     }).strict()).min(1)
   }).strict()),

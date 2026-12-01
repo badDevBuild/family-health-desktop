@@ -3,9 +3,10 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { normalizeStoredSource, rereadStoredSourceRegion } from './source-normalization.js';
+import { DirectOriginalExtractionPipeline } from './direct-original-extraction.js';
 import {
   extractionResultSchema,
+  hasLegacyVisualTranscription,
   extractionRepairSchema,
   assembleExtractionRepair,
   type ExtractionResult,
@@ -858,15 +859,13 @@ function candidateSourceReferences(candidate: ObservationCandidate): Observation
 function candidateIsInOutputScope(candidate: ObservationCandidate, expected: Set<string>, manifest: SourceManifest): boolean {
   const allowed = new Set(manifest.spans.map((span) => span.id));
   if (candidateSourceReferences(candidate).some((ref) => !allowed.has(ref.sourceSpanId))) return false;
-  const output = new Set([...expected, ...manifest.spans.filter((span) => span.blockId?.startsWith('local-vision-region:')
-    && expected.has(span.blockId.slice('local-vision-region:'.length))).map((span) => span.id)]);
   const findingReferences = candidate.sourceBinding?.findingEvidence.filter((ref) => ref.sourceRole !== 'duplicate_source');
-  if (findingReferences) return findingReferences.length > 0 && findingReferences.every((ref) => output.has(ref.sourceSpanId));
+  if (findingReferences) return findingReferences.length > 0 && findingReferences.every((ref) => expected.has(ref.sourceSpanId));
   const binding = resolveReportSourceBinding(candidate, manifest);
   // 旧候选无显式 findingEvidence 时，来源绑定只取真实结果，忽略引用中的日期与章节条件。
   return binding.status === 'resolved' ? binding.binding.units.length > 0
-    && binding.binding.units.every((unit) => output.has(unit.sourceSpanId))
-    : candidate.evidence.some((ref) => output.has(ref.sourceSpanId));
+    && binding.binding.units.every((unit) => expected.has(unit.sourceSpanId))
+    : candidate.evidence.some((ref) => expected.has(ref.sourceSpanId));
 }
 
 
@@ -1318,22 +1317,13 @@ export class DocumentExtractionPipeline {
       throw new Error('COMMITTED_DOCUMENT_REPAIR_ISSUE_REQUIRED');
     }
     let bundle = this.store.getDocumentExtractionBundle(documentId);
-    // 局部重读必须升级独立图像转写；否则新校验仍反复消费丢失行列关系的旧 OCR。
-    // 旧来源片段保持不可变，已接纳事实继续引用旧原句；新任务只读取新版 manifest。
-    if ((bundle.manifest.mediaType.startsWith('image/') || bundle.manifest.mediaType === 'application/pdf')
-      && bundle.manifest.normalizerVersion.includes('local-visual-evidence-v1')
-      && !bundle.manifest.normalizerVersion.includes('local-visual-geometry-v1')) {
-      const manifest = await normalizeStoredSource({ store: this.store, documentId,
-        sourceObjectId: bundle.manifest.sourceObjectId, sha256: bundle.manifest.sha256,
-        displayName: bundle.manifest.originalDisplayName, bytes: readFileSync(bundle.sourcePath),
-        createdAt: bundle.manifest.createdAt });
-      if (!manifest.normalizerVersion.includes('local-visual-geometry-v1')) {
-        throw new Error('LOCAL_VISUAL_LAYOUT_UPGRADE_UNAVAILABLE');
-      }
-      this.store.replaceSourceManifestForReprocessing(manifest,
-        this.executionGuard ? { executionGuard: this.executionGuard } : undefined);
-      bundle = this.store.getDocumentExtractionBundle(documentId);
+    // 保留历史查看入口。旧图像文字只能由授权任务重新读取原件。
+    if (hasLegacyVisualTranscription(bundle.manifest)) {
+      return new DirectOriginalExtractionPipeline(this.store, this.runtime, this.executionGuard).process(documentId);
     }
+    // 旧版曾在原生文字后追加 OCR 局部视图。仅原生来源参与新提取和签名。
+    bundle = { ...bundle, manifest: { ...bundle.manifest,
+      spans: bundle.manifest.spans.filter(span => !span.blockId?.startsWith('local-vision-region:')) } };
     if (bundle.manifest.conversionWarnings.includes('historical_manifest_metadata_unavailable')) {
       if (bundle.manifest.mediaType !== 'application/pdf') throw new Error('LEGACY_MANIFEST_RECOVERY_UNSAFE');
       const bytes = readFileSync(bundle.sourcePath);
@@ -1387,8 +1377,6 @@ export class DocumentExtractionPipeline {
     const uncoveredSpanIds: string[] = [];
     const metadataUnresolvedSpanIds: string[] = [];
     const metadataUnresolvedReasons: string[] = [];
-    // 恢复同一报告时可复用独立区域依据，不因模型繁忙重试反复调用本机OCR。
-    let localRegionReadAttempted = bundle.manifest.spans.some((span) => span.blockId?.startsWith('local-vision-region:'));
     let lastReceipt: { threadId: string; turnId: string } | null = null;
     let temporaryRoot: string | null = null;
     const absorbChunk = (extracted: ExtractionResult, expectedSpanIds: string[]): boolean => {
@@ -1575,36 +1563,6 @@ export class DocumentExtractionPipeline {
           const outsideKeys = extracted.candidates.filter((candidate) => !candidateIsInOutputScope(candidate, expected, bundle.manifest))
             .map((candidate) => candidate.localKey);
           const targetKeys = new Set([...failures.map((failure) => failure.localKey), ...outsideKeys]);
-          // 仅由已存独立原句及其几何定位选区域；候选名称/数值不能反推新OCR。
-          let localReadCode: string | null = null;
-          if (!localRegionReadAttempted) {
-            const knownSpans = new Map(bundle.manifest.spans.map((span) => [span.id, span]));
-            const region = extracted.candidates.filter((candidate) => targetKeys.has(candidate.localKey)).flatMap((candidate) => (
-              candidate.sourceBinding?.findingEvidence ?? candidate.evidence
-            )).flatMap((reference) => {
-              const span = knownSpans.get(reference.sourceSpanId);
-              if (!span?.quote || !span.visualEvidence || !reference.quote || span.blockId?.startsWith('local-vision-region:')) return [];
-              const index = span.quote.indexOf(reference.quote);
-              if (index < 0 || span.quote.indexOf(reference.quote, index + 1) >= 0) return [];
-              const lineStart = (span.lineStart ?? 1) + span.quote.slice(0, index).split('\n').length - 1;
-              const lineEnd = lineStart + reference.quote.split('\n').length - 1;
-              if (lineEnd - lineStart > 7 || !span.visualEvidence.rows.some((row) => row.line === lineStart)
-                || !span.visualEvidence.rows.some((row) => row.line === lineEnd)) return [];
-              return [{ span, lineStart, lineEnd }];
-            })[0];
-            if (region) {
-              localRegionReadAttempted = true;
-              const reread = await rereadStoredSourceRegion({ manifest: bundle.manifest, bytes: readFileSync(bundle.sourcePath),
-                displayName: bundle.manifest.originalDisplayName, sourceSpanId: region.span.id,
-                lineStart: region.lineStart, lineEnd: region.lineEnd, createdAt: bundle.manifest.createdAt });
-              localReadCode = reread.diagnostic.code;
-              if (reread.readSpanId) {
-                this.store.appendLocalVisualEvidenceForReprocessing(reread.manifest,
-                  this.executionGuard ? { executionGuard: this.executionGuard } : undefined);
-                bundle = this.store.getDocumentExtractionBundle(documentId);
-              }
-            }
-          }
           const targets: ExtractionRepairTarget[] = [
             ...[...targetKeys].map((key) => ({ nodeType: 'candidate' as const, targetId: key, localKey: key })),
             ...missing.map((id) => ({ nodeType: 'source_coverage' as const, targetId: `coverage:${id}`, sourceSpanId: id })),
@@ -1612,9 +1570,7 @@ export class DocumentExtractionPipeline {
               targetId: `reportMetadata:times:${failure.index}`, index: failure.index }))
           ];
           const scope: ExtractionRepairScope = { documentId, originalCandidateHash: stableHash(extracted), targets,
-            allowedSourceSpanIds: bundle.manifest.spans.map((span) => span.id), targetSourceSpanIds: [...expectedSpanIds,
-              ...bundle.manifest.spans.filter((span) => span.blockId?.startsWith('local-vision-region:')
-                && expected.has(span.blockId.slice('local-vision-region:'.length))).map((span) => span.id)] };
+            allowedSourceSpanIds: bundle.manifest.spans.map((span) => span.id), targetSourceSpanIds: expectedSpanIds };
           const repairRequest = {
             ...scope,
             stage: 'extraction',
@@ -1716,7 +1672,6 @@ export class DocumentExtractionPipeline {
           this.store.saveExtractionRepairDiagnostic?.({ documentId, chunkIndex,
             triggerCodes: [...new Set([...failures.flatMap((failure) => failure.reasons.map((reason) =>
               reason.startsWith('blocking_') ? 'candidate_blocking_issue' : reason)),
-              ...(localReadCode ? [localReadCode] : []),
               ...metadataTimeFailures.flatMap((failure) => failure.reasons),
               ...(missing.length ? ['uncovered_source_span'] : []), ...(outsideKeys.length ? ['evidence_outside_output_scope'] : [])])],
             targetCandidateCount: targetKeys.size, missingSourceCount: missing.length, metadataTimeTargetCount: metadataTimeFailures.length,

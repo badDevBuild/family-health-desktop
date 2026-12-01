@@ -109,14 +109,21 @@ function mapCitations<T>(input: T, mapping: ReadonlyMap<string, string[]>, key =
 }
 
 export function createMemberAnalysisTransport(input: MemberEvidencePackageV3,
-  analysisSourceCatalog: readonly MemberEvidencePackageV3['evidenceCatalog'][number][] = input.evidenceCatalog) {
-  const transport = createMemberEvidenceTransport(buildMemberAnalysisPackage(input, analysisSourceCatalog));
+  analysisSourceCatalog: readonly MemberEvidencePackageV3['evidenceCatalog'][number][] = input.evidenceCatalog,
+  tryShared = false) {
+  const analysis = buildMemberAnalysisPackage(input, analysisSourceCatalog);
+  const transport = createMemberEvidenceTransport(analysis, tryShared);
   const toEvidence = new Map(input.facts.map((fact) => [fact.observationId, fact.evidenceIds]));
   const toFacts = new Map<string, string[]>();
   for (const fact of input.facts) for (const id of fact.evidenceIds) {
     toFacts.set(id, [...new Set([...(toFacts.get(id) ?? []), fact.observationId])]);
   }
   return { ...transport,
+    modelTrendIds: aliasMemberEvidenceReferences({ trendIds: analysis.trends.map(trend => trend.id) }, transport.referenceIds).trendIds,
+    modelEvidenceIds: aliasMemberEvidenceReferences({ evidenceIds: [...new Set([
+      ...analysis.facts.map(fact => fact.observationId), ...analysis.evidenceCatalog.map(ref => ref.id),
+      ...analysis.personalContext.map(record => record.evidenceId)
+    ])] }, transport.referenceIds).evidenceIds,
     restoreOutput: <T>(output: T): T => mapCitations(restoreMemberEvidenceReferences(output, transport.referenceIds), toEvidence),
     aliasCandidate: <T>(candidate: T): T => aliasMemberEvidenceReferences(mapCitations(candidate, toFacts), transport.referenceIds)
   };

@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import type { DirectOriginalReadingResult, DirectOriginalRepairTarget, ObservationCandidate } from '@contracts';
-import { directOriginalRepairDependencyGroups, planDirectOriginalRepairPartitions, sliceDirectOriginalRepairPartition,
+import { assembleDirectOriginalReadingRepair, type DirectOriginalReadingRepair, type DirectOriginalReadingResult,
+  type DirectOriginalRepairTarget, type ObservationCandidate } from '@contracts';
+import { omitEchoedImageReviewAdditions } from './direct-original-image-groups.js';
+import { assertDirectOriginalRepairPageReferences, directOriginalRepairDependencyGroups, directOriginalRepairInputPages,
+  planDirectOriginalRepairPartitions, projectNativeVerifiedRows, sliceDirectOriginalRepairPartition,
   type DirectOriginalRepairReadOnlyContext, type RepairPartitionRequest } from './direct-original-repair-partitions.js';
 
 function fixture() {
@@ -29,6 +32,54 @@ function fixture() {
 }
 
 describe('完整原件P03依赖安全分包', () => {
+  it('已核行从待核清单移除，并在补丁校验后恢复为不可改的原记录', () => {
+    const { reading, request } = fixture();
+    const fixed = { sourceSpanId: 'e1', candidateKeys: ['c1'] };
+    const pending = { sourceSpanId: 'pending', candidateKeys: [] };
+    reading.pageReadings[0]!.resultInventory = [fixed, pending];
+    const { reading: view, restore } = projectNativeVerifiedRows(reading, ['c1']);
+    expect(view.extraction.candidates.map(candidate => candidate.localKey)).toEqual(['c2', 'c3']);
+    expect(view.pageReadings[0]?.resultInventory).toEqual([pending]);
+    const repair: DirectOriginalReadingRepair = { schemaVersion: 1, documentId: reading.documentId,
+      originalReadingHash: request.originalReadingHash, results: [{ targetId: 'p1', action: 'replace', replacement: {
+        nodeType: 'page', value: view.pageReadings[0]! } }] };
+    const replacement = restore(repair).results[0]!.replacement;
+    expect(replacement?.nodeType === 'page' && replacement.value.resultInventory).toEqual([fixed, pending]);
+    repair.results[0]!.replacement = { nodeType: 'page', value: { ...view.pageReadings[0]!, resultInventory: [fixed] } };
+    expect(() => restore(repair)).toThrow('DIRECT_ORIGINAL_REPAIR_NATIVE_ROW_OUTSIDE_TARGET');
+  });
+
+  it('原页仅合并与保留内容完全相同的重复项，冲突字句仍拒绝', () => {
+    const { reading, request } = fixture();
+    const oldExcerpt = reading.sourceExcerpts[0]!;
+    const corrected = { ...oldExcerpt, quote: '合成项目一 <2.50E＋02 U/L' };
+    const freshExcerpt = { ...oldExcerpt, localKey: 'context1', quote: '合成表格连续出处', role: 'context' as const };
+    const patch: DirectOriginalReadingRepair = { schemaVersion: 1, documentId: reading.documentId,
+      originalReadingHash: request.originalReadingHash, results: [
+        { targetId: 'p1', action: 'replace', replacement: { nodeType: 'page', value: {
+          ...reading.pageReadings[0]!, newExcerpts: [corrected, freshExcerpt],
+          newCandidates: [reading.extraction.candidates[0]!] } } },
+        { targetId: oldExcerpt.localKey, action: 'replace', replacement: { nodeType: 'excerpt', value: corrected } },
+        { targetId: reading.extraction.candidates[0]!.localKey, action: 'unchanged', replacement: null }
+      ] };
+    const assemble = (repair: DirectOriginalReadingRepair) => assembleDirectOriginalReadingRepair({
+      original: reading, repair, originalReadingHash: request.originalReadingHash,
+      targets: [{ targetId: 'p1', nodeType: 'page' }, { targetId: oldExcerpt.localKey, nodeType: 'excerpt' },
+        { targetId: reading.extraction.candidates[0]!.localKey, nodeType: 'candidate' }],
+      allowedPageSourceSpanIds: ['p1']
+    });
+    expect(() => assemble(patch)).toThrow('DIRECT_ORIGINAL_REPAIR_PAGE_ADDITION_SCOPE_MISMATCH');
+    const result = assemble(omitEchoedImageReviewAdditions(reading, patch));
+    expect(result.sourceExcerpts.filter(excerpt => excerpt.localKey === oldExcerpt.localKey)).toEqual([corrected]);
+    expect(result.sourceExcerpts).toContainEqual(freshExcerpt);
+    expect(result.extraction.candidates).toEqual(reading.extraction.candidates);
+    const page = patch.results[0]!.replacement;
+    if (page?.nodeType !== 'page') throw new Error('TEST_EXPECTED_PAGE');
+    page.value.newExcerpts = [oldExcerpt];
+    expect(() => assemble(omitEchoedImageReviewAdditions(reading, patch)))
+      .toThrow('DIRECT_ORIGINAL_REPAIR_PAGE_ADDITION_SCOPE_MISMATCH');
+  });
+
   it('按页修复保留跨页只读条件；可变共享来源仍作为完整一组处理', () => {
     const f = fixture();
     const options = { ...f, maxBytes: 1_000_000, separatePages: true,
@@ -64,6 +115,21 @@ describe('完整原件P03依赖安全分包', () => {
     expect(part.targetItems[0]!.value).toEqual(f.reading.extraction.candidates[2]);
     expect(part.context.reservedLocalKeys).toEqual(f.context.reservedLocalKeys);
     expect(JSON.stringify(f)).toBe(before);
+  });
+  it('按页发送保留实际跨页条件，并拒绝引用本包未收到的已有摘录', () => {
+    const f = fixture();
+    const target = f.request.targets[2]!;
+    const part = sliceDirectOriginalRepairPartition(f, [target]);
+    const pages = directOriginalRepairInputPages(f.reading, part)!;
+    expect(pages).toEqual(['p1', 'p3']);
+    const candidate = f.reading.extraction.candidates[2]!;
+    const patch = (value: ObservationCandidate) => ({ schemaVersion: 1 as const, documentId: f.reading.documentId,
+      originalReadingHash: f.request.originalReadingHash, results: [{ targetId: target.targetId, action: 'replace' as const,
+        replacement: { nodeType: 'candidate' as const, value } }] });
+    expect(() => assertDirectOriginalRepairPageReferences(f.reading, patch(candidate), part, pages)).not.toThrow();
+    expect(() => assertDirectOriginalRepairPageReferences(f.reading, patch({ ...candidate,
+      evidence: [...candidate.evidence, { sourceSpanId: 'e2', quote: null }] }), part, pages))
+      .toThrow('DIRECT_ORIGINAL_REPAIR_PAGE_REFERENCE_OUTSIDE_INPUT');
   });
   it('可变共享片段与全部引用者不可分割，超预算时不能截断或拆散', () => {
     const f = fixture(); f.request.targets.push({ targetId: 'date', nodeType: 'excerpt' });

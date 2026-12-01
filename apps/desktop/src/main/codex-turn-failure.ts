@@ -12,7 +12,7 @@ type TurnFailureReceipt = Pick<CodexTurnFailureDetails, 'code'> &
   Partial<Pick<CodexTurnFailureDetails, 'threadId' | 'turnId' | 'serviceCode' | 'httpStatus'>>;
 
 const safeServiceCodes = new Set([
-  'server_overloaded', 'serverOverloaded', 'model_at_capacity', 'model_capacity_exceeded',
+  'server_overloaded', 'serverOverloaded', 'model_at_capacity', 'model_capacity_exceeded', 'gateway_queue_timeout',
   'invalid_json_schema', 'context_window_exceeded', 'max_output_tokens', 'insufficient_quota', 'quota_exceeded',
   'usage_limit_exceeded', 'usage_limit_reached', 'credit_balance_exhausted',
   'organization_spend_limit_exceeded', 'project_spend_limit_exceeded', 'organization_usage_limit_exceeded',
@@ -102,6 +102,10 @@ export function getCodexTurnFailureDetails(error: unknown): CodexTurnFailureDeta
     code: error.message, modelBusy: false, safeReason: safeReasonForCode(error.message)
   };
   return null;
+}
+
+export function isGatewayQueueRejection(failure: CodexTurnFailureDetails | null): boolean {
+  return failure?.code === 'CODEX_MODEL_BUSY' && failure.httpStatus === 503 && failure.serviceCode === 'gateway_queue_timeout';
 }
 
 function recordValue(value: unknown): Record<string, unknown> | null {

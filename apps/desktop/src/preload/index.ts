@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { UpdateActionScheduleInput, JobRetryInput } from '@contracts';
-import type { AccountState, ActionItem, ActionStatus, AdoptedActionReceipt, AdoptLifestyleProposalInput, AiPreferences, AiSettings, ArchivePersonInput, BodySystemDetailV2, BodySystemId, BodySystemSummaryV2, CleanupReceipt, ConceptMappingReceipt, ConceptReviewBundle, ConfirmInboxBindingInput, CreateActionItemInput, CreateManualNoteInput, CreatePersonInput, CreateWorkspaceInput, DashboardSnapshot, DeleteDocumentInput, DeleteDocumentReceipt, DeletedDocumentSummary, DiagnosticBundle, DiagnosticExportReceipt, DisplayPreferences, EvidencePreview, EvidencePreviewRequest, ExportMemberSummaryInput, ExportMemberSummaryReceipt, HealthEventDetailV2, HealthEventRelationReceipt, HealthEventV2, ImportFilesReceipt, InboxBindingSummary, LifestylePlanV2, LifestyleProposalDecisionReceipt, ManualNote, MemberAssessmentSnapshotV3, MemberEvidenceBundle, MemberOverviewV2, MergeHealthEventsInput, MetricSeriesDetailV2, Person, ProcessNowInput, ReportMetadataCorrectionReceipt, ResolveReviewInput, RestorePersonInput, Result, SetConceptMappingInput, SetDocumentInclusionInput, SetLifestyleProposalDecisionInput, SplitHealthEventInput, UndoConceptMappingInput, UndoHealthEventRelationInput, UndoReportMetadataInput, UpdatePersonDisplayInput, UpdateReportMetadataInput, UpdateScheduleInput } from '@contracts';
+import type { AccountState, ActionItem, ActionStatus, AdoptedActionReceipt, AdoptLifestyleProposalInput, AiConnectionTestResult, AiPreferences, AiSettings, ArchivePersonInput, BodySystemDetailV2, BodySystemId, BodySystemSummaryV2, CleanupReceipt, ClearAiApiKeyInput, CliProviderStatus, ConceptMappingReceipt, ConceptReviewBundle, ConfirmInboxBindingInput, CreateActionItemInput, CreateManualNoteInput, CreatePersonInput, CreateWorkspaceInput, DashboardSnapshot, DeleteArchivedPersonInput, DeleteArchivedPersonReceipt, DeleteDocumentInput, DeleteDocumentReceipt, DeletedDocumentSummary, DeleteManualNoteInput, DiagnosticBundle, DiagnosticExportReceipt, DisplayPreferences, EvidencePreview, EvidencePreviewRequest, ExportMemberSummaryInput, ExportMemberSummaryReceipt, HealthEventDetailV2, HealthEventRelationReceipt, HealthEventV2, ImportFilesReceipt, InboxBindingSummary, LegalNoticesBundle, LifestylePlanV2, LifestyleProposalDecisionReceipt, ManualNote, MemberAssessmentSnapshotV3, MemberEvidenceBundle, MemberOverviewV2, MergeHealthEventsInput, MetricSeriesDetailV2, Person, ProcessNowInput, ReportMetadataCorrectionReceipt, ResolveReviewInput, RestorePersonInput, Result, SetConceptMappingInput, SetDocumentInclusionInput, SetLifestyleProposalDecisionInput, SplitHealthEventInput, TestAiConnectionInput, UndoConceptMappingInput, UndoHealthEventRelationInput, UndoReportMetadataInput, UpdateAiConnectionInput, UpdateManualNoteInput, UpdatePersonDisplayInput, UpdateReportMetadataInput, UpdateScheduleInput } from '@contracts';
 import type { AdoptMemberAssessmentActionInput } from '@contracts';
 import type { ProcessingRebuildReceipt, RebuildProcessingInput } from '@contracts';
 
@@ -59,7 +59,11 @@ export interface HealthDesktopBridge {
   processNow(input: ProcessNowInput): Promise<Result<{ batchId: string }>>;
   rebuildProcessing(input: RebuildProcessingInput): Promise<Result<ProcessingRebuildReceipt>>;
   cancelJob(jobId: string): Promise<Result<{ running: boolean; alreadyTerminal: boolean }>>;
-  retryJob(jobId: string, unknownRequestRecovery?: JobRetryInput['unknownRequestRecovery']): Promise<Result<{ jobId: string }>>;
+  retryJob(
+    jobId: string,
+    unknownRequestRecovery?: JobRetryInput['unknownRequestRecovery'],
+    recipientReauth?: { confirmedDataRecipient: string; consentVersion: 1 }
+  ): Promise<Result<{ jobId: string }>>;
   setQueuePaused(paused: boolean): Promise<Result<{ paused: boolean }>>;
   createBackup(passphrase: string): Promise<Result<{ objectCount: number; createdAt: string; displayName: string } | null>>;
   pickRestoreBackup(): Promise<Result<{ selectionId: string; displayName: string } | null>>;
@@ -84,6 +88,16 @@ export interface HealthDesktopBridge {
   createAction(input: CreateActionItemInput): Promise<Result<ActionItem>>;
   updateActionSchedule(input: UpdateActionScheduleInput): Promise<Result<ActionItem>>;
   createManualNote(input: CreateManualNoteInput): Promise<Result<ManualNote>>;
+  updateManualNote?(input: UpdateManualNoteInput): Promise<Result<ManualNote>>;
+  deleteManualNote?(input: DeleteManualNoteInput): Promise<Result<{ noteId: string; snapshot: DashboardSnapshot }>>;
+  deleteArchivedPerson?(input: DeleteArchivedPersonInput): Promise<Result<{ receipt: DeleteArchivedPersonReceipt; snapshot: DashboardSnapshot }>>;
+  getLegalNotices?(): Promise<Result<LegalNoticesBundle>>;
+  cleanupAiSessionCache?(): Promise<Result<{ cleaned: boolean; removedBytes: number }>>;
+  saveAiConnection?(input: UpdateAiConnectionInput): Promise<Result<AiPreferences>>;
+  testAiConnection?(input: TestAiConnectionInput): Promise<Result<AiConnectionTestResult>>;
+  listCliProviders?(): Promise<Result<CliProviderStatus[]>>;
+  clearAiApiKey?(input: ClearAiApiKeyInput): Promise<Result<{ cleared: boolean }>>;
+  onMenuAction?(listener: (action: string) => void): () => void;
   exportMemberSummary(input: ExportMemberSummaryInput): Promise<Result<ExportMemberSummaryReceipt | null>>;
 }
 
@@ -139,8 +153,11 @@ const bridge: HealthDesktopBridge = {
   processNow: (input) => ipcRenderer.invoke('jobs:process-now', input),
   rebuildProcessing: (input) => ipcRenderer.invoke('jobs:rebuild-from-sources', input),
   cancelJob: (jobId) => ipcRenderer.invoke('jobs:cancel', { jobId }),
-  retryJob: (jobId, unknownRequestRecovery) => ipcRenderer.invoke('jobs:retry', { jobId,
-    ...(unknownRequestRecovery ? { unknownRequestRecovery } : {}) }),
+  retryJob: (jobId, unknownRequestRecovery, recipientReauth) => ipcRenderer.invoke('jobs:retry', {
+    jobId,
+    ...(unknownRequestRecovery ? { unknownRequestRecovery } : {}),
+    ...(recipientReauth ? recipientReauth : {})
+  }),
   setQueuePaused: (paused) => ipcRenderer.invoke('jobs:set-queue-paused', { paused }),
   createBackup: (passphrase) => ipcRenderer.invoke('backup:create', { passphrase }),
   pickRestoreBackup: () => ipcRenderer.invoke('backup:pick-restore'),
@@ -173,6 +190,20 @@ const bridge: HealthDesktopBridge = {
   createAction: (input) => ipcRenderer.invoke('actions:create', input),
   updateActionSchedule: (input) => ipcRenderer.invoke('actions:set-schedule', input),
   createManualNote: (input) => ipcRenderer.invoke('notes:create', input),
+  updateManualNote: (input) => ipcRenderer.invoke('notes:update', input),
+  deleteManualNote: (input) => ipcRenderer.invoke('notes:delete', input),
+  deleteArchivedPerson: (input) => ipcRenderer.invoke('people:delete-archived', input),
+  getLegalNotices: () => ipcRenderer.invoke('app:get-legal-notices'),
+  cleanupAiSessionCache: () => ipcRenderer.invoke('privacy:cleanup-ai-cache'),
+  saveAiConnection: (input) => ipcRenderer.invoke('ai:save-connection', input),
+  testAiConnection: (input) => ipcRenderer.invoke('ai:test-connection', input),
+  listCliProviders: () => ipcRenderer.invoke('ai:list-cli-providers'),
+  clearAiApiKey: (input) => ipcRenderer.invoke('ai:clear-api-key', input),
+  onMenuAction: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, action: string) => listener(action);
+    ipcRenderer.on('menu:action', handler);
+    return () => ipcRenderer.off('menu:action', handler);
+  },
   exportMemberSummary: (input) => ipcRenderer.invoke('export:member-summary', input)
 };
 

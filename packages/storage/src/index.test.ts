@@ -1329,7 +1329,7 @@ describe('WorkspaceStore', () => {
     const directory = mkdtempSync(join(tmpdir(), 'family-health-store-v7-identity-'));
     directories.push(directory);
     let store = new WorkspaceStore({ rootDirectory: directory, now: () => new Date('2026-09-18T00:00:00Z') });
-    const person = store.createPerson({ displayName: '书书', relation: '本人' });
+    const person = store.createPerson({ displayName: '测试成员甲', relation: '本人' });
     const source = store.putSourceObject({ bytes: Buffer.from('姓 名 ： 测试姓名甲 性 别 ： 男'), mediaType: 'text/plain', displayName: '体检报告.txt' });
     const document = store.registerImportedDocument({ sourceObjectId: source.id, personId: person.id });
     store.saveSourceManifest({
@@ -3499,7 +3499,7 @@ describe('WorkspaceStore', () => {
     store.close();
   });
 
-  it('删除报告也会清除以 clinician_document 采纳的 V3 行动与完整来源', () => {
+  it('删除单份报告时保留已采纳的 clinician_document 复查行动，仅剥离指向已删报告的失效来源引用', () => {
     const store = makeStore();
     const { person, document, snapshot } = documentedPlanFixture(store);
     const published = store.publishMemberAssessmentSnapshot({ snapshot });
@@ -3507,13 +3507,16 @@ describe('WorkspaceStore', () => {
       snapshotId: published.snapshotId, actionId: snapshot.actions[0]!.id });
     expect(action.origin).toBe('clinician_document');
     store.deleteDocument({ documentId: document.documentId, retainedByRecoveryPoint: false });
-    expect(store.listAdoptedMemberAssessmentActions(person.id)).toEqual([]);
-    expect(store.listActionItems(person.id)).toEqual([]);
+    expect(store.listAdoptedMemberAssessmentActions(person.id)).toMatchObject([{
+      action: { id: action.id, status: 'planned' },
+      evidenceRefs: []
+    }]);
+    expect(store.listActionItems(person.id)).toMatchObject([{ id: action.id, status: 'planned' }]);
     expect(store.integrityCheck()).toBe('ok');
     store.close();
   });
 
-  it('永久删除一份资料时清除该成员全部 V3 正文和从 V3 采纳的行动，但保留本人事项', () => {
+  it('永久删除单份资料时清除该成员全部 V3 快照正文与未采纳草稿，但保留已采纳复查计划与本人事项', () => {
     const store = makeStore();
     const person = store.createPerson({ displayName: '合成成员', relation: '本人' });
     const source = store.putSourceObject({ bytes: Buffer.from('合成报告中不应残留的正文'), mediaType: 'text/plain', displayName: '待删除.txt' });
@@ -3525,17 +3528,27 @@ describe('WorkspaceStore', () => {
     const personal = store.createUserAction({
       personId: person.id, title: '本人独立事项', detail: '这段由本人写入', dueDate: null, dueText: null
     });
+    const databaseSetup = new Database(store.databasePath);
+    databaseSetup.prepare(`
+      INSERT INTO action_items (
+        id, person_id, origin, source_ref, status, title, detail, due_date, due_text, user_schedule_text, user_revision, updated_at
+      ) VALUES ('draft-suggested', ?, 'ai_proposed', 'assessment-v3:draft', 'suggested', '未采纳系统草稿', '仅系统草稿', NULL, NULL, NULL, 0, '2026-09-18T00:00:00.000Z')
+    `).run(person.id);
+    databaseSetup.close();
     expect(store.listMemberAssessmentSnapshots(person.id)).toHaveLength(1);
     expect(store.listActionItems(person.id).map((item) => item.id)).toContain(adopted.id);
 
     store.deleteDocument({ documentId: document.documentId, retainedByRecoveryPoint: false });
     expect(store.listMemberAssessmentSnapshots(person.id)).toEqual([]);
-    expect(store.listActionItems(person.id)).toEqual([expect.objectContaining({ id: personal.id, title: '本人独立事项' })]);
+    expect(store.listActionItems(person.id).map((item) => item.id)).toEqual(
+      expect.arrayContaining([adopted.id, personal.id])
+    );
+    expect(store.listActionItems(person.id).map((item) => item.id)).not.toContain('draft-suggested');
     const database = new Database(store.databasePath, { readonly: true });
     expect(database.prepare(`SELECT COUNT(*) AS count FROM member_assessment_snapshots_v3 WHERE person_id = ?`).get(person.id))
       .toEqual({ count: 0 });
-    expect(database.prepare(`SELECT COUNT(*) AS count FROM action_items WHERE id = ?`).get(adopted.id)).toEqual({ count: 0 });
-    expect(database.prepare(`SELECT COUNT(*) AS count FROM action_events WHERE action_id = ?`).get(adopted.id)).toEqual({ count: 0 });
+    expect(database.prepare(`SELECT COUNT(*) AS count FROM action_items WHERE id = ?`).get(adopted.id)).toEqual({ count: 1 });
+    expect(database.prepare(`SELECT COUNT(*) AS count FROM action_items WHERE id = 'draft-suggested'`).get()).toEqual({ count: 0 });
     database.close();
     expect(store.integrityCheck()).toBe('ok');
     store.close();
@@ -4748,7 +4761,7 @@ describe('WorkspaceStore', () => {
     store.finishJob(failedJob.id, 'failed');
     expect(store.listStoredJobs().find((storedJob) => storedJob.id === failedJob.id)).toMatchObject({
       status: 'failed',
-      statusText: '当前版本的 Codex 配置不兼容，请安装更新后重试'
+      statusText: '当前 AI 服务连接配置需要更新，请在设置中检查 AI 服务连接或更新应用后重试'
     });
     store.retryFailedJob(failedJob.id);
     store.setQueuePaused(true);
@@ -4760,7 +4773,7 @@ describe('WorkspaceStore', () => {
     store.finishJobAttempt({ attemptId: schemaAttemptId, status: 'failed', errorCode: 'CODEX_OUTPUT_SCHEMA_INVALID' });
     store.finishJob(failedJob.id, 'failed');
     expect(store.listStoredJobs().find((storedJob) => storedJob.id === failedJob.id)?.statusText)
-      .toBe('结构化输出格式不兼容，请安装更新后重试');
+      .toBe('AI 服务返回的整理结果格式异常，原件与已有结果均已保留，可稍后重试或切换模型');
     store.close();
   });
 });

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { runCheckpointedAssessmentTurn } from './assessment-turn-checkpoint.js';
+import { DEVICE_SLEEP_BEFORE_SEND } from './ai-runtime-policy.js';
 
 describe('综合阶段持久传输检查点', () => {
   it('只读取旧请求不增加传输预算或覆盖断点，已耗尽预算仍可取回完整回包', async () => {
@@ -31,6 +32,33 @@ describe('综合阶段持久传输检查点', () => {
     for (let i = 0; i < 3; i++) await expect(runCheckpointedAssessmentTurn(input)).rejects.toThrow('CONNECTION_LOST');
     await expect(runCheckpointedAssessmentTurn(input)).rejects.toThrow('ASSESSMENT_STAGE_TRANSPORT_RETRY_EXHAUSTED');
     expect(calls).toBe(3);
+  });
+
+  it('综合的明确格式失败留终态检查点，重入不重发原请求', async () => {
+    let saved: unknown = null;
+    let calls = 0;
+    const input = { signature: 'draft', preserveDraftFormatFailure: true, read: () => saved,
+      save: (value: unknown) => { saved = value; }, assertActive: () => {},
+      run: async () => { calls++; throw Error('CODEX_ASSESSMENT_DRAFT_FORMAT_INVALID'); } };
+    await expect(runCheckpointedAssessmentTurn(input)).rejects.toThrow('CODEX_ASSESSMENT_DRAFT_FORMAT_INVALID');
+    expect(saved).toMatchObject({ attempts: 1, phase: 'structured_output_failed', failureCode: 'CODEX_ASSESSMENT_DRAFT_FORMAT_INVALID' });
+    await expect(runCheckpointedAssessmentTurn(input)).rejects.toThrow('CODEX_ASSESSMENT_DRAFT_FORMAT_INVALID');
+    expect(calls).toBe(1);
+  });
+
+  it('睡眠发生在发送前时保留原请求状态和传输预算', async () => {
+    let saved: unknown = null;
+    const input = { signature: 'request', read: () => saved, save: (value: unknown) => { saved = value; },
+      assertActive: () => {}, run: async () => { throw Error(DEVICE_SLEEP_BEFORE_SEND); } };
+    await expect(runCheckpointedAssessmentTurn(input)).rejects.toThrow(DEVICE_SLEEP_BEFORE_SEND);
+    expect(saved).toMatchObject({ attempts: 0, phase: 'ready' });
+    await expect(runCheckpointedAssessmentTurn({ ...input, run: async () => { throw Error('CONNECTION_LOST'); } }))
+      .rejects.toThrow('CONNECTION_LOST');
+    expect(saved).toMatchObject({ attempts: 1, phase: 'transport_unknown' });
+    await expect(runCheckpointedAssessmentTurn(input)).rejects.toThrow(DEVICE_SLEEP_BEFORE_SEND);
+    expect(saved).toMatchObject({ attempts: 1, phase: 'transport_unknown' });
+    await runCheckpointedAssessmentTurn({ ...input, run: async () => ({ threadId: 't', turnId: 'r', output: 1 }) });
+    expect(saved).toMatchObject({ attempts: 2, phase: 'response_saved' });
   });
 
   it('真实运行时附带的统计字段经过 JSON 持久化后仍可复用完整回包', async () => {

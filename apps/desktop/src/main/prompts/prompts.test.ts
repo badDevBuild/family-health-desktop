@@ -406,7 +406,7 @@ describe('pipeline prompts', () => {
   });
 
   it('V3 综合明确使用授权全历史，复核不再设置专门用药校验', () => {
-    expect(MEMBER_ASSESSMENT_PROMPT_VERSION).toBe('member-assessment-v66');
+    expect(MEMBER_ASSESSMENT_PROMPT_VERSION).toBe('member-assessment-v67');
     const prompt = buildP02Prompt({ newDocumentIds: ['doc-new'] }, { facts: [] });
     expect(prompt).toContain('不能只看 newDocumentIds');
     expect(prompt).toContain('不能用上次分析摘要代替历史事实');
@@ -460,7 +460,7 @@ describe('pipeline prompts', () => {
     expect(HEALTH_RUNTIME_PROMPT_V3).not.toContain('允许直接写“报告已明确诊断为……”“现有资料符合');
     expect(RUNTIME_PROMPT_VERSION).toBe('health-runtime-v4');
     expect(ASSESSMENT_VALIDATION_RULES_VERSION).toBe('assessment-validation-v53');
-    expect(MEMBER_ASSESSMENT_RULES_VERSION).toBe(`lean-health-v3.76+${ASSESSMENT_VALIDATION_RULES_VERSION}`);
+    expect(MEMBER_ASSESSMENT_RULES_VERSION).toBe(`lean-health-v3.77+${ASSESSMENT_VALIDATION_RULES_VERSION}`);
   });
 
   it('行动依赖反映真实前提，而非主题相关；同次复核必须闭合最终依赖', () => {
@@ -669,5 +669,11 @@ describe('pipeline prompts', () => {
     expect(instructions).toContain('trendConsistent');
     expect(instructions).toContain('useful');
     expect(prompt).toContain('SYSTEM_ANALYSIS_CANDIDATE=');
+  });
+
+  it('明确禁止非原医嘱的中药、中成药与方剂调理建议', () => {
+    expect(HEALTH_RUNTIME_PROMPT_V3).toContain('中药/中成药/方剂调理');
+    expect(buildP02Prompt({}, {})).toContain('也不推荐中药、中成药、中药方剂/汤剂或中药材泡水调理');
+    expect(buildP04Prompt({ reviewPolicy: 'model_semantics_v1', targets: [] }, {}, [])).toContain('非原医嘱推荐中药/中成药/方剂调理');
   });
 });

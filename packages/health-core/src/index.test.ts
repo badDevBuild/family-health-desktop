@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import type { ObservationCandidate, SourceManifest } from '@contracts';
+import type { AccountState, ObservationCandidate, SourceManifest } from '@contracts';
 import {
   canTransitionJob,
   determineInvalidation,
   evaluateObservationCandidate,
+  healthAccountFingerprint,
   stableHash,
   validateCoverage
 } from './index.js';
@@ -581,5 +582,32 @@ describe('任务与失效规则', () => {
   it('显示名不触发分析，临床背景只使派生结果失效', () => {
     expect(determineInvalidation('display')).toEqual({ facts: false, trends: false, derived: false });
     expect(determineInvalidation('clinical_context')).toEqual({ facts: false, trends: false, derived: true });
+  });
+
+  it('healthAccountFingerprint 细分 claude_code / gemini_cli / direct_api 且保持 codex 与 antigravity 既有哈希不变', () => {
+    const baseState = (provider?: AccountState['provider']): AccountState => ({
+      status: 'connected',
+      displayLabel: 'test@example.com',
+      quota: {
+        status: 'available',
+        primaryUsedPercent: null,
+        secondaryUsedPercent: null,
+        resetsAt: null
+      },
+      runtimeVersion: null,
+      lastCheckedAt: '2026-10-01T00:00:00Z',
+      ...(provider ? { provider } : {})
+    });
+    const codexHash = healthAccountFingerprint(baseState('codex'));
+    const omittedHash = healthAccountFingerprint(baseState(undefined));
+    const agyHash = healthAccountFingerprint(baseState('antigravity'));
+    const claudeHash = healthAccountFingerprint(baseState('claude_code'));
+    const geminiHash = healthAccountFingerprint(baseState('gemini_cli'));
+    const directApiHash = healthAccountFingerprint(baseState('direct_api'));
+
+    expect(codexHash).toBe(omittedHash);
+    expect(codexHash).toBe(stableHash({ provider: 'codex-chatgpt', displayLabel: 'test@example.com' }));
+    expect(agyHash).toBe(stableHash({ provider: 'google-antigravity-cli', displayLabel: 'test@example.com' }));
+    expect(new Set([codexHash, agyHash, claudeHash, geminiHash, directApiHash]).size).toBe(5);
   });
 });

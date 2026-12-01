@@ -170,4 +170,44 @@ describe('encrypted workspace backup', () => {
     expect(reopened.integrityCheck()).toBe('ok');
     reopened.close();
   });
+
+  it('全新机器 liveRoot 尚不存在时（如首次打开 demo 模式直接恢复备份），跳过旧目录归档并成功落盘', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'family-health-fresh-machine-restore-'));
+    roots.push(root);
+    const sourceRoot = join(root, 'source-workspace');
+    const service = new PersonalWorkspaceService(sourceRoot, '原机家庭档案', () => new Date('2026-09-18T02:00:00Z'));
+    const personId = service.ensurePrimaryMember({ displayName: '迁移成员', relation: '本人' });
+    await service.importFiles([{ path: '/tmp/迁移报告.txt', bytes: Buffer.from('纯虚构迁移资料') }], personId);
+    const backupPath = join(root, 'migration.fhbackup');
+    await createEncryptedBackup({
+      store: service.store,
+      workspaceName: service.workspaceName,
+      targetPath: backupPath,
+      passphrase: 'correct horse battery staple',
+      temporaryRoot: root
+    });
+    service.close();
+
+    const freshMachineLiveRoot = join(root, 'brand-new-machine', 'nested', 'workspace');
+    expect(existsSync(freshMachineLiveRoot)).toBe(false);
+    expect(recoverInterruptedWorkspaceSwitch(freshMachineLiveRoot)).toEqual({ recovered: false, recoveryRoot: null });
+
+    const prepared = await prepareEncryptedRestore({
+      backupPath,
+      passphrase: 'correct horse battery staple',
+      temporaryRoot: root
+    });
+    const replaced = await replaceWorkspaceWithPreparedRestore({
+      liveRoot: freshMachineLiveRoot,
+      stagedRoot: prepared.stagedRoot
+    });
+    expect(replaced.archivedPreviousWorkspace).toBe(false);
+    expect(existsSync(replaced.recoveryRoot)).toBe(false);
+    expect(existsSync(freshMachineLiveRoot)).toBe(true);
+
+    const reopened = new WorkspaceStore({ rootDirectory: freshMachineLiveRoot });
+    expect(reopened.integrityCheck()).toBe('ok');
+    expect(reopened.listPersons()).toEqual([expect.objectContaining({ displayName: '迁移成员' })]);
+    reopened.close();
+  });
 });

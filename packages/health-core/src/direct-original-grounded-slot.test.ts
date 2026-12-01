@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import type { ObservationCandidate, SourceManifest, SourceSpan } from '@contracts';
+import type { ObservationCandidate, PdfTextLocation, SourceManifest, SourceSpan } from '@contracts';
 import { diagnoseDirectOriginalObservationCandidate, directOriginalAlignedSourceFramesProveSameSlot,
   directOriginalContainedSourceProvesDuplicateSlot, directOriginalFieldsProvenComplementary, directOriginalFieldsProvenDistinct,
+  directOriginalPdfFindingRowsProvenDistinct,
   evaluateDirectOriginalObservationCandidate, isVerifiedDirectOriginalSourceBinding,
   resolveDirectOriginalSourceBinding, sameDirectOriginalField } from './direct-original-validation.js';
+import { candidateToReconciliationFact, reconcileReportFact } from './report-reconciliation.js';
 
 function fixture(text = '合成测量表\n项目 本次 上次\n甲项 5.0 5.0\n乙项 9.0 8.0') {
   const page: SourceSpan = { id: 'slot-page', documentId: 'slot-document', spanKind: 'page', page: 1,
@@ -119,6 +121,36 @@ describe('同页原件行列身份', () => {
     f.manifest.spans.push({ ...structuredClone(f.excerpt), id: 'full-page', quote: `${f.excerpt.quote}\n中间原文\n${other.quote}` });
     expect(directOriginalFieldsProvenDistinct(f.binding(f.candidate()), f.binding(second))).toBe(true);
   });
+
+  it.each(['真实不相交裁段', '裁段重叠', '同一印刷项目', '渲染图不同', '高度不同', '坐标空间不同'] as const)(
+    '独立局部表使用同一原图裁段证明位置，%s', scenario => {
+      const f = fixture();
+      const other: SourceSpan = { ...structuredClone(f.excerpt), id: 'second-raster-table', quote: '另一表\n项目 当次\n丙项 5.0' };
+      f.manifest.spans.push(other);
+      const second = f.candidate();
+      const ref = (quote: string | null) => ({ sourceSpanId: other.id, quote });
+      second.evidence = [ref('丙项 5.0')];
+      second.sourceBinding = { headingEvidence: [], findingEvidence: second.evidence,
+        structuredSlot: { version: 1, kind: 'table_cell', contextEvidence: [ref(null)], rowEvidence: [ref('丙项')],
+          columnEvidence: [ref('当次')], axes: [], component: null } };
+      const upper: PdfTextLocation = { version: 1, top: 0, bottom: 100,
+        rasterBand: { pageImageSha256: 'a'.repeat(64), pageImageHeight: 200, rowLabelHash: 'b'.repeat(64) } };
+      const lower: PdfTextLocation = { version: 1, top: 100, bottom: 200,
+        rasterBand: { ...upper.rasterBand!, rowLabelHash: 'c'.repeat(64) } };
+      switch (scenario) {
+        case '裁段重叠': lower.top = 99; break;
+        case '同一印刷项目': lower.rasterBand!.rowLabelHash = upper.rasterBand!.rowLabelHash; break;
+        case '渲染图不同': lower.rasterBand!.pageImageSha256 = 'd'.repeat(64); break;
+        case '高度不同': lower.rasterBand!.pageImageHeight = 201; break;
+        case '坐标空间不同': delete lower.rasterBand; break;
+      }
+      f.excerpt.modelEvidence!.pdfTextLocation = upper;
+      other.modelEvidence!.pdfTextLocation = lower;
+      const a = f.binding(f.candidate());
+      const b = f.binding(second);
+      expect(directOriginalFieldsProvenDistinct(a, b)).toBe(scenario === '真实不相交裁段');
+      expect(directOriginalPdfFindingRowsProvenDistinct(a, b)).toBe(false);
+    });
 
   it('重复测量和汇总行的原文位置区分同值，未定位重复行不能认作同一个字段', () => {
     const text = '<R> S C A\n+0.50 -0.75 174\n+0.25 -0.75 168\n\n+0.50 -0.75 174\nS.E. +0.25';
@@ -490,6 +522,36 @@ describe('原文明确的定量与定性分量', () => {
 });
 
 describe('仅供完整医疗字段相等后的整行包含判重证明', () => {
+  it('可核验的原表唯一名称结果格与旧无标题整行判重，保存语义差异和日期差异', () => {
+    const f = fixture('合成项目\t无异常\t-\t-');
+    f.excerpt.modelEvidence!.pdfTextLocation = { version: 1, top: 87, bottom: 87, uniqueNameResultCells: true };
+    const oldSpan: SourceSpan = { ...structuredClone(f.excerpt), id: 'old-excerpt', quote: '合成项目\t无异常' };
+    delete oldSpan.modelEvidence!.pdfTextLocation;
+    f.manifest.spans.push(oldSpan);
+    const prior = { sourceSpanId: oldSpan.id, quote: null };
+    const old = f.candidate();
+    old.value = { kind: 'qualitative', rawText: '无异常', category: null };
+    old.sourceBinding = { headingEvidence: [], findingEvidence: [prior] };
+    old.evidence = [prior];
+    const next = structuredClone(old);
+    next.sourceBinding = { headingEvidence: [f.ref('合成项目')], findingEvidence: [f.ref('无异常')] };
+    next.evidence = [f.ref(null)];
+    const existing = { recordId: 'old', binding: f.binding(old), fact: candidateToReconciliationFact(old) };
+    const reconcile = () => reconcileReportFact({ recordId: 'next', binding: f.binding(next), fact: candidateToReconciliationFact(next) }, [existing]);
+    expect(directOriginalContainedSourceProvesDuplicateSlot(f.binding(next), existing.binding)).toBe(true);
+    expect(reconcile().decision).toBe('duplicate');
+    next.clinicalDate = '2026-01-17';
+    expect(reconcile().decision).toBe('unresolved');
+    next.clinicalDate = null;
+    next.value = { kind: 'qualitative', rawText: '无异常', category: 'negative' };
+    expect(reconcile().decision).toBe('unresolved');
+    next.value = { kind: 'text', rawText: '无异常' };
+    expect(reconcile().decision).toBe('unresolved');
+    next.value = { kind: 'qualitative', rawText: '无异常', category: null };
+    delete f.excerpt.modelEvidence!.pdfTextLocation!.uniqueNameResultCells;
+    expect(directOriginalContainedSourceProvesDuplicateSlot(f.binding(next), existing.binding)).toBe(false);
+    expect(reconcile().decision).toBe('unresolved');
+  });
   function singleField() {
     const f = fixture('合成页首\nXY: 47mm\n合成页尾');
     const broadHeading: SourceSpan = { ...structuredClone(f.excerpt), id: 'legacy-heading', quote: 'XY: 47mm' };

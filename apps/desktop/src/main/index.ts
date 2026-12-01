@@ -11,10 +11,12 @@ import {
   accountStateSchema,
   adoptMemberAssessmentActionInputSchema,
   adoptLifestyleProposalInputSchema,
-  aiDataRecipientForModel,
+  aiConnectionTestResultSchema,
   aiPreferencesSchema,
   aiSettingsSchema,
   archivePersonInputSchema,
+  clearAiApiKeyInputSchema,
+  cliProviderStatusSchema,
   confirmInboxBindingInputSchema,
   setConceptMappingInputSchema,
   cleanupReceiptSchema,
@@ -24,9 +26,12 @@ import {
   createWorkspaceInputSchema,
   createPersonInputSchema,
   dashboardSnapshotSchema,
+  deleteArchivedPersonInputSchema,
+  deleteArchivedPersonReceiptSchema,
   deleteDocumentInputSchema,
   deleteDocumentReceiptSchema,
   deletedDocumentSummarySchema,
+  deleteManualNoteInputSchema,
   disableInboxBindingInputSchema,
   displayPreferencesSchema,
   droppedFilePathsInputSchema,
@@ -37,6 +42,7 @@ import {
   inboxBindingSummarySchema,
   importFilesInputSchema,
   jobActionInputSchema,
+  legalNoticesBundleSchema,
   memberEvidenceBundleInputSchema,
   memberEventInputSchema,
   memberEventListInputSchema,
@@ -47,7 +53,10 @@ import {
   rebuildProcessingInputSchema,
   processingRebuildReceiptSchema,
   personSchema,
+  resolveAiDataRecipient,
+  resolveEffectiveConnectionMode,
   resolveReviewInputSchema,
+  resolveVaultProviderKey,
   restoreBackupInputSchema,
   restorePersonInputSchema,
   releaseDeletedDocumentInputSchema,
@@ -55,10 +64,14 @@ import {
   setLifestyleProposalDecisionInputSchema,
   setQueuePausedInputSchema,
   splitHealthEventInputSchema,
+  stripSecretFromAiConnectionInput,
   switchWorkspaceInputSchema,
+  testAiConnectionInputSchema,
   undoConceptMappingInputSchema,
   undoHealthEventRelationInputSchema,
   undoReportMetadataInputSchema,
+  updateAiConnectionInputSchema,
+  updateManualNoteInputSchema,
   updateReportMetadataInputSchema,
   updateScheduleInputSchema,
   updateDesktopBehaviorInputSchema,
@@ -70,7 +83,8 @@ import {
 } from '@contracts';
 import { DEFAULT_AI_PREFERENCES } from '@contracts';
 import type { AccountState, AiPreferences, ImportFilesReceipt } from '@contracts';
-import { assertSafeInboxDirectory, INGESTION_LIMITS, loadLibreOfficeConverter, renderHeicImagesToPngs, renderPdfPagesToPngs, type LegacyDocConverter } from '@ingestion';
+import { pruneOrphanVaultFiles } from '@storage';
+import { assertSafeInboxDirectory, INGESTION_LIMITS, loadLibreOfficeConverter, renderHeicImagesToPngs, renderOfficeDocumentBuiltin, renderPdfPagesToPngs, type LegacyDocConverter } from '@ingestion';
 import { createDemoSnapshot } from '../../../../packages/test-fixtures/src/index.js';
 import { CodexRuntimeManager } from './codex-runtime.js';
 import { resolveAntigravityExecutable } from './antigravity-runtime.js';
@@ -126,10 +140,27 @@ interface DesktopState {
   };
   aiPreferences: AiPreferences;
   aiPreferencesScopeVersion: 2;
+  antigravityEnabled: boolean;
 }
 
-const allowedExternalHosts = new Set(['auth.openai.com', 'chatgpt.com', 'openai.com']);
+const allowedExternalHosts = new Set([
+  'auth.openai.com',
+  'chatgpt.com',
+  'openai.com',
+  'platform.openai.com',
+  'accounts.google.com',
+  'oauth2.googleapis.com',
+  'aistudio.google.com',
+  'console.anthropic.com',
+  'claude.ai',
+  'platform.claude.com',
+  'openrouter.ai'
+]);
 const lockedRuntimeVersion = '0.160.1';
+
+function currentDataRecipient(): string {
+  return resolveAiDataRecipient(readDesktopState().aiPreferences);
+}
 
 function bundledCodexPath(): string {
   const executableName = process.platform === 'win32' ? 'codex.exe' : 'codex';
@@ -167,8 +198,8 @@ function openPersonalWorkspace(rootDirectory: string, workspaceName: string): Pe
     () => new Date(),
     () => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
     resolveLegacyDocConverter(),
-    // 新授权记录的接收方跟随当前所选模型的服务方（Codex 或 Antigravity）。
-    () => aiDataRecipientForModel(readDesktopState().aiPreferences.modelId)
+    // 新授权记录的接收方动态跟随当前所选 AI 连接与模型服务方。
+    () => currentDataRecipient()
   );
 }
 
@@ -181,10 +212,18 @@ function isAllowedExternalUrl(rawUrl: string): boolean {
   }
 }
 
+function currentAiPreferencesWithKeyStatus(): AiPreferences {
+  const base = readDesktopState().aiPreferences;
+  if (resolveEffectiveConnectionMode(base) === 'direct_api' && runtimeManager) {
+    return { ...base, hasApiKey: runtimeManager.hasApiKey(base) };
+  }
+  return base;
+}
+
 function currentAccountState(): AccountState {
-  return runtimeManager?.getState() ?? accountStateSchema.parse({
+  return runtimeManager?.getState(readDesktopState().aiPreferences) ?? accountStateSchema.parse({
     status: 'error',
-    displayLabel: 'Codex 运行时未初始化',
+    displayLabel: 'AI 运行时未初始化',
     quota: { status: 'unknown', primaryUsedPercent: null, secondaryUsedPercent: null, resetsAt: null },
     runtimeVersion: null,
     lastCheckedAt: null
@@ -207,7 +246,29 @@ function createWindow(): void {
       contextIsolation: true,
       nodeIntegration: false,
       webSecurity: true,
-      spellcheck: false
+      spellcheck: false,
+      devTools: is.dev
+    }
+  });
+
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    if (isQuitting || details.reason === 'clean-exit') return;
+    console.error('[main] 渲染进程意外退出:', details.reason);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      void dialog.showMessageBox(mainWindow, {
+        type: 'warning',
+        title: '页面显示已恢复',
+        message: '看板页面刚才遇到临时显示异常，本机健康档案与原件完好无损。',
+        detail: '点击“重新打开页面”即可恢复正常浏览。',
+        buttons: ['重新打开页面', '关闭'],
+        defaultId: 0,
+        cancelId: 1,
+        noLink: true
+      }).then((choice) => {
+        if (choice.response === 0 && mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.reload();
+        }
+      });
     }
   });
 
@@ -282,6 +343,83 @@ function showMainWindow(): void {
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
+}
+
+function sendMenuAction(action: string): void {
+  showMainWindow();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('menu:action', action);
+  }
+}
+
+function buildApplicationMenu(): Electron.Menu {
+  const isMac = process.platform === 'darwin';
+  const template: Electron.MenuItemConstructorOptions[] = [
+    ...(isMac ? [{
+      label: '家庭健康看板',
+      submenu: [
+        { label: '关于家庭健康看板', click: () => sendMenuAction('about') },
+        { type: 'separator' as const },
+        { label: '偏好设置…', accelerator: 'CmdOrCtrl+,', click: () => sendMenuAction('settings') },
+        { type: 'separator' as const },
+        { label: '隐藏家庭健康看板', role: 'hide' as const },
+        { label: '隐藏其他应用', role: 'hideOthers' as const },
+        { label: '显示全部', role: 'unhide' as const },
+        { type: 'separator' as const },
+        { label: '退出家庭健康看板', accelerator: 'CmdOrCtrl+Q', click: () => { isQuitting = true; app.quit(); } }
+      ]
+    }] : []),
+    {
+      label: '文件',
+      submenu: [
+        { label: '导入健康资料…', accelerator: 'CmdOrCtrl+O', click: () => sendMenuAction('import') },
+        { label: '加密备份与恢复…', click: () => sendMenuAction('backup') },
+        { type: 'separator' },
+        ...(isMac
+          ? [{ label: '关闭窗口', accelerator: 'CmdOrCtrl+W', role: 'close' as const }]
+          : [
+              { label: '偏好设置…', accelerator: 'CmdOrCtrl+,', click: () => sendMenuAction('settings') },
+              { type: 'separator' as const },
+              { label: '退出家庭健康看板', accelerator: 'CmdOrCtrl+Q', click: () => { isQuitting = true; app.quit(); } }
+            ])
+      ]
+    },
+    {
+      label: '编辑',
+      submenu: [
+        { label: '撤销', role: 'undo' },
+        { label: '重做', role: 'redo' },
+        { type: 'separator' },
+        { label: '剪切', role: 'cut' },
+        { label: '复制', role: 'copy' },
+        { label: '粘贴', role: 'paste' },
+        { label: '全选', role: 'selectAll' }
+      ]
+    },
+    {
+      label: '视图',
+      submenu: [
+        { label: '标准字号', click: () => sendMenuAction('font-standard') },
+        { label: '大字号（长辈关怀）', click: () => sendMenuAction('font-large') },
+        ...(is.dev ? [
+          { type: 'separator' as const },
+          { label: '重新加载窗口', role: 'reload' as const },
+          { label: '开发者工具', role: 'toggleDevTools' as const }
+        ] : [])
+      ]
+    },
+    {
+      label: '帮助',
+      submenu: [
+        ...(!isMac ? [{ label: '关于家庭健康看板', click: () => sendMenuAction('about') }, { type: 'separator' as const }] : []),
+        { label: '隐私保护与非医疗免责声明', click: () => sendMenuAction('legal-privacy') },
+        { label: '第三方开源软件许可', click: () => sendMenuAction('legal-oss') },
+        { type: 'separator' },
+        { label: '导出脱敏排障诊断包…', click: () => sendMenuAction('export-diagnostic') }
+      ]
+    }
+  ];
+  return Menu.buildFromTemplate(template);
 }
 
 function rebuildTrayMenu(): void {
@@ -407,10 +545,11 @@ function readDesktopState(): DesktopState {
           && saved.modelId === 'gpt-5.6-sol' && saved.reasoningEffort === 'medium'
           ? DEFAULT_AI_PREFERENCES : saved;
       })(),
-      aiPreferencesScopeVersion: 2
+      aiPreferencesScopeVersion: 2,
+      antigravityEnabled: parsed.antigravityEnabled !== false
     };
   } catch {
-    return { activeWorkspaceMode: 'demo', workspaceName: null, stayInTray: null, openAtLogin: false, notificationsEnabled: true, displayPreferences: { fontScale: 'standard', reduceMotion: false, dateStyle: 'friendly' }, aiPreferences: DEFAULT_AI_PREFERENCES, aiPreferencesScopeVersion: 2 };
+    return { activeWorkspaceMode: 'demo', workspaceName: null, stayInTray: null, openAtLogin: false, notificationsEnabled: true, displayPreferences: { fontScale: 'standard', reduceMotion: false, dateStyle: 'friendly' }, aiPreferences: DEFAULT_AI_PREFERENCES, aiPreferencesScopeVersion: 2, antigravityEnabled: true };
   }
 }
 
@@ -439,25 +578,29 @@ function initializeRuntime(): void {
   runtimeManager = new CodexRuntimeManager({
     executable,
     antigravityExecutable,
-    runtimeVersion: executable ? lockedRuntimeVersion : (antigravityExecutable ? 'antigravity-cli' : null),
+    antigravityEnabled: readDesktopState().antigravityEnabled,
+    runtimeVersion: executable ? lockedRuntimeVersion : null,
     codexHome: join(app.getPath('userData'), 'codex-home'),
-    workingDirectory: join(app.getPath('userData'), 'runtime-work')
+    workingDirectory: join(app.getPath('userData'), 'runtime-work'),
+    getAiPreferences: () => readDesktopState().aiPreferences,
+    resolveSystemProxy: (targetUrl) => session.defaultSession.resolveProxy(targetUrl)
   });
   initializeJobRunner();
-  runtimeManager.on('stateChanged', (state: AccountState) => {
+  runtimeManager.on('stateChanged', () => {
+    const state = currentAccountState();
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('account:state-changed', accountStateSchema.parse(state));
     if (state.status === 'connected' && personalWorkspace && !processingRebuildRunning) {
       void (async () => {
         await ensureRecoveryPointBeforeWrite();
         if (!personalWorkspace || processingRebuildRunning || !runtimeManager) return;
         await personalWorkspace.automaticUploadRecovery;
-        requeueCurrentAccountWaitingJobs(personalWorkspace.store, () => runtimeManager!.getState());
+        requeueCurrentAccountWaitingJobs(personalWorkspace.store, currentAccountState);
         void runScheduleCoordinator();
         void jobRunner?.runAvailableJobs(personalWorkspace.store);
       })().catch(() => undefined);
     }
   });
-  if (executable || antigravityExecutable) void runtimeManager.start().catch(() => undefined);
+  if (executable) void runtimeManager.start().catch(() => undefined);
 }
 
 function initializeJobRunner(): void {
@@ -513,15 +656,17 @@ async function runScheduleCoordinator(forceReconcile = false): Promise<void> {
       || personalWorkspace.store.hasDueModelBusyRetry()) {
       await jobRunner?.runAvailableJobs(personalWorkspace.store);
     }
-  } finally {
-    scheduleCoordinatorRunning = false;
-  }
+    } catch (error) {
+      console.error('[main] 定时与目录对账协调器异常:', error instanceof Error ? error.message : 'UNKNOWN_SCHEDULE_ERROR');
+    } finally {
+      scheduleCoordinatorRunning = false;
+    }
 }
 
 function startScheduleCoordinator(): void {
   if (scheduleTimer) clearInterval(scheduleTimer);
-  scheduleTimer = setInterval(() => void runScheduleCoordinator(), 60_000);
-  void runScheduleCoordinator(true);
+  scheduleTimer = setInterval(() => { void runScheduleCoordinator().catch(() => undefined); }, 60_000);
+  void runScheduleCoordinator(true).catch(() => undefined);
 }
 
 function emitSnapshotChanged(): void {
@@ -553,14 +698,101 @@ async function syncInboxWatcher(): Promise<void> {
 }
 
 function currentSnapshot() {
+  const recipient = currentDataRecipient();
   if (activeWorkspaceMode === 'personal' && personalWorkspace) {
-    return personalWorkspace.getSnapshot(currentAccountState());
+    return personalWorkspace.getSnapshot(currentAccountState(), recipient);
   }
   demoSnapshot = createDemoSnapshot(new Date());
   return { ...demoSnapshot, account: currentAccountState() };
 }
 
+const DEFAULT_LEGAL_NOTICES_MD = `# 本地隐私保护说明与 AI 辅助非医疗诊断免责声明
+
+## 一、非医疗诊断与安全边界声明
+1. **非医疗器械与非诊疗依据**：家庭健康看板仅用于协助家庭成员整理、归档和阅读体检报告与门诊检查资料，所有由 AI 辅助生成的摘要、趋势、关注事项及日常生活建议**仅供家庭健康管理参考，绝不构成医疗诊断、疾病确诊、处方开具或药物调整依据**。
+2. **急危重症立即就医**：如出现持续胸痛、胸闷气促、呼吸困难、意识模糊、剧烈头痛、单侧肢体麻木无力、呕血便血或高热不退等急症表现，请**立即拨打 120 或前往就近医院急诊科**，切勿等待软件整理或依赖软件说明延误救治。
+3. **用药与复查请遵医嘱**：请勿根据本软件展示的内容自行停药、加减药量或更改医生制定的随访计划；任何检查异常或治疗疑问，请携带原始医院报告咨询执业医师。
+
+## 二、本机优先存储与外部 AI 发送知情说明
+1. **本机存储**：您导入的报告原件、结构化指标、补充记录与审计日志默认保存在您的电脑本机工作区；加密备份文件（\`.fhbackup\`）采用口令派生的强加密算法保护。
+2. **单独授权与按需发送**：未经您明确勾选确认，本软件不会自动向任何外部 AI 服务发送原件。仅在您主动触发处理或开启已授权目录自动整理时，才会将必要的原件图像/文本、该成员必要的既有记录与本人补充情况通过加密连接发送至您当前配置的 AI 服务接收方。
+3. **跨境传输与第三方模型条款提示**：若您连接的是境外大模型服务（如 OpenAI、Google Gemini、Anthropic Claude、OpenRouter 等），相关资料在分析请求期间将通过加密网络传输至对应境外服务商节点处理；若您使用个人网页/CLI 订阅账号，请留意对应服务商后台的“数据用于模型改进/训练”开关设置；若您使用国内直连 API（如阿里云百炼、火山方舟、硅基流动）或本机私有模型，数据按您所选接口服务商的隐私协议处理。
+4. **家庭成员代管合规要求**：当您为父母、配偶、子女或其他家庭成员建立档案并上传报告时，请确保您已事先取得该家庭成员本人的知情同意（或您系其合法监护人）。
+`;
+
+const DEFAULT_THIRD_PARTY_NOTICES_MD = `# 第三方开源软件声明
+
+家庭健康看板桌面端使用了以下优秀的开源软件组件（各自遵循其原始开源许可证）：
+
+- **Electron** — MIT License
+- **React / React DOM** — MIT License
+- **SQLite / better-sqlite3** — Public Domain / MIT License
+- **PDF.js (pdfjs-dist)** — Apache License 2.0
+- **Lucide Icons (lucide-react)** — ISC License
+- **Zod** — MIT License
+- **Chokidar** — MIT License
+
+感谢全球开源社区的贡献。完整许可证文本随源码仓库及发行目录附上。
+`;
+
+function readDocNoticeFile(fileName: string, fallback: string): string {
+  const candidates = [
+    join(app.getAppPath(), 'docs', fileName),
+    join(app.getAppPath(), '..', '..', 'docs', fileName),
+    join(dirname(app.getAppPath()), 'docs', fileName),
+    join(process.cwd(), 'docs', fileName)
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (existsSync(candidate)) {
+        const content = readFileSync(candidate, 'utf8').trim();
+        if (content) return content;
+      }
+    } catch {
+      // 继续尝试下一个候选路径
+    }
+  }
+  return fallback;
+}
+
 function registerIpc(): void {
+  ipcMain.handle('app:get-legal-notices', (event) => {
+    validateSender(event);
+    return {
+      ok: true,
+      data: legalNoticesBundleSchema.parse({
+        legalNoticesMarkdown: readDocNoticeFile('LEGAL_NOTICES.md', DEFAULT_LEGAL_NOTICES_MD),
+        thirdPartyNoticesMarkdown: readDocNoticeFile('THIRD_PARTY_NOTICES.md', DEFAULT_THIRD_PARTY_NOTICES_MD)
+      })
+    };
+  });
+
+  ipcMain.handle('privacy:cleanup-ai-cache', async (event) => {
+    validateSender(event);
+    if (personalWorkspace?.store.listStoredJobs().some((job) => job.status === 'running')) {
+      return { ok: false, error: { code: 'AI_CACHE_BUSY_RUNNING_JOB', messageKey: 'privacy.cache_busy', retryable: true, correlationId: randomUUID() } };
+    }
+    const cacheDirs = [
+      join(app.getPath('userData'), 'codex-home', 'sessions'),
+      join(app.getPath('userData'), 'codex-home', 'log'),
+      join(app.getPath('userData'), 'runtime-work')
+    ];
+    let removedBytes = 0;
+    for (const dir of cacheDirs) {
+      try {
+        if (existsSync(dir)) {
+          const info = await stat(dir).catch(() => null);
+          if (info) removedBytes += info.size;
+          await rm(dir, { recursive: true, force: true });
+          mkdirSync(dir, { recursive: true, mode: 0o700 });
+        }
+      } catch {
+        // 忽略单个缓存子目录占用错误
+      }
+    }
+    return { ok: true, data: { cleaned: true, removedBytes } };
+  });
+
   ipcMain.handle('app:get-bootstrap', async (event) => {
     validateSender(event);
     const desktopState = readDesktopState();
@@ -582,7 +814,7 @@ function registerIpc(): void {
         notificationsEnabled: desktopState.notificationsEnabled
       },
       displayPreferences: desktopState.displayPreferences,
-      aiPreferences: desktopState.aiPreferences,
+      aiPreferences: currentAiPreferencesWithKeyStatus(),
       recoveryStatus
     };
   });
@@ -595,7 +827,9 @@ function registerIpc(): void {
         snapshot: currentSnapshot(),
         applicationVersion: app.getVersion(),
         platform: process.platform,
-        arch: process.arch
+        arch: process.arch,
+        store: personalWorkspace?.store ?? null,
+        lifecycleLogPath: join(app.getPath('userData'), 'codex-home', 'health-runtime-lifecycle.jsonl')
       })
     };
   });
@@ -609,6 +843,8 @@ function registerIpc(): void {
       applicationVersion: app.getVersion(),
       platform: process.platform,
       arch: process.arch,
+      store: personalWorkspace?.store ?? null,
+      lifecycleLogPath: join(app.getPath('userData'), 'codex-home', 'health-runtime-lifecycle.jsonl'),
       now: generatedAt
     });
     const result = await dialog.showSaveDialog(mainWindow, {
@@ -627,7 +863,9 @@ function registerIpc(): void {
     const now = new Date();
     const temporaryEntriesRemoved = await cleanupOwnedTemporaryEntries({
       temporaryRoot: app.getPath('temp'),
-      olderThan: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000)
+      olderThan: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000),
+      runtimeWorkRoot: join(app.getPath('userData'), 'runtime-work'),
+      ...(personalWorkspace ? { workspaceRoot: personalWorkspace.store.rootDirectory } : {})
     });
     let terminalTaskAttemptsRemoved = 0;
     if (personalWorkspace) {
@@ -962,7 +1200,7 @@ function registerIpc(): void {
       return {
         ok: true,
         data: aiSettingsSchema.parse({
-          preferences: readDesktopState().aiPreferences,
+          preferences: currentAiPreferencesWithKeyStatus(),
           models: await runtimeManager.listModels()
         })
       };
@@ -976,16 +1214,91 @@ function registerIpc(): void {
     try {
       const preferences = updateAiPreferencesInputSchema.parse(rawInput);
       if (!runtimeManager) throw new Error('CODEX_RUNTIME_UNAVAILABLE');
-      const models = await runtimeManager.listModels();
-      const model = models.find((item) => item.id === preferences.modelId);
-      if (!model) throw new Error('AI_MODEL_UNAVAILABLE');
-      if (!model.supportedReasoningEfforts.some((item) => item.reasoningEffort === preferences.reasoningEffort)) {
-        throw new Error('AI_REASONING_EFFORT_UNAVAILABLE');
+      if (resolveEffectiveConnectionMode(preferences) !== 'direct_api'
+        && (preferences.cliProvider === undefined || preferences.cliProvider === 'codex' || preferences.cliProvider === 'antigravity')) {
+        const models = await runtimeManager.listModels();
+        const model = models.find((item) => item.id === preferences.modelId);
+        if (model && !model.supportedReasoningEfforts.some((item) => item.reasoningEffort === preferences.reasoningEffort)) {
+          throw new Error('AI_REASONING_EFFORT_UNAVAILABLE');
+        }
       }
       writeDesktopState({ ...readDesktopState(), aiPreferences: preferences });
-      return { ok: true, data: preferences };
+      if (personalWorkspace) {
+        const storeWithPrefs = personalWorkspace.store as typeof personalWorkspace.store & {
+          setAiPreferences?: (value: AiPreferences) => void;
+        };
+        storeWithPrefs.setAiPreferences?.(preferences);
+      }
+      const saved = currentAiPreferencesWithKeyStatus();
+      emitSnapshotChanged();
+      runtimeManager.emit('stateChanged', currentAccountState());
+      return { ok: true, data: saved };
     } catch (error) {
       return { ok: false, error: { code: error instanceof Error ? error.message : 'AI_PREFERENCES_INVALID', messageKey: 'ai.preferences_invalid', retryable: false, correlationId: randomUUID() } };
+    }
+  });
+
+  ipcMain.handle('ai:save-connection', async (event, rawInput: unknown) => {
+    validateSender(event);
+    try {
+      if (!runtimeManager) throw new Error('CODEX_RUNTIME_UNAVAILABLE');
+      const parsed = updateAiConnectionInputSchema.parse(rawInput);
+      const { preferences, apiKeyAction } = stripSecretFromAiConnectionInput(parsed);
+      const providerKey = resolveVaultProviderKey(preferences);
+      if (apiKeyAction.kind === 'set') {
+        runtimeManager.saveApiKey(providerKey, apiKeyAction.apiKey);
+      } else if (apiKeyAction.kind === 'clear') {
+        runtimeManager.clearApiKey(providerKey);
+      }
+      writeDesktopState({ ...readDesktopState(), aiPreferences: preferences });
+      if (personalWorkspace) {
+        const storeWithPrefs = personalWorkspace.store as typeof personalWorkspace.store & {
+          setAiPreferences?: (value: AiPreferences) => void;
+        };
+        storeWithPrefs.setAiPreferences?.(preferences);
+      }
+      const saved = currentAiPreferencesWithKeyStatus();
+      emitSnapshotChanged();
+      runtimeManager.emit('stateChanged', currentAccountState());
+      return { ok: true, data: saved };
+    } catch (error) {
+      return { ok: false, error: { code: error instanceof Error ? error.message : 'AI_CONNECTION_SAVE_FAILED', messageKey: 'ai.connection_save_failed', retryable: false, correlationId: randomUUID() } };
+    }
+  });
+
+  ipcMain.handle('ai:test-connection', async (event, rawInput: unknown) => {
+    validateSender(event);
+    try {
+      if (!runtimeManager) throw new Error('CODEX_RUNTIME_UNAVAILABLE');
+      const input = testAiConnectionInputSchema.parse(rawInput);
+      const result = await runtimeManager.testConnection(input.preferences, input.transientApiKey);
+      return { ok: true, data: aiConnectionTestResultSchema.parse(result) };
+    } catch (error) {
+      return { ok: false, error: { code: error instanceof Error ? error.message : 'AI_CONNECTION_TEST_FAILED', messageKey: 'ai.connection_test_failed', retryable: true, correlationId: randomUUID() } };
+    }
+  });
+
+  ipcMain.handle('ai:list-cli-providers', async (event) => {
+    validateSender(event);
+    try {
+      if (!runtimeManager) throw new Error('CODEX_RUNTIME_UNAVAILABLE');
+      const statuses = await runtimeManager.listCliProviderStatuses();
+      return { ok: true, data: cliProviderStatusSchema.array().parse(statuses) };
+    } catch (error) {
+      return { ok: false, error: { code: error instanceof Error ? error.message : 'AI_CLI_STATUS_UNAVAILABLE', messageKey: 'ai.cli_status_unavailable', retryable: true, correlationId: randomUUID() } };
+    }
+  });
+
+  ipcMain.handle('ai:clear-api-key', (event, rawInput: unknown) => {
+    validateSender(event);
+    try {
+      if (!runtimeManager) throw new Error('CODEX_RUNTIME_UNAVAILABLE');
+      const input = clearAiApiKeyInputSchema.parse(rawInput);
+      runtimeManager.clearApiKey(input.providerKey);
+      emitSnapshotChanged();
+      return { ok: true, data: { cleared: true } };
+    } catch (error) {
+      return { ok: false, error: { code: error instanceof Error ? error.message : 'AI_CLEAR_KEY_FAILED', messageKey: 'ai.clear_key_failed', retryable: false, correlationId: randomUUID() } };
     }
   });
 
@@ -996,43 +1309,74 @@ function registerIpc(): void {
     }
     try {
       const input = evidencePreviewRequestSchema.parse(rawInput);
-      const evidence = input.sourceSpanId
+      let evidence = input.sourceSpanId
         ? personalWorkspace.store.getEvidenceAccess({ sourceSpanId: input.sourceSpanId })
         : personalWorkspace.store.getEvidenceAccess({ documentId: input.documentId! });
+      let totalPages: number | null = null;
+      try {
+        const bundle = personalWorkspace.store.getDocumentExtractionBundle(evidence.documentId);
+        const pageNumbers = bundle.manifest.spans
+          .map((span) => span.page)
+          .filter((page): page is number => typeof page === 'number' && page >= 1);
+        if (pageNumbers.length > 0) {
+          totalPages = Math.max(...pageNumbers);
+        }
+        if (input.pageNumber !== undefined) {
+          const matchedSpan = bundle.manifest.spans.find((span) => span.page === input.pageNumber);
+          if (matchedSpan) {
+            evidence = personalWorkspace.store.getEvidenceAccess({ sourceSpanId: matchedSpan.id });
+          }
+        }
+      } catch {
+        // 没有提取清单的纯归档原件仍按默认首页预览
+      }
+      const effectivePage = input.pageNumber ?? evidence.sourcePage ?? 1;
       let previewImageDataUrl: string | null = null;
       let previewPath: string | null = null;
       let temporaryRoot: string | null = null;
       try {
         if (evidence.mediaType === 'application/pdf') {
-          if (evidence.sourcePage === null) throw new Error('PDF_PAGE_NUMBER_INVALID');
+          if (effectivePage === null || effectivePage < 1) throw new Error('PDF_PAGE_NUMBER_INVALID');
           temporaryRoot = await mkdtemp(join(tmpdir(), 'family-health-preview-'));
           const rendered = await renderPdfPagesToPngs({
-            bytes: readFileSync(evidence.sourcePath), outputDirectory: temporaryRoot, pageNumbers: [evidence.sourcePage],
-            maxScale: 1.5, maxPixels: 3_000_000
+            bytes: readFileSync(evidence.sourcePath), outputDirectory: temporaryRoot, pageNumbers: [effectivePage],
+            maxScale: 2.0, maxPixels: 4_500_000
           });
           previewPath = rendered[0]?.path ?? null;
         } else if (['image/heic', 'image/heif'].includes(evidence.mediaType)) {
-          if (evidence.sourcePage === null) throw new Error('HEIC_IMAGE_INDEX_INVALID');
+          if (effectivePage === null || effectivePage < 1) throw new Error('HEIC_IMAGE_INDEX_INVALID');
           temporaryRoot = await mkdtemp(join(tmpdir(), 'family-health-preview-'));
           const rendered = await renderHeicImagesToPngs({
-            bytes: readFileSync(evidence.sourcePath), outputDirectory: temporaryRoot, imageIndexes: [evidence.sourcePage]
+            bytes: readFileSync(evidence.sourcePath), outputDirectory: temporaryRoot, imageIndexes: [effectivePage]
           });
           previewPath = rendered[0]?.path ?? null;
+        } else if (evidence.mediaType === 'application/msword'
+          || evidence.mediaType === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
+          temporaryRoot = await mkdtemp(join(tmpdir(), 'family-health-preview-'));
+          const officeKind = evidence.mediaType === 'application/msword' ? 'doc' : 'docx';
+          const builtin = await renderOfficeDocumentBuiltin(readFileSync(evidence.sourcePath), officeKind);
+          totalPages = builtin.pages.length;
+          const targetPage = builtin.pages[Math.max(0, (effectivePage ?? 1) - 1)] ?? builtin.pages[0];
+          if (targetPage) {
+            previewPath = join(temporaryRoot, `office-page-${targetPage.page}.png`);
+            await writeFile(previewPath, targetPage.pngBytes, { mode: 0o600 });
+          }
         } else if (evidence.mediaType === 'image/jpeg' || evidence.mediaType === 'image/png') {
           previewPath = evidence.sourcePath;
+          totalPages = totalPages ?? 1;
         }
         if (previewPath) {
           const image = nativeImage.createFromPath(previewPath);
-        if (image.isEmpty()) throw new Error('IMAGE_PREVIEW_UNAVAILABLE');
-        const size = image.getSize();
-        if (size.width <= 0 || size.height <= 0 || size.width * size.height > 80_000_000) {
-          throw new Error('IMAGE_PIXEL_LIMIT_EXCEEDED');
-        }
-        const scale = Math.min(1, 1_400 / size.width, 1_800 / size.height);
-        const resized = scale < 1
-          ? image.resize({ width: Math.max(1, Math.round(size.width * scale)), height: Math.max(1, Math.round(size.height * scale)), quality: 'better' })
-          : image;
-        previewImageDataUrl = `data:image/jpeg;base64,${resized.toJPEG(84).toString('base64')}`;
+          if (image.isEmpty()) throw new Error('IMAGE_PREVIEW_UNAVAILABLE');
+          const size = image.getSize();
+          if (size.width <= 0 || size.height <= 0 || size.width * size.height > 80_000_000) {
+            throw new Error('IMAGE_PIXEL_LIMIT_EXCEEDED');
+          }
+          const scale = Math.min(1, 1_800 / size.width, 2_400 / size.height);
+          const resized = scale < 1
+            ? image.resize({ width: Math.max(1, Math.round(size.width * scale)), height: Math.max(1, Math.round(size.height * scale)), quality: 'better' })
+            : image;
+          previewImageDataUrl = `data:image/jpeg;base64,${resized.toJPEG(86).toString('base64')}`;
         }
       } finally {
         if (temporaryRoot) await rm(temporaryRoot, { recursive: true, force: true });
@@ -1044,11 +1388,13 @@ function registerIpc(): void {
           documentId: evidence.documentId,
           displayName: evidence.displayName,
           mediaType: evidence.mediaType,
-          locator: evidence.locator,
+          locator: input.pageNumber !== undefined ? `第 ${effectivePage} 页` : evidence.locator,
           quote: evidence.quote,
           readability: evidence.readability,
           conversionView: evidence.conversionView,
-          previewImageDataUrl
+          previewImageDataUrl,
+          pageNumber: effectivePage,
+          totalPages
         })
       };
     } catch (error) {
@@ -1095,13 +1441,18 @@ function registerIpc(): void {
     jobRunner?.shutdown();
     personalWorkspace?.close();
     personalWorkspace = openPersonalWorkspace(personalWorkspacePath(), input.workspaceName);
+    await personalWorkspace.observationEvidenceRecovery;
     initializeJobRunner();
     recoveryPointDay = null;
-    personalWorkspace.ensurePrimaryMember({ displayName: input.primaryMemberName, relation: input.relation });
+    personalWorkspace.ensurePrimaryMember({
+      displayName: input.primaryMemberName,
+      relation: input.relation,
+      ...(input.genderContext !== undefined ? { genderContext: input.genderContext } : {})
+    });
     activeWorkspaceMode = 'personal';
     writeDesktopState({ ...readDesktopState(), activeWorkspaceMode, workspaceName: input.workspaceName });
     await syncInboxWatcher();
-    return { ok: true, data: personalWorkspace.getSnapshot(currentAccountState()) };
+    return { ok: true, data: currentSnapshot() };
   });
 
   ipcMain.handle('workspace:switch', (event, rawInput: unknown) => {
@@ -1125,7 +1476,7 @@ function registerIpc(): void {
     try {
       await ensureRecoveryPointBeforeWrite();
       const personId = personalWorkspace.createMember(input);
-      return { ok: true, data: { personId, snapshot: personalWorkspace.getSnapshot(currentAccountState()) } };
+      return { ok: true, data: { personId, snapshot: currentSnapshot() } };
     } catch (error) {
       const code = error instanceof Error ? error.message : 'PERSON_CREATE_FAILED';
       return { ok: false, error: { code, messageKey: 'person.create_failed', retryable: true, correlationId: randomUUID() } };
@@ -1141,7 +1492,7 @@ function registerIpc(): void {
     try {
       await ensureRecoveryPointBeforeWrite();
       personalWorkspace.updateMemberDisplay(input);
-      return { ok: true, data: personalWorkspace.getSnapshot(currentAccountState()) };
+      return { ok: true, data: currentSnapshot() };
     } catch (error) {
       const code = error instanceof Error ? error.message : 'PERSON_UPDATE_FAILED';
       return { ok: false, error: { code, messageKey: 'person.update_failed', retryable: code.startsWith('REVISION_CONFLICT'), correlationId: randomUUID() } };
@@ -1182,12 +1533,31 @@ function registerIpc(): void {
     try {
       await ensureRecoveryPointBeforeWrite();
       const person = personalWorkspace.restoreMember(input);
-      const snapshot = personalWorkspace.getSnapshot(currentAccountState());
+      const snapshot = currentSnapshot();
       emitSnapshotChanged();
       return { ok: true, data: { person: personSchema.parse(person), snapshot } };
     } catch (error) {
       const code = error instanceof Error ? error.message : 'PERSON_RESTORE_FAILED';
       return { ok: false, error: { code, messageKey: 'person.restore_failed', retryable: code.startsWith('REVISION_CONFLICT'), correlationId: randomUUID() } };
+    }
+  });
+
+  ipcMain.handle('people:delete-archived', async (event, rawInput: unknown) => {
+    validateSender(event);
+    const input = deleteArchivedPersonInputSchema.parse(rawInput);
+    if (activeWorkspaceMode !== 'personal' || !personalWorkspace) {
+      return { ok: false, error: { code: 'PERSONAL_WORKSPACE_REQUIRED', messageKey: 'workspace.personal_required', retryable: false, correlationId: randomUUID() } };
+    }
+    try {
+      await ensureRecoveryPointBeforeWrite();
+      const receipt = personalWorkspace.deleteArchivedPerson(input);
+      await pruneOrphanVaultFiles(personalWorkspace.store.rootDirectory);
+      const snapshot = currentSnapshot();
+      emitSnapshotChanged();
+      return { ok: true, data: { receipt: deleteArchivedPersonReceiptSchema.parse(receipt), snapshot } };
+    } catch (error) {
+      const code = error instanceof Error ? error.message : 'PERSON_DELETE_ARCHIVED_FAILED';
+      return { ok: false, error: { code, messageKey: 'person.delete_archived_failed', retryable: false, correlationId: randomUUID() } };
     }
   });
 
@@ -1334,7 +1704,7 @@ function registerIpc(): void {
     }
     const account = currentAccountState();
     if (input.allowScheduledAiProcessing
-      && input.confirmedDataRecipient !== aiDataRecipientForModel(readDesktopState().aiPreferences.modelId)) {
+      && input.confirmedDataRecipient !== currentDataRecipient()) {
       return { ok: false, error: { code: 'CONSENT_RECIPIENT_MISMATCH', messageKey: 'inbox.binding_failed', retryable: true, correlationId: randomUUID() } };
     }
     if (input.allowScheduledAiProcessing && account.status !== 'connected') {
@@ -1459,12 +1829,46 @@ function registerIpc(): void {
     }
   });
 
+  ipcMain.handle('notes:update', async (event, rawInput: unknown) => {
+    validateSender(event);
+    if (activeWorkspaceMode !== 'personal' || !personalWorkspace) {
+      return { ok: false, error: { code: 'PERSONAL_WORKSPACE_REQUIRED', messageKey: 'workspace.personal_required', retryable: false, correlationId: randomUUID() } };
+    }
+    try {
+      await ensureRecoveryPointBeforeWrite();
+      const note = personalWorkspace.updateManualNote(updateManualNoteInputSchema.parse(rawInput));
+      emitSnapshotChanged();
+      return { ok: true, data: note, revision: note.revision };
+    } catch (error) {
+      const code = error instanceof Error ? error.message : 'MANUAL_NOTE_UPDATE_FAILED';
+      return { ok: false, error: { code, messageKey: 'note.update_failed', retryable: code.startsWith('REVISION_CONFLICT'), correlationId: randomUUID() } };
+    }
+  });
+
+  ipcMain.handle('notes:delete', async (event, rawInput: unknown) => {
+    validateSender(event);
+    if (activeWorkspaceMode !== 'personal' || !personalWorkspace) {
+      return { ok: false, error: { code: 'PERSONAL_WORKSPACE_REQUIRED', messageKey: 'workspace.personal_required', retryable: false, correlationId: randomUUID() } };
+    }
+    try {
+      await ensureRecoveryPointBeforeWrite();
+      const parsed = deleteManualNoteInputSchema.parse(rawInput);
+      const receipt = personalWorkspace.deleteManualNote(parsed);
+      const snapshot = currentSnapshot();
+      emitSnapshotChanged();
+      return { ok: true, data: { noteId: receipt.noteId, snapshot } };
+    } catch (error) {
+      const code = error instanceof Error ? error.message : 'MANUAL_NOTE_DELETE_FAILED';
+      return { ok: false, error: { code, messageKey: 'note.delete_failed', retryable: code.startsWith('REVISION_CONFLICT'), correlationId: randomUUID() } };
+    }
+  });
+
   ipcMain.handle('jobs:process-now', createProcessNowHandler({
     validateSender,
     getWorkspace: () => activeWorkspaceMode === 'personal' ? personalWorkspace : null,
     isRebuildRunning: () => processingRebuildRunning,
     currentAccountState,
-    currentDataRecipient: () => aiDataRecipientForModel(readDesktopState().aiPreferences.modelId),
+    currentDataRecipient: () => currentDataRecipient(),
     ensureRecoveryPointBeforeWrite,
     runAvailableJobs: (workspace) => { void jobRunner?.runAvailableJobs(workspace.store); }
   }));
@@ -1552,6 +1956,7 @@ function registerIpc(): void {
     validateSender,
     getWorkspace: () => activeWorkspaceMode === 'personal' ? personalWorkspace : null,
     currentAccountState,
+    currentDataRecipient: () => currentDataRecipient(),
     isRebuildRunning: () => processingRebuildRunning,
     ensureRecoveryPointBeforeWrite,
     runAvailableJobs: (workspace) => {
@@ -1698,16 +2103,13 @@ function registerIpc(): void {
   ipcMain.handle('backup:restore', async (event, rawInput: unknown) => {
     validateSender(event);
     if (processingRebuildRunning) return { ok: false, error: { code: 'PROCESSING_REBUILD_BUSY', messageKey: 'jobs.rebuild_busy', retryable: true, correlationId: randomUUID() } };
-    if (activeWorkspaceMode !== 'personal' || !personalWorkspace) {
-      return { ok: false, error: { code: 'PERSONAL_WORKSPACE_REQUIRED', messageKey: 'workspace.personal_required', retryable: false, correlationId: randomUUID() } };
-    }
     const input = restoreBackupInputSchema.parse(rawInput);
     const selected = pendingBackupRestores.get(input.selectionId);
     pendingBackupRestores.delete(input.selectionId);
     if (!selected || Date.now() - selected.selectedAt > 10 * 60_000) {
       return { ok: false, error: { code: 'BACKUP_SELECTION_EXPIRED', messageKey: 'backup.selection_expired', retryable: true, correlationId: randomUUID() } };
     }
-    if (personalWorkspace.store.listStoredJobs().some((job) => job.status === 'running')) {
+    if (personalWorkspace?.store.listStoredJobs().some((job) => job.status === 'running')) {
       return { ok: false, error: { code: 'RESTORE_ACTIVE_JOB', messageKey: 'backup.active_job', retryable: true, correlationId: randomUUID() } };
     }
     if (activeRestoreAbortController) {
@@ -1715,10 +2117,12 @@ function registerIpc(): void {
     }
     const restoreController = new AbortController();
     activeRestoreAbortController = restoreController;
-    const previousWorkspaceName = personalWorkspace.workspaceName;
+    const previousWorkspaceName = personalWorkspace?.workspaceName ?? readDesktopState().workspaceName;
+    const previousMode = activeWorkspaceMode;
     let prepared: Awaited<ReturnType<typeof prepareEncryptedRestore>> | null = null;
     let recoveryRoot: string | null = null;
     try {
+      mkdirSync(dirname(personalWorkspacePath()), { recursive: true, mode: 0o700 });
       prepared = await prepareEncryptedRestore({
         backupPath: selected.path,
         passphrase: input.passphrase,
@@ -1728,7 +2132,7 @@ function registerIpc(): void {
       await inboxWatcher?.close();
       inboxWatcher = null;
       jobRunner?.shutdown();
-      personalWorkspace.close();
+      personalWorkspace?.close();
       personalWorkspace = null;
       const replacement = await replaceWorkspaceWithPreparedRestore({
         liveRoot: personalWorkspacePath(),
@@ -1740,14 +2144,16 @@ function registerIpc(): void {
       initializeJobRunner();
       recoveryPointDay = null;
       personalWorkspace.store.sanitizeRestoredMachineState();
+      await personalWorkspace.observationEvidenceRecovery;
       if (personalWorkspace.store.integrityCheck() !== 'ok') throw new Error('RESTORED_WORKSPACE_INTEGRITY_FAILED');
+      activeWorkspaceMode = 'personal';
       writeDesktopState({ ...readDesktopState(), activeWorkspaceMode: 'personal', workspaceName: prepared.workspaceName });
       await syncInboxWatcher();
       await rm(recoveryRoot, { recursive: true, force: true }).catch(() => undefined);
       recoveryRoot = null;
       await rm(dirname(prepared.stagedRoot), { recursive: true, force: true }).catch(() => undefined);
       emitSnapshotChanged();
-      void runScheduleCoordinator(true);
+      void runScheduleCoordinator(true).catch(() => undefined);
       return { ok: true, data: dashboardSnapshotSchema.parse(currentSnapshot()) };
     } catch (error) {
       jobRunner?.shutdown();
@@ -1759,11 +2165,15 @@ function registerIpc(): void {
         await rename(recoveryRoot, personalWorkspacePath()).catch(() => undefined);
         await rm(failedRoot, { recursive: true, force: true }).catch(() => undefined);
       }
-      if (existsSync(join(personalWorkspacePath(), 'health.db'))) {
+      if (previousWorkspaceName && existsSync(join(personalWorkspacePath(), 'health.db'))) {
         personalWorkspace = openPersonalWorkspace(personalWorkspacePath(), previousWorkspaceName);
+        await personalWorkspace.observationEvidenceRecovery;
+        activeWorkspaceMode = previousMode;
         initializeJobRunner();
         recoveryPointDay = null;
         await syncInboxWatcher().catch(() => undefined);
+      } else {
+        activeWorkspaceMode = 'demo';
       }
       if (prepared) await rm(dirname(prepared.stagedRoot), { recursive: true, force: true }).catch(() => undefined);
       const code = error instanceof Error ? error.message : 'BACKUP_RESTORE_FAILED';
@@ -1779,7 +2189,12 @@ function registerIpc(): void {
       return { ok: false, error: { code: 'CODEX_RUNTIME_UNAVAILABLE', messageKey: 'account.runtime_unavailable', retryable: false, correlationId: randomUUID() } };
     }
     try {
-      const login = await runtimeManager.startChatGptLogin();
+      const login = await runtimeManager.startLogin(readDesktopState().aiPreferences);
+      if (!login) {
+        writeDesktopState({ ...readDesktopState(), antigravityEnabled: true });
+        emitSnapshotChanged();
+        return { ok: true, data: { loginStarted: false } };
+      }
       if (!isAllowedExternalUrl(login.authUrl)) {
         await runtimeManager.cancelLogin(login.loginId).catch(() => undefined);
         return { ok: false, error: { code: 'CODEX_LOGIN_URL_REJECTED', messageKey: 'account.login_url_rejected', retryable: false, correlationId: randomUUID() } };
@@ -1798,7 +2213,7 @@ function registerIpc(): void {
       return { ok: false, error: { code: 'CODEX_RUNTIME_UNAVAILABLE', messageKey: 'account.runtime_unavailable', retryable: false, correlationId: randomUUID() } };
     }
     try {
-      return { ok: true, data: accountStateSchema.parse(await runtimeManager.refreshAccount()) };
+      return { ok: true, data: accountStateSchema.parse(await runtimeManager.refreshAccount(readDesktopState().aiPreferences)) };
     } catch (error) {
       const code = error instanceof Error ? error.message : 'CODEX_ACCOUNT_REFRESH_FAILED';
       return { ok: false, error: { code, messageKey: 'account.refresh_failed', retryable: code !== 'CODEX_RUNTIME_UNAVAILABLE', correlationId: randomUUID() } };
@@ -1818,7 +2233,8 @@ function registerIpc(): void {
         await ensureRecoveryPointBeforeWrite();
         personalWorkspace.store.revokeAllAiAuthorizations();
       }
-      const state = accountStateSchema.parse(await runtimeManager.logout());
+      const state = accountStateSchema.parse(await runtimeManager.logout(readDesktopState().aiPreferences));
+      if (state.provider === 'antigravity') writeDesktopState({ ...readDesktopState(), antigravityEnabled: false });
       emitSnapshotChanged();
       return { ok: true, data: state };
     } catch (error) {
@@ -1827,6 +2243,14 @@ function registerIpc(): void {
     }
   });
 }
+
+process.on('uncaughtException', (error) => {
+  console.error('[main] 未捕获主进程异常:', error instanceof Error ? error.message : 'UNCAUGHT_EXCEPTION');
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[main] 未处理 Promise 拒绝:', reason instanceof Error ? reason.message : 'UNHANDLED_REJECTION');
+});
 
 // 发行工件冒烟测试使用独立的临时 userData。若仍参与正式实例的
 // 单实例锁，测试进程会把窗口请求转发到真实档案，既无法验收，也有误操作风险。
@@ -1841,19 +2265,25 @@ if (!gotLock) {
     }
   });
 
-  void app.whenReady().then(() => {
+  void app.whenReady().then(async () => {
     nativeTheme.themeSource = 'light';
+    Menu.setApplicationMenu(buildApplicationMenu());
     const desktopState = readDesktopState();
     // 隔离验收不能改变同一 App 标识下正式安装的系统登录项。
     if (!smokeUserDataDirectory) app.setLoginItemSettings({ openAtLogin: desktopState.openAtLogin });
     initializeRuntime();
     initializeWorkspaceState();
-    void syncInboxWatcher();
+    await personalWorkspace?.observationEvidenceRecovery;
+    void syncInboxWatcher().catch(() => undefined);
     registerIpc();
     createWindow();
     if (desktopState.stayInTray) ensureTray();
     startScheduleCoordinator();
-    powerMonitor.on('resume', () => void runScheduleCoordinator(true));
+    powerMonitor.on('suspend', () => jobRunner?.pauseForDeviceSleep());
+    powerMonitor.on('resume', () => {
+      void jobRunner?.resumeAfterDeviceSleep(processingRebuildRunning ? undefined : personalWorkspace?.store).catch(() => undefined);
+      void runScheduleCoordinator(true).catch(() => undefined);
+    });
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });

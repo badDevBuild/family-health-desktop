@@ -2,6 +2,13 @@ import type { DirectOriginalReadingResult, ObservationCandidate } from '@contrac
 
 type EvidenceRef = ObservationCandidate['evidence'][number];
 const compact = (value: string) => value.normalize('NFKC').replace(/\s/gu, '');
+const notPerformedLiteral = /^(?:不检|未检|未查|未测|未做|未(?:检测|检查|检验|测量|开展|执行)|(?:自愿)?(?:弃检|弃查)|拒(?:检|查|绝检查)|notperformed|nottested|notdone|testdeclined)$/iu;
+
+/** 只识别原值完整表达的执行状态；“未及”“未检出”等检查发现仍按原值处理。 */
+export function printedNonperformance(value: ObservationCandidate['value']): string | undefined {
+  if (value.kind !== 'text' && value.kind !== 'qualitative') return;
+  return notPerformedLiteral.test(compact(value.rawText).replace(/[.。]$/u, '')) ? value.rawText : undefined;
+}
 // 封面可提供日期等附带信息；结果原话和具体空白字段自己的页仍必须已读取。
 const requiresReadPage = (candidate: ObservationCandidate, ref: EvidenceRef, role: string) => role === 'finding' || role === 'instruction'
   || candidate.sourceBinding?.findingEvidence.some((item) => item.sourceSpanId === ref.sourceSpanId) === true;
@@ -9,8 +16,9 @@ const requiresReadPage = (candidate: ObservationCandidate, ref: EvidenceRef, rol
 /** 空白只保留模型明示的原件位置，不发布正常、unknown观测或推断缺失结果。 */
 export function directOriginalNoResultSourceKeys(candidate: ObservationCandidate,
   reading: DirectOriginalReadingResult): string[] {
-  if (candidate.value.kind !== 'unknown'
-    || !['original_blank', 'not_performed', 'no_data'].includes(candidate.value.reason)
+  const printed = printedNonperformance(candidate.value);
+  const declared = candidate.value.kind === 'unknown' && ['original_blank', 'not_performed', 'no_data'].includes(candidate.value.reason);
+  if ((!printed && !declared)
     || candidate.issues.some((issue) => issue.code.startsWith('blocking_')) || !candidate.evidence.length) return [];
   const excerptFor = (ref: EvidenceRef) => {
     const matches = reading.sourceExcerpts.filter((excerpt) => excerpt.localKey === ref.sourceSpanId);
@@ -30,6 +38,25 @@ export function directOriginalNoResultSourceKeys(candidate: ObservationCandidate
     return role === 'finding' || role === 'instruction';
   });
   const primary = primaryRefs.filter((ref) => ref.sourceRole !== 'duplicate_source');
+  if (printed) {
+    const ref = primary.length === 1 ? primary[0] : undefined;
+    const source = ref && excerptFor(ref);
+    if (!source || source.role !== 'finding') return [];
+    const literal = compact(printed);
+    const text = compact(source.quote);
+    const name = compact(candidate.originalName);
+    // 整行原话同时证明项目与状态；分开的结果格还须有本页唯一的清单归属和项目出处。
+    const wholeRow = Boolean(name) && [name + literal, name + ':' + literal].includes(text);
+    const page = reading.pageReadings.find(item => item.sourceSpanId === source.pageSourceSpanId);
+    const owners = page?.resultInventory?.filter(item => item.sourceSpanId === source.localKey);
+    const ownedCell = text === literal && owners?.length === 1 && owners[0]!.candidateKeys.length === 1
+      && owners[0]!.candidateKeys[0] === candidate.localKey && candidate.sourceBinding?.headingEvidence.some(item => {
+        const heading = excerptFor(item);
+        return item.sourceRole !== 'duplicate_source' && heading?.pageSourceSpanId === source.pageSourceSpanId
+          && compact(item.quote ?? heading.quote) === name;
+      });
+    if ((!wholeRow && !ownedCell) || ref.quote != null && ![literal, text].includes(compact(ref.quote))) return [];
+  }
   if (primary.length && primary.every((ref) => {
     const role = excerptFor(ref)?.role;
     return (role === 'finding' || role === 'instruction')
@@ -38,7 +65,7 @@ export function directOriginalNoResultSourceKeys(candidate: ObservationCandidate
   })) return [...new Set(primary.map((ref) => ref.sourceSpanId))];
 
   // 没有结果文字时可引用模型明确绑定的字段标签；普通目录/页眉和模糊标题仍不能证明空白。
-  if (candidate.value.reason !== 'original_blank' || candidate.value.rawText !== null
+  if (candidate.value.kind !== 'unknown' || candidate.value.reason !== 'original_blank' || candidate.value.rawText !== null
     || !candidate.sourceBinding || primary.length !== 1 || primaryRefs.length !== 1) return [];
   const ref = primary[0]!;
   const excerpt = excerptFor(ref);

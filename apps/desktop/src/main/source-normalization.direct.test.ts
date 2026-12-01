@@ -45,13 +45,11 @@ function convertedView() {
 describe('正式规范化默认只准备原件', () => {
   it('PDF全页骨架为未读取，无论页中能否本机抽到文字都不识别', async () => {
     const f = input(pdfBytes(), '完整.pdf');
-    const recognize = vi.fn(() => { throw new Error('OCR_MUST_NOT_RUN'); });
-    const result = await normalizeStoredSource({ ...f, localVisualRecognize: recognize });
+    const result = await normalizeStoredSource(f);
     expect(result.normalizerVersion).toBe(DIRECT_ORIGINAL_NORMALIZER_VERSION);
     expect(result.totalUnits).toBe(2);
     expect(result.coveredUnitIndexes).toEqual([0, 1]);
     expect(result.spans.map((span) => [span.page, span.quote, span.readability])).toEqual([[1, null, 'unreadable'], [2, null, 'unreadable']]);
-    expect(recognize).not.toHaveBeenCalled();
     expect(f.storeMock.putSourceObject).not.toHaveBeenCalled();
     expect(sourceManifestSchema.parse(result)).toEqual(result);
   });

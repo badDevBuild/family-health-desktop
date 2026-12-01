@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { ObservationCandidate, SourceManifest } from '@contracts';
+import type { AccountState, ObservationCandidate, SourceManifest } from '@contracts';
 import { calendarDateOccurrences, normalizeCalendarDate } from './calendar-date.js';
 import { sourceQuoteHasReliableVisualRows } from './report-reconciliation.js';
 
@@ -8,6 +8,16 @@ export * from './member-action-match.js';
 export * from './calendar-date.js';
 export * from './report-reconciliation.js';
 export * from './direct-original-validation.js';
+
+/** 授权绑定服务方；Antigravity/Claude/Gemini 的键表示本机 CLI 或直连通道，不冒充已核实的账户身份。 */
+export function healthAccountFingerprint(state: AccountState): string {
+  const providerKey = state.provider === 'antigravity'
+    ? 'google-antigravity-cli'
+    : state.provider && state.provider !== 'codex'
+      ? state.provider
+      : 'codex-chatgpt';
+  return stableHash({ provider: providerKey, displayLabel: state.displayLabel });
+}
 
 export type AcceptanceOutcome =
   | { decision: 'accept'; warnings: string[] }

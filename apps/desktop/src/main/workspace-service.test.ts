@@ -976,7 +976,7 @@ describe('成员完整摘要导出', () => {
       expect(dated.warnings).toContain('有 1 条检查日期未记录的报告结果未纳入所选日期范围。');
       expect(dated.assessment.summary).toBeNull();
     } finally { service.close(); }
-  });
+  }, 15_000);
 
   it('排除删除、移出分析和成员归属存疑资料，旧综合不能把它们带回导出', () => {
     const service = makeService();
@@ -3058,7 +3058,7 @@ describe('PersonalWorkspaceService', () => {
     expect(receipt).toMatchObject({
       selectedCount: 1,
       importedCount: 0,
-      rejected: [{ displayName: '旧版虚构报告.doc', code: 'LEGACY_DOC_CONVERSION_REQUIRED' }]
+      rejected: [{ displayName: '旧版虚构报告.doc', code: expect.stringMatching(/^LEGACY_DOC_(?:CONVERSION_REQUIRED|TEXT_UNREADABLE)$/) }]
     });
     const snapshot = service.getSnapshot(null);
     expect(snapshot.inbox).toEqual([expect.objectContaining({

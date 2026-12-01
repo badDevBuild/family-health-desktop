@@ -3,7 +3,7 @@
   "status": "g0-partial-cross-platform-artifacts",
   "generatedAt": "2026-09-18T09:37:38+08:00",
   "runtime": {
-    "version": "0.145.0",
+    "version": "0.160.1",
     "sha256": "134063e133f0b4244fa3b251acf973d4fe4b4aeeacbdc135211bf480f59f1477",
     "platform": "darwin",
     "arch": "arm64",

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { type MemberAssessmentSnapshotV3, type MemberEvidencePackageV3, type HealthClaim,
   type MemberAssessmentCandidateV3 } from '@contracts';
 import { buildComparisonRequests, appendComparisonClaims, comparisonAdditionId,
-  comparisonAdditionSchema, missingComparisonRequests } from './assessment-comparison-continuity.js';
+  comparisonAdditionSchema, comparisonCompletionEvidence, comparisonCompletionWire, missingComparisonRequests } from './assessment-comparison-continuity.js';
 import { AssessmentReviewAuditCollector } from './assessment-review-audit.js';
 import { createMemberAnalysisTransport } from './member-analysis-package.js';
 import { expandMemberEvidence } from './member-evidence-transport.js';
@@ -42,6 +42,41 @@ function fixture() {
 }
 
 describe('比较主题接续只投影来源位置', () => {
+  it('按确切主题绑定两期真实引用，只接纳完整且明确的变化判断', () => {
+    const { pkg, candidate, snapshot } = fixture();
+    const requests = buildComparisonRequests(pkg.identity.personId, pkg.facts, [snapshot]);
+    const wire = comparisonCompletionWire(candidate.personId, candidate.inputSignature, requests, pkg);
+    const target = comparisonAdditionId(requests[0]!);
+    const result = { title: '两次原检对照', text: '已有两次记录，检查条件仍待核实。', rationale: '以两次实际报告的内容为准。',
+      materialUncertainty: '缺必要的检查条件。', consequenceLevel: 'routine', temporalStatus: 'current',
+      changeAssessment: { direction: 'uncertain', basis: 'insufficient', summary: '当前不能判断方向。', reason: '两次检查条件尚未对齐。' } };
+    const decoded = wire.decode({ byTarget: { [target]: result } });
+    expect(decoded?.claims[0]?.changeAssessment).toEqual({ ...result.changeAssessment,
+      currentEvidenceIds: pkg.facts[0]!.evidenceIds, previousEvidenceIds: pkg.facts[1]!.evidenceIds });
+    expect(appendComparisonClaims(candidate, decoded!.claims, requests, pkg)?.claims).toEqual(decoded?.claims);
+    expect(wire.decode({ byTarget: { wrong: result } })).toBeNull();
+    expect(wire.decode({ byTarget: { [target]: { ...result, changeAssessment: undefined } } })).toBeNull();
+    expect(wire.decode({ byTarget: { [target]: { ...result, evidenceIds: ['foreign'] } } })).toBeNull();
+  });
+  it('补比较保留两期原文、日期和条件，同份报告的其他结果也不进入补写包', () => {
+    const { pkg, snapshot } = fixture();
+    const [current, previous] = pkg.facts;
+    current!.clinicalContext = { version: 1, status: 'complete', conditions: [{ sourceSpanId: 'condition', quote: '未散瞳' }] };
+    current!.sourceTime = { scope: 'document', value: '2026-02-04', precision: 'day', basis: 'report', role: 'report_issued',
+      evidence: [{ sourceSpanId: 'issued', quote: '报告日期：2026-02-04' }] };
+    const source = pkg.evidenceCatalog[0]!;
+    const context = [{ ...source, id: 'condition-source', observationId: null, kind: 'source_span' as const, sourceSpanId: 'condition', quote: '未散瞳' },
+      { ...source, id: 'date-source', observationId: null, kind: 'source_span' as const, sourceSpanId: 'issued', quote: '报告日期：2026-02-04' }];
+    pkg.evidenceCatalog.push(...context);
+    const unrelated = { ...current!, observationId: 'unrelated', evidenceIds: ['unrelated-evidence'] };
+    pkg.facts.push(unrelated);
+    pkg.evidenceCatalog.push({ ...source, id: 'unrelated-evidence', observationId: unrelated.observationId, quote: '无关检查结果' });
+    const requests = buildComparisonRequests(pkg.identity.personId, pkg.facts, [snapshot]);
+    const scoped = comparisonCompletionEvidence(pkg, requests);
+    expect(scoped.facts).toEqual([current, previous]);
+    expect(scoped.evidenceCatalog).toEqual(pkg.evidenceCatalog.slice(0, -1));
+    expect(pkg.facts).toHaveLength(3);
+  });
   it('从已发布及有真实审计的未发布主题生成相同请求，不发送旧正文或方向', () => {
     const { pkg, snapshot, claim } = fixture();
     const expected = buildComparisonRequests(pkg.identity.personId, pkg.facts, [snapshot]);

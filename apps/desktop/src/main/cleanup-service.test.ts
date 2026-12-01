@@ -27,4 +27,51 @@ describe('本应用临时资料清理', () => {
     await expect(stat(recentOwned)).resolves.toBeDefined();
     await expect(stat(external)).resolves.toBeDefined();
   });
+
+  it('清理过期的高清页图、文档转换及空闲 runtime-work/agy-turn-* 临时目录，保留近期活跃目录', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'family-health-cleanup-extended-'));
+    roots.push(root);
+    const tempDir = join(root, 'tmp');
+    const workspaceDir = join(root, 'workspace');
+    const runtimeWorkDir = join(workspaceDir, 'runtime-work');
+    await Promise.all([mkdir(tempDir, { recursive: true }), mkdir(runtimeWorkDir, { recursive: true })]);
+
+    const oldDirectOriginal = join(tempDir, 'family-health-direct-original-expired');
+    const oldDocConvert = join(tempDir, 'family-health-doc-convert-expired');
+    const recentDirectOriginal = join(tempDir, 'family-health-direct-original-active');
+    const oldAgyTurn = join(runtimeWorkDir, 'agy-turn-expired-001');
+    const recentAgyTurn = join(runtimeWorkDir, 'agy-turn-active-002');
+    const keepOtherRuntimeDir = join(runtimeWorkDir, 'codex-home');
+
+    await Promise.all([
+      mkdir(oldDirectOriginal),
+      mkdir(oldDocConvert),
+      mkdir(recentDirectOriginal),
+      mkdir(oldAgyTurn),
+      mkdir(recentAgyTurn),
+      mkdir(keepOtherRuntimeDir)
+    ]);
+
+    const expiredDate = new Date('2026-08-01T00:00:00Z');
+    await Promise.all([
+      utimes(oldDirectOriginal, expiredDate, expiredDate),
+      utimes(oldDocConvert, expiredDate, expiredDate),
+      utimes(oldAgyTurn, expiredDate, expiredDate),
+      utimes(keepOtherRuntimeDir, expiredDate, expiredDate)
+    ]);
+
+    const removed = await cleanupOwnedTemporaryEntries({
+      temporaryRoot: tempDir,
+      workspaceRoot: workspaceDir,
+      olderThan: new Date('2026-09-11T00:00:00Z')
+    });
+
+    expect(removed).toBe(3);
+    await expect(stat(oldDirectOriginal)).rejects.toThrow();
+    await expect(stat(oldDocConvert)).rejects.toThrow();
+    await expect(stat(oldAgyTurn)).rejects.toThrow();
+    await expect(stat(recentDirectOriginal)).resolves.toBeDefined();
+    await expect(stat(recentAgyTurn)).resolves.toBeDefined();
+    await expect(stat(keepOtherRuntimeDir)).resolves.toBeDefined();
+  });
 });

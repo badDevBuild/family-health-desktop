@@ -55,7 +55,7 @@ describe('P04 引用修订只许删减', () => {
     expect(output.results[0]).toMatchObject({ verdict: 'pass' });
   });
 
-  it('聚合节点修订时自动将内部 claimIds/actionIds 裁剪回原节点子集并对齐 originalNodeHash', () => {
+  it('聚合节点合法删减保留 replace 并对齐 originalNodeHash', () => {
     const sysNode = { id: 'system:cardiovascular', systemId: 'cardiovascular', claimIds: ['c1', 'c2'], actionIds: ['a1'] };
     const output = {
       resultsByTarget: {
@@ -68,7 +68,7 @@ describe('P04 引用修订只许删减', () => {
             originalNodeHash: 'wrong-hash',
             edits: [
               { field: 'summary', value: '更新后的系统摘要' },
-              { field: 'claimIds', value: ['c1', 'c3'] }
+              { field: 'claimIds', value: ['c1'] }
             ]
           }
         }
@@ -93,4 +93,23 @@ describe('P04 引用修订只许删减', () => {
     constrainReviewReferenceEdits(outsidePool, nodes, { evidenceIds: new Set(['ev-1', 'ev-2', 'ev-catalog-3']) });
     expect(entryOf(outsidePool).verdict).toBe('hold');
   });
+});
+
+
+describe('聚合节点的真实复核结论', () => {
+  const overview = { id: 'overview', headline: '合成标题', summary: '合成摘要', claimIds: ['c1'], actionIds: [], limitations: [] };
+  it.each(['overview', 'system:cardiovascular'])('%s 的明确 hold 不得改判为 pass', (targetId) => {
+    const entry = { targetId, verdict: 'hold', reason: '摘要与来源矛盾', replacement: null };
+    const output = { resultsByTarget: { [targetId]: entry } };
+    constrainReviewReferenceEdits(output, () => overview);
+    expect(entry).toEqual({ targetId, verdict: 'hold', reason: '摘要与来源矛盾', replacement: null });
+  });
+  it.each([null, { nodeType: 'overview', edits: [] },
+    { nodeType: 'overview', edits: [{ field: 'summary', value: 42 }] },
+    { nodeType: 'overview', edits: [{ field: 'claimIds', value: ['not-provided'] }] }])(
+    '损坏或越界的聚合补丁暂缓，不沿用原正文', (replacement) => {
+      const entry = { targetId: 'overview', verdict: 'replace', reason: '需要修正', replacement };
+      constrainReviewReferenceEdits({ results: [entry] }, () => overview);
+      expect(entry).toMatchObject({ verdict: 'hold', replacement: null });
+    });
 });

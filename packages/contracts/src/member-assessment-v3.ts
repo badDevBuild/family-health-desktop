@@ -273,6 +273,8 @@ export const memberEvidencePackageV3Schema = z.object({
     qualifier: z.string().nullable(),
     unit: z.string().nullable(),
     referenceRange: z.string().nullable(),
+    referenceRangeStatus: z.enum(['pending_review', 'not_printed']).optional(),
+    detectionLimitRaw: z.string().min(1).optional(),
     clinicalDate: z.string().nullable(),
     // 读取投影的记录日期及依据；不改写原事实 clinicalDate，也不从报告日期生成医疗期限。
     effectiveTime: clinicalTimeSchema.extend({
@@ -513,6 +515,12 @@ export const memberAssessmentSnapshotV3Schema = memberAssessmentCandidateV3Schem
   rulesVersion: id,
   modelId: id,
   reasoningEffort: id,
+  /** 本机记录的生成条件；旧快照缺失时不能绕过完整输入签名复用。 */
+  generationContext: z.object({
+    analysisReferenceDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    webSearchAllowed: z.boolean(),
+    jobId: id.nullable()
+  }).strict().optional(),
   validationMode: z.enum(['local_only', 'local_and_focused_review']),
   reviewedTargetIds: z.array(id),
   heldTargetIds: z.array(id),
@@ -594,7 +602,8 @@ export function assessmentReviewAuditScopeValid(snapshot: Pick<MemberAssessmentS
     if (record.phase === 'p04' && (record.receipt.stage !== 'p04' || record.modelDecision === null)
       || record.phase.startsWith('p03_') && (record.receipt.stage !== 'p03' || record.modelDecision === null)) return false;
     if (record.phase === 'p04' && record.modelDecision?.verdict === 'unchanged'
-      || record.phase.startsWith('p03_') && !['replace', 'unchanged'].includes(record.modelDecision?.verdict ?? '')
+      || record.phase.startsWith('p03_') && record.modelDecision?.verdict === 'pass'
+      || record.phase === 'p03_after_review' && record.modelDecision?.verdict === 'hold'
       || record.phase.startsWith('local_') && record.modelDecision !== null
       || record.origin === 'model' && record.modelDecision?.verdict !== 'hold') return false;
     if (record.modelDecision?.verdict === 'replace' ? !record.replacement : record.replacement !== null) return false;

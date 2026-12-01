@@ -18,7 +18,10 @@ function xFor(point: TrendPointV2, timestamps: number[], width: number): number 
   return PADDING.left + ((point.timestamp - min) / (max - min)) * (width - PADDING.left - PADDING.right);
 }
 
-export function MemberTrendChart({ series }: { series: MetricSeriesSummary }) {
+export function MemberTrendChart({ series, onSelectPoint }: {
+  series: MetricSeriesSummary;
+  onSelectPoint?: (point: TrendPointV2) => void;
+}) {
   const plotRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(WIDTH);
   const exact = series.points.filter((point) => point.comparable && point.comparator === 'eq'
@@ -89,8 +92,20 @@ export function MemberTrendChart({ series }: { series: MetricSeriesSummary }) {
       {referenceSegments('referenceHigh').map(([left, right]) => <path key={`high-${left.id}-${right.id}`} d={`M ${xFor(left, timestamps, width)} ${yFor(left.referenceHigh!)} L ${xFor(right, timestamps, width)} ${yFor(right.referenceHigh!)}`} className="trend-reference-line" />)}
       {referenceSegments('referenceLow').map(([left, right]) => <path key={`low-${left.id}-${right.id}`} d={`M ${xFor(left, timestamps, width)} ${yFor(left.referenceLow!)} L ${xFor(right, timestamps, width)} ${yFor(right.referenceLow!)}`} className="trend-reference-line" />)}
       {dataSegments.map(([left, right]) => <path key={`${left.id}-${right.id}`} d={`M ${xFor(left, timestamps, width)} ${yFor(left.numericValue!)} L ${xFor(right, timestamps, width)} ${yFor(right.numericValue!)}`} className="trend-data-line" />)}
-      {exact.map((point, index) => <g key={point.id} tabIndex={0} role="img" aria-label={`${point.time.value ?? '日期未记录'}，${formatResult(point.displayValue, point.unit)}，报告标记 ${abnormalFlagLabels[point.abnormalFlag]}`}>
-        <title>{point.time.value ?? '日期未记录'}：{formatResult(point.displayValue, point.unit)}</title>
+      {exact.map((point, index) => <g
+        key={point.id}
+        tabIndex={0}
+        role={onSelectPoint ? 'button' : 'img'}
+        aria-label={`${point.time.value ?? '日期未记录'}，${formatResult(point.displayValue, point.unit)}，报告标记 ${abnormalFlagLabels[point.abnormalFlag]}${onSelectPoint ? '，点击查看原始依据' : ''}`}
+        onClick={onSelectPoint ? () => onSelectPoint(point) : undefined}
+        onKeyDown={onSelectPoint ? (event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            onSelectPoint(point);
+          }
+        } : undefined}
+      >
+        <title>{point.time.value ?? '日期未记录'}：{formatResult(point.displayValue, point.unit)}{onSelectPoint ? '（点击查看原始依据）' : ''}</title>
         <circle cx={xFor(point, timestamps, width)} cy={yFor(point.numericValue!)} r="6" className={['high', 'low', 'positive'].includes(point.abnormalFlag) ? 'trend-dot is-attention' : 'trend-dot'} />
         {visibleDateLabels.has(index) && <text x={xFor(point, timestamps, width)} y={HEIGHT - 18} textAnchor={index === 0 ? 'start' : index === exact.length - 1 ? 'end' : 'middle'}>{point.time.value}</text>}
       </g>)}

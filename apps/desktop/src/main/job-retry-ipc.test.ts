@@ -47,4 +47,31 @@ describe('正式断点恢复 IPC', () => {
     expect(await f.handler(null, { jobId: 'synthetic-job', unknownRequestRecovery: true })).toMatchObject({ ok: false });
     expect(f.ensureRecoveryPointBeforeWrite).not.toHaveBeenCalled(); expect(f.retryFailedJob).not.toHaveBeenCalled();
   });
+  it('支持 CONSENT_RECIPIENT_MISMATCH 接收方变更重授权确认并重新排队续跑', async () => {
+    const f = fixture();
+    const handler = createJobRetryHandler({
+      ...f,
+      currentDataRecipient: () => 'API (api.siliconflow.cn)'
+    });
+    // 若确认接收方与当前设置不符，立即拦截不触发备份与入队
+    expect(
+      await handler(null, { jobId: 'mismatch-job', confirmedDataRecipient: 'OpenAI API', consentVersion: 1 })
+    ).toMatchObject({ ok: false, error: { code: 'CONSENT_RECIPIENT_MISMATCH' } });
+    expect(f.retryFailedJob).not.toHaveBeenCalled();
+
+    // 确认接收方一致且已备份后，携带新接收方重授权对象重新排队
+    const expectedFp = stableHash({ provider: 'codex-chatgpt', displayLabel: account.displayLabel });
+    const okRes = await handler(null, {
+      jobId: 'mismatch-job',
+      confirmedDataRecipient: 'API (api.siliconflow.cn)',
+      consentVersion: 1
+    });
+    expect(okRes).toEqual({ ok: true, data: { jobId: 'mismatch-job' } });
+    expect(f.retryFailedJob).toHaveBeenCalledWith('mismatch-job', undefined, expectedFp, {
+      confirmedDataRecipient: 'API (api.siliconflow.cn)',
+      accountFingerprint: expectedFp,
+      consentVersion: 1
+    });
+    expect(f.runAvailableJobs).toHaveBeenCalledTimes(1);
+  });
 });

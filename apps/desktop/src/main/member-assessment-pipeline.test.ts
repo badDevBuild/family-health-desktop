@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
+import { z } from 'zod';
 import { WORKSPACE_SCHEMA_VERSION } from '@storage';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { AccountState, AssessmentRepairRequestV1, AssessmentRequestV3, ClinicalFocusedReviewV1, DerivedSnapshotCandidate, ExtractionResult, MemberAssessmentCandidateV3, MemberAssessmentRepairV1, MemberEvidencePackageV3 } from '@contracts';
@@ -13,8 +14,11 @@ import { ProcessingJobRunner } from './job-runner.js';
 import { DocumentExtractionPipeline } from './processing-pipeline.js';
 import { assessmentRepairNode, buildActionDependencyRebindings, buildAssessmentRepairRequest, finalizeActionDependencyRebindings, focusedReviewBoundaryPreserved, focusedReviewDependencyClosure, focusedReviewSourceContext, knowledgeDependentClinicalTargets, MemberAssessmentPipeline, mergeAssessmentRepair, repairTargets } from './member-assessment-pipeline.js';
 import { buildMemberAssessmentInput } from './member-assessment-input.js';
-import { expandMemberEvidence } from './member-evidence-transport.js';
+import { aliasMemberEvidenceReferences, expandMemberEvidence } from './member-evidence-transport.js';
 import { buildMemberAnalysisPackage, createMemberAnalysisTransport } from './member-analysis-package.js';
+import { recordedResultBoundaries, recordedResultEditsStayInScope,
+  unresolvedRecordedResultFields } from './assessment-recorded-result-bounds.js';
+import { prepareRecordedResultFieldReview } from './assessment-recorded-result-review.js';
 import { buildMemberAggregatePackage, buildMemberSystemPartitions, splitMemberPartition } from './member-assessment-partition.js';
 import { validateAssessmentCandidate } from './assessment-validation.js';
 import { routeFocusedReview } from './clinical-review-router.js';
@@ -22,12 +26,19 @@ import { inspectAssessmentReviewBoundary } from './assessment-review-boundary.js
 import { buildAssessmentKnowledgeVerifications, canonicalizeAssessmentKnowledge } from './assessment-knowledge.js';
 import { buildMemberSummaryData } from './export-service.js';
 import { PersonalWorkspaceService as BasePersonalWorkspaceService } from './workspace-service.js';
-import { restoreCodexOptionalFields } from './structured-output-schema.js';
+import { restoreCodexOptionalFields, toCodexOutputSchema } from './structured-output-schema.js';
+import { runDirectMultimodalTurn, sanitizeGeminiResponseSchema } from './ai-providers/http-multimodal-client.js';
+import { prepareDirectApiRequest } from './ai-providers/structured-review-request.js';
+import { buildP02Prompt } from './prompts/lean.js';
+import { MEMBER_ASSESSMENT_PROMPT_VERSION, MEMBER_ASSESSMENT_RULES_VERSION } from './prompts/index.js';
 import { CodexTurnFailure } from './codex-turn-failure.js';
 import { sourceInstructionAdditionId } from './assessment-source-instruction-completion.js';
 import { comparisonAdditionId } from './assessment-comparison-continuity.js';
 import { expandReviewMaterial } from './assessment-review-transport.js';
-import { validateModelReviewedAssessment } from './assessment-model-review.js';
+import { applyModelAssessmentReview, validateModelReviewedAssessment } from './assessment-model-review.js';
+import { prepareAssessmentSystemCompletion } from './assessment-system-completion.js';
+import { scopeDraftTrendIds } from './assessment-draft-trend-repair.js';
+import { retainedAssessmentNarrative, UNAVAILABLE_SYSTEM_ASSESSMENT_NOTICE } from './assessment-presentation.js';
 
 const roots: string[] = [];
 const openServices = new Set<BasePersonalWorkspaceService>();
@@ -285,6 +296,201 @@ function candidateFor(request: AssessmentRequestV3, source: Pick<MemberEvidenceP
 }
 
 describe('一次模型内容复核的实际发布路径', () => {
+  it('全目标复核的通过不能给无引用的系统正文与建议提供个人依据', async () => {
+    const { service, personId, built } = await fixture();
+    const candidate = candidateFor(built.request, built.evidencePackage);
+    const [system] = candidate.systems;
+    const text = '本系统的资料显示另外一项结果处在某个等级。';
+    Object.assign(system!, { headline: text, summary: text, status: 'no_signal_in_scope', claimIds: [], actionIds: [] });
+    candidate.actions[0]!.evidenceIds = [];
+    candidate.actions[0]!.claimIds = [];
+    const result = await new MemberAssessmentPipeline(service.store, { runStructuredTurn: async input => {
+      if (input.prompt.includes('ASSESSMENT_REQUEST=')) return { threadId: 'p02', turnId: 'draft', output: candidate };
+      const request = JSON.parse(input.prompt.split('REVIEW_REQUEST=')[1]!.split('\n')[0]!);
+      return { threadId: 'p04', turnId: 'all-pass', output: { schemaVersion: 1, personId,
+        inputSignature: request.inputSignature, results: request.targets.map((targetId: string) => ({
+          targetId, verdict: 'pass', reason: '内容准确，引用正确。', replacement: null })) } };
+    } }, undefined, undefined, undefined, 'test-model', 'medium', '2026-09-22', true, undefined, 'model').process(personId);
+    expect(result.status).toBe('published');
+    const stored = service.store.listMemberAssessmentSnapshots(personId)[0]!;
+    expect(stored.systems.find(node => node.id === system!.id)).toMatchObject({ status: 'insufficient',
+      ...retainedAssessmentNarrative([]), claimIds: [], actionIds: [] });
+    expect(stored.reviewedTargetIds).not.toContain(system!.id);
+    expect(stored.reviewedTargetIds).not.toContain('action-review');
+    expect(stored.claims).toContainEqual(candidate.claims[0]);
+    expect(stored.actions).toHaveLength(0);
+    expect(stored.reviewAuditRecords?.records).toEqual(expect.arrayContaining([expect.objectContaining({
+      targetId: system!.id, outcome: 'rebuilt', modelDecision: { verdict: 'pass', reason: '内容准确，引用正确。' },
+      localReasonCodes: ['unproven_personal_source_dependency'] })]));
+    expect(JSON.stringify(service.getMemberAssessment(personId))).not.toContain(text);
+  });
+
+  it('原报告数值界限只请求核对相关判定，已提供原印标准的条目沿用原核对', async () => {
+    const { built } = await fixture();
+    const evidence = structuredClone(built.evidencePackage);
+    const fact = evidence.facts[0]!;
+    fact.rawValue = '<5 mmol/L';
+    fact.qualifier = 'lt';
+    fact.referenceRange = null;
+    fact.reportedAbnormalFlag = 'unknown';
+    const draft = candidateFor(built.request, evidence);
+    const claim = draft.claims[0]!;
+    claim.kind = 'source_fact';
+    claim.text = '本次结果为 <5 mmol/L，达到基础合格标准。';
+    draft.overview.summary = '报告记录 <5 mmol/L，基础能力达标。';
+    draft.actions[0]!.why = '数据符合合格标准。';
+    const boundaries = recordedResultBoundaries(draft, evidence);
+    expect(boundaries).toEqual([expect.objectContaining({ targetId: claim.id, rawValue: '<5 mmol/L', qualifier: 'lt',
+      affected: expect.arrayContaining([{ targetId: claim.id, field: 'text' }, { targetId: 'overview', field: 'summary' },
+        { targetId: draft.actions[0]!.id, field: 'why' }]) })]);
+    expect(unresolvedRecordedResultFields(draft, boundaries)[0]?.targetId).toBe(claim.id);
+    claim.text = '报告记录本项 <5 mmol/L，具体合格标准需结合临床背景判断。';
+    expect(unresolvedRecordedResultFields(draft, boundaries)[0]?.targetId).toBe(draft.actions[0]!.id);
+    const action = draft.actions[0]!;
+    const exact = { schemaVersion: 1 as const, personId: draft.personId, inputSignature: draft.inputSignature, results: [{
+      targetId: action.id, verdict: 'replace' as const, reason: '仅修改无实际判定依据的原因。',
+      replacement: { nodeType: 'action' as const, value: { ...action, why: '资料只有一次记录。' } }
+    }] };
+    const fields = unresolvedRecordedResultFields(draft, boundaries);
+    expect(recordedResultEditsStayInScope(draft, fields, exact)).toBe(true);
+    expect(recordedResultEditsStayInScope(draft, fields, { ...exact, results: [{ ...exact.results[0]!,
+      replacement: { nodeType: 'action', value: { ...action, why: '资料只有一次记录。', evidenceIds: [] } } }] })).toBe(false);
+    draft.actions[0]!.why = '资料只有一次记录。';
+    draft.overview.summary = '报告记录本项 <5 mmol/L。';
+    expect(unresolvedRecordedResultFields(draft, boundaries)).toEqual([]);
+    claim.text = '本次结果为 <5 mmol/L，达到基础合格标准。';
+    fact.referenceRange = '0–5.0';
+    expect(recordedResultBoundaries(draft, evidence)).toEqual([]);
+  });
+
+  it('补核的嵌套文本由固定键定位，保留比较和来源绑定，并拒绝编辑其他字段', async () => {
+    const { built } = await fixture();
+    const draft = candidateFor(built.request, built.evidencePackage);
+    const candidate = draft.claims[0]!;
+    candidate.changeAssessment!.summary = '本次单项结果已经达到合格标准。';
+    const field = { targetId: candidate.id, field: 'changeAssessment.summary' };
+    const fact = built.evidencePackage.facts[0]!;
+    const boundary = { targetId: candidate.id, affected: [field], originalName: fact.originalName,
+      rawValue: '<5 mmol/L', qualifier: 'lt', unit: 'mmol/L', evidenceIds: [fact.observationId] };
+    const request = prepareRecordedResultFieldReview(draft, [field], [boundary], built.evidencePackage)!;
+    expect(request.turn.prompt).toContain(candidate.changeAssessment!.summary);
+    expect(request.turn.prompt).toContain(boundary.rawValue);
+    expect(request.turn.prompt).not.toContain(candidate.rationale);
+    const text = '该次记录为 <5 mmol/L，此处未给出合格标准。';
+    const response = { resultsByField: { field_1: { decision: 'replace', text } } };
+    const restored = request.restore(response);
+    expect(restored?.results[0]?.replacement?.value).toEqual({ ...candidate,
+      changeAssessment: { ...candidate.changeAssessment, summary: text } });
+    expect(candidate.changeAssessment!.summary).toBe('本次单项结果已经达到合格标准。');
+    expect(request.restore({ ...response, personId: 'different-member' })).toBeNull();
+    expect(request.restore({ resultsByField: { ...response.resultsByField, field_2: response.resultsByField.field_1 } })).toBeNull();
+    expect(request.restore({ resultsByField: {} })).toBeNull();
+    expect(request.restore({ resultsByField: { field_1: { decision: 'replace',
+      text: { summary: text, reason: '未经授权改写', currentEvidenceIds: ['cross-member'] } } } })).toBeNull();
+    expect(request.restore({ resultsByField: { field_1: { decision: 'hold', text: null } } })?.results[0]?.verdict).toBe('hold');
+
+    for (const provider of ['gemini', 'openai', 'openai_compatible'] as const) {
+      const api = prepareDirectApiRequest(provider, request.turn);
+      expect(api.useNativeOutputSchema).toBe(true);
+      expect(api.prompt).not.toContain(draft.personId);
+      expect(api.prompt).not.toContain(draft.inputSignature);
+      let calls = 0;
+      const returned = await runDirectMultimodalTurn({
+        ...api, apiKey: 'synthetic-key', aiPreferences: { connectionMode: 'direct_api',
+          apiProvider: provider, apiBaseUrl: 'https://example.test/v1', modelId: 'synthetic-model', reasoningEffort: 'medium' },
+        transport: async ({ body }) => {
+          const sent = JSON.parse(body!);
+          calls++;
+          const native = provider === 'gemini' ? sent.generationConfig?.responseJsonSchema : sent.response_format?.json_schema?.schema;
+          if (calls === 1) {
+            expect(native.properties.resultsByField.required).toEqual(['field_1']);
+            expect(native.properties.resultsByField.additionalProperties).toBe(false);
+            return { status: 400, headers: {}, bodyText: JSON.stringify({ error: { message: 'response_json_schema is not supported' } }) };
+          }
+          expect(native).toBeUndefined();
+          if (provider === 'gemini') expect(sent.generationConfig?.responseMimeType).toBe('application/json');
+          else expect(sent.response_format?.type).toBe('json_object');
+          const envelope = provider === 'gemini'
+            ? { candidates: [{ finishReason: 'STOP', content: { parts: [{ text: JSON.stringify(response) }] } }] }
+            : { choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(response) } }] };
+          return { status: 200, headers: {}, bodyText: JSON.stringify(envelope) };
+        }
+      });
+      expect(calls).toBe(2);
+      expect(request.restore(api.restore(returned.parsedOutput))).toEqual(restored);
+    }
+  });
+
+  it.each(['重复短编号', '未知短编号', '短编号是句义的一部分'] as const)('正文引用 %s 经正常生成和发布门禁', async scenario => {
+    const { service, personId } = await fixture();
+    const modelId = 'synthetic-citation-model';
+    const date = '2026-09-22';
+    const built = buildMemberAssessmentInput(service.store, personId, { modelId, reasoningEffort: 'medium',
+      analysisReferenceDate: date, webSearchAllowed: false });
+    const transport = createMemberAnalysisTransport(built.evidencePackage, built.analysisEvidenceCatalog);
+    const fact = built.evidencePackage.facts[0]!;
+    const alias = Object.keys(transport.referenceIds).find(id => transport.referenceIds[id] === fact.observationId)!;
+    expect(transport.modelEvidenceIds).toContain(alias);
+    const draft = candidateFor(built.request, built.evidencePackage);
+    const claim = draft.claims[0]!;
+    claim.evidenceIds = fact.evidenceIds;
+    const sourceStatement = '原报告同时给出了相应测量结果';
+    claim.rationale = scenario === '重复短编号' ? `${sourceStatement}${alias}。`
+      : scenario === '未知短编号' ? `${sourceStatement}ref:99999。` : `只有查看${alias}才能知道测量结果。`;
+    const calls: string[] = [];
+    const result = await new MemberAssessmentPipeline(service.store, { runStructuredTurn: async input => {
+      if (input.prompt.includes('ASSESSMENT_REQUEST=')) {
+        calls.push('P02');
+        return { threadId: 'synth-p02', turnId: 'one', output: draft };
+      }
+      const request = JSON.parse(input.prompt.split('REVIEW_REQUEST=')[1]!.split('\n')[0]!);
+      calls.push(request.heldReviewRecovery ? 'P04 补核' : 'P04');
+      if (scenario === '重复短编号') {
+        expect(input.prompt).toContain(`${sourceStatement}。`);
+        expect(input.prompt).not.toContain(claim.rationale);
+      }
+      return { threadId: 'synth-p04', turnId: 'one', output: focusedOutputFor(input.prompt, draft) };
+    } }, undefined, undefined, undefined, modelId, 'medium', date, false, undefined, 'model').process(personId);
+    if (scenario === '重复短编号') {
+      expect(calls).toEqual(['P02', 'P04']);
+      expect(result.status).toBe('published');
+      expect(service.getMemberAssessment(personId)?.claims[0]).toMatchObject({ ...claim, rationale: `${sourceStatement}。` });
+    } else {
+      expect(calls).toEqual(['P02', 'P04', 'P04 补核']);
+      expect(result).toMatchObject({ status: 'rejected', reason: 'model_review_result_incomplete' });
+      expect(service.getMemberAssessment(personId)).toBeNull();
+    }
+  });
+
+  it.each([true, false])('P02 同一原报告引用误填为知识来源时仅纠正已证实的重复项 %s', async duplicate => {
+    const { service, personId } = await fixture();
+    const model = 'synthetic-model';
+    const date = '2026-09-22';
+    const built = buildMemberAssessmentInput(service.store, personId, { modelId: model, reasoningEffort: 'medium',
+      analysisReferenceDate: date, webSearchAllowed: false });
+    const correct = candidateFor(built.request, built.evidencePackage);
+    const returned = structuredClone(correct);
+    returned.claims[0]!.knowledgeSourceIds = [duplicate ? built.evidencePackage.facts[0]!.observationId : 'unbound-external-source'];
+    let generated = 0;
+    let reviewed = 0;
+    const result = await new MemberAssessmentPipeline(service.store, { runStructuredTurn: async input => {
+      if (input.prompt.includes('ASSESSMENT_REQUEST=')) {
+        generated++;
+        return { threadId: 'p02', turnId: 'one', output: returned };
+      }
+      reviewed++;
+      expect(input.prompt).toContain('verify_claim_without_duplicate_knowledge_reference:claim-ldl');
+      return { threadId: 'p04', turnId: 'one', output: focusedOutputFor(input.prompt, correct) };
+    } }, undefined, undefined, undefined, model, 'medium', date, false, undefined, 'model').process(personId);
+    expect(generated).toBe(1);
+    expect(reviewed).toBe(duplicate ? 1 : 0);
+    if (duplicate) {
+      expect(result.status).toBe('published');
+      expect(service.getMemberAssessment(personId)?.claims[0]).toMatchObject({
+        evidenceIds: correct.claims[0]!.evidenceIds, text: correct.claims[0]!.text, knowledgeSourceIds: [] });
+    } else expect(result).toMatchObject({ status: 'rejected', reason: 'unknown_knowledge:claim-ldl' });
+  });
+
   it('减少语义规则仍拒绝不存在的趋势和嵌套来源引用', async () => {
     const { built } = await fixture();
     const candidate = candidateFor(built.request, built.evidencePackage);
@@ -346,9 +552,596 @@ describe('一次模型内容复核的实际发布路径', () => {
     expect(service.store.listAcceptedObservations(personId)).toHaveLength(1);
   });
 
+  it.each(['rewrite', 'model-hold', 'remove-id-only', 'wrong-binding', 'borrowed-trend'] as const)('趋势编号无来源时只修受影响的初稿主张，再独立复核（%s）', async mode => {
+    const { service, personId, built } = await fixture();
+    const draft = candidateFor(built.request, built.evidencePackage);
+    const affected = draft.claims[0]!;
+    const independent = { ...affected, id: 'independent-claim', topicKey: 'synthetic-independent' };
+    draft.claims.push(independent);
+    draft.overview.claimIds.push(independent.id);
+    draft.systems.forEach(node => node.claimIds.push(independent.id));
+    affected.trendIds = ['unavailable-model-trend'];
+    const factHash = stableHash(service.store.listAcceptedObservations(personId));
+    const stages: string[] = [];
+    const result = await new MemberAssessmentPipeline(service.store, { runStructuredTurn: async input => {
+      if (input.prompt.includes('ASSESSMENT_REQUEST=')) {
+        stages.push('P02');
+        return { threadId: 'draft', turnId: 'draft', output: draft };
+      }
+      if (input.prompt.includes('REPAIR_REQUEST=')) {
+        stages.push('P03');
+        const request = JSON.parse(input.prompt.split('REPAIR_REQUEST=')[1]!.split('\n')[0]!);
+        expect(request).toMatchObject({ issue: 'unknown_trend', targets: [affected.id] });
+        const material = expandReviewMaterial<{ targetClaims: Array<{ claim: typeof affected; allowedTrends: unknown[] }> }>(
+          JSON.parse(input.prompt.split('REPAIR_MATERIAL=')[1]!));
+        expect(material.targetClaims.map(item => item.claim.id)).toEqual([affected.id]);
+        expect(material.targetClaims[0]?.allowedTrends).toEqual([]);
+        const { currentEvidenceIds: _current, previousEvidenceIds: _prior, ...judgment } = affected.changeAssessment!;
+        return { threadId: 'repair', turnId: 'repair', output: { personId,
+          inputSignature: request.inputSignature, originalCandidateHash: mode === 'wrong-binding' ? 'b'.repeat(64) : request.originalCandidateHash,
+          results: [{ targetId: affected.id, verdict: mode === 'model-hold' ? 'hold' : 'replace', reason: '合成资料重新核对。', replacement: mode === 'model-hold' ? null : {
+            text: mode === 'remove-id-only' ? affected.text : '这次报告记录 LDL-C 4.2 mmol/L。',
+            rationale: affected.rationale, materialUncertainty: affected.materialUncertainty, changeAssessment: judgment,
+            trendIds: mode === 'borrowed-trend' ? ['another-model-trend'] : []
+          } }] } };
+      }
+      stages.push('P04');
+      const request = JSON.parse(input.prompt.split('REVIEW_REQUEST=')[1]!.split('\n')[0]!);
+      expect(input.prompt).not.toContain('unavailable-model-trend');
+      if (mode !== 'rewrite') expect(request.targets).not.toContain(affected.id);
+      return { threadId: 'review', turnId: String(stages.length), output: { schemaVersion: 1, personId,
+        inputSignature: request.inputSignature, results: request.targets.map((targetId: string) => ({ targetId,
+          verdict: 'pass', reason: '分别核对当前有来源的内容。', replacement: null })) } };
+    } }, undefined, undefined, undefined, 'test-model', 'medium', '2026-09-22', true, undefined, 'model', { contextWindow: 64_000 }).process(personId);
+    expect(result.status).toBe('published');
+    expect(stages.slice(0, 2)).toEqual(['P02', 'P03']);
+    expect(stages.slice(2).every(stage => stage === 'P04')).toBe(true);
+    expect(stages).toContain('P04');
+    expect(stableHash(service.store.listAcceptedObservations(personId))).toBe(factHash);
+    const snapshot = service.store.listMemberAssessmentSnapshots(personId, true)[0]!;
+    expect(snapshot.claims.find(row => row.id === independent.id)).toMatchObject({ text: independent.text, evidenceIds: independent.evidenceIds });
+    if (mode === 'rewrite') {
+      expect(snapshot.claims.find(row => row.id === affected.id)).toMatchObject({ text: '这次报告记录 LDL-C 4.2 mmol/L。',
+        evidenceIds: affected.evidenceIds, trendIds: [], changeAssessment: affected.changeAssessment });
+    } else {
+      expect(snapshot.heldTargetIds).toContain(affected.id);
+      expect(snapshot.claims.some(row => row.id === affected.id)).toBe(false);
+      if (mode === 'model-hold') expect(snapshot.reviewAuditRecords?.records).toContainEqual(expect.objectContaining({
+        targetId: affected.id, phase: 'p03_before_review', origin: 'model', outcome: 'held', modelDecision: { verdict: 'hold', reason: '合成资料重新核对。' }
+      }));
+    }
+  });
+
+  it.each(['empty-system', 'system-has-dependency', 'system-has-unverified-text', 'overview-held', 'premise-not-rechecked'] as const)(
+    '两次明确暂缓仅允许空系统位置保留资料入口（%s）', async mode => {
+      const { service, personId, built } = await fixture();
+      const draft = candidateFor(built.request, built.evidencePackage);
+      const empty = draft.systems.at(-1)!;
+      Object.assign(empty, retainedAssessmentNarrative([]), { status: 'insufficient',
+        claimIds: mode === 'system-has-dependency' ? [draft.claims[0]!.id] : [],
+        actionIds: [], limitations: ['合成系统待核文字。'] });
+      if (mode === 'system-has-unverified-text') empty.summary = '这是一段尚未核对的合成解释。';
+      const before = stableHash(service.store.listAcceptedObservations(personId));
+      const received: string[] = [];
+      let restoreCalls = 0;
+      const result = await new MemberAssessmentPipeline(service.store, { runStructuredTurn: async input => {
+        if (input.prompt.includes('ASSESSMENT_REQUEST=')) return { threadId: 'p02', turnId: 'draft', output: draft };
+        const request = JSON.parse(input.prompt.split('REVIEW_REQUEST=')[1]!.split('\n')[0]!);
+        const recovery = Boolean(request.heldReviewRecovery);
+        if (recovery) {
+          restoreCalls++;
+          expect(request.targets).toEqual(mode === 'overview-held' ? [draft.overview.id, empty.id] : [empty.id]);
+        } else received.push(...request.targets);
+        return { threadId: 'p04', turnId: `${recovery ? 'recover' : 'main'}-${request.partitionReview.groupIndex}`,
+          output: { schemaVersion: 1, personId, inputSignature: request.inputSignature, results: request.targets.map((targetId: string) => ({
+            targetId, verdict: targetId === empty.id && !(recovery && mode === 'premise-not-rechecked')
+              || (mode === 'overview-held' && targetId === 'overview') ? 'hold' : 'pass',
+            reason: '现有合成资料范围。', replacement: null
+          })) } };
+      } }, undefined, undefined, undefined, 'test-model', 'medium', '2026-09-22', true, undefined, 'model', { contextWindow: 64_000 }).process(personId);
+      expect(restoreCalls).toBe(1);
+      expect(stableHash(service.store.listAcceptedObservations(personId))).toBe(before);
+      if (mode !== 'empty-system') {
+        expect(result).toMatchObject({ status: 'rejected', reason: 'model_review_result_incomplete' });
+        expect(service.store.listMemberAssessmentSnapshots(personId)).toHaveLength(0);
+        return;
+      }
+      expect(result.status).toBe('published');
+      const snapshot = service.store.listMemberAssessmentSnapshots(personId)[0]!;
+      expect(snapshot.systems.find(row => row.id === empty.id)).toMatchObject({ ...retainedAssessmentNarrative([]),
+        status: 'insufficient', claimIds: [], actionIds: [], limitations: [] });
+      expect(new Set(snapshot.reviewedTargetIds)).toEqual(new Set(received.filter(id => id !== empty.id)));
+      const decisions = snapshot.reviewAuditRecords?.records.filter(row => row.targetId === empty.id) ?? [];
+      expect(decisions).toHaveLength(2);
+      expect(decisions.every(row => row.modelDecision?.verdict === 'hold' && row.origin === 'model' && row.outcome === 'rebuilt')).toBe(true);
+      expect(new Set(decisions.map(row => row.receipt.turnId)).size).toBe(2);
+      expect(service.getMemberOverview(personId).overview).toContain(UNAVAILABLE_SYSTEM_ASSESSMENT_NOTICE);
+      expect(snapshot.overview.summary).not.toContain(UNAVAILABLE_SYSTEM_ASSESSMENT_NOTICE);
+    }
+  );
+
+  it.each(['model-hold', 'outside-again', 'empty-assertion', 'wrong-signature', 'supported-system'] as const)(
+    '系统重核格式修复后只能依据实发依赖，耗尽后保留真实回执（%s）', async mode => {
+      const { service, personId, built } = await fixture();
+      const draft = candidateFor(built.request, built.evidencePackage);
+      const system = draft.systems.at(-1)!;
+      Object.assign(system, { status: 'no_signal_in_scope', claimIds: [], actionIds: [], limitations: [] });
+      if (mode !== 'supported-system') [...draft.claims, ...draft.actions].forEach(node => { node.systemIds = []; });
+      const permittedFactHash = stableHash(service.store.listAcceptedObservations(personId));
+      const stages: string[] = [];
+      const result = await new MemberAssessmentPipeline(service.store, { runStructuredTurn: async input => {
+        if (input.prompt.includes('ASSESSMENT_REQUEST=')) return { threadId: 'draft', turnId: 'p02', output: draft };
+        const request = JSON.parse(input.prompt.split('REVIEW_REQUEST=')[1]!.split('\n')[0]!);
+        const scope = request.coverageRecovery ? 'scoped' : request.formatRecovery ? 'format' : request.heldReviewRecovery ? 'held' : 'main';
+        stages.push(scope);
+        if (scope !== 'main') expect(request.targets).toEqual([system.id]);
+        if (scope === 'scoped') {
+          expect(request.coverageRecovery.invalidDependencyTargetIds).toEqual([system.id]);
+          expect(request.coverageRecovery.completedReceipt.turnId).toBe('format');
+          const schema = JSON.stringify(input.outputSchema);
+          expect(schema).toContain('"const":"claimIds"');
+          expect(schema).toContain('"maxItems":0');
+        }
+        const rows = request.targets.map((targetId: string) => {
+          if (targetId !== system.id) return { targetId, verdict: 'pass', reason: '现有合成资料范围。', replacement: null };
+          if (scope === 'scoped' && mode === 'model-hold') return { targetId, verdict: 'hold', reason: '现有合成资料范围。', replacement: null };
+          const value = { ...system, status: scope === 'held' ? 'hold' : 'attention',
+            summary: scope === 'main' ? 'P04 独立复核尚未完成。' : '仍有待证实的合成临床判断。',
+            claimIds: scope === 'format' || scope === 'scoped' && mode !== 'empty-assertion' ? [draft.claims[0]!.id] : [] };
+          return { targetId, verdict: 'replace', reason: '现有合成资料范围。', replacement: { nodeType: 'system', value } };
+        });
+        return { threadId: 'review', turnId: scope, output: { schemaVersion: 1, personId,
+          inputSignature: scope === 'scoped' && mode === 'wrong-signature' ? 'b'.repeat(64) : request.inputSignature, results: rows } };
+      } }, undefined, undefined, undefined, 'test-model', 'medium', '2026-09-22', true, undefined, 'model', { contextWindow: 64_000 }).process(personId);
+      expect(stages).toEqual(['main', 'held', 'format', 'scoped']);
+      expect(stableHash(service.store.listAcceptedObservations(personId))).toBe(permittedFactHash);
+      if (mode === 'supported-system' || mode === 'wrong-signature') {
+        expect(result).toMatchObject({ status: 'rejected', reason: mode === 'wrong-signature'
+          ? 'FOCUSED_REVIEW_SCOPE_MISMATCH' : 'focused_review_dependency_outside_input' });
+        return;
+      }
+      expect(result.status).toBe('published');
+      const snapshot = service.store.listMemberAssessmentSnapshots(personId)[0]!;
+      expect(snapshot.systems.find(row => row.id === system.id)).toMatchObject({ ...retainedAssessmentNarrative([]),
+        status: 'insufficient', claimIds: [], actionIds: [], limitations: [] });
+      expect(snapshot.reviewedTargetIds).not.toContain(system.id);
+      expect(service.getMemberOverview(personId).overview).toContain(UNAVAILABLE_SYSTEM_ASSESSMENT_NOTICE);
+      const last = snapshot.reviewAuditRecords?.records.find(row => row.targetId === system.id && row.receipt.turnId === 'scoped');
+      expect(last).toMatchObject(mode === 'model-hold' ? { modelDecision: { verdict: 'hold' }, origin: 'model' }
+        : { modelDecision: { verdict: 'replace' }, origin: 'local_dependency_guard', localReasonCodes: expect.arrayContaining(['focused_review_dependency_outside_input']) });
+    }
+  );
+
+  it('P02 只允许实发趋势短号，供应方转换保留枚举与空目录限制', async () => {
+    const { built } = await fixture();
+    const transport = createMemberAnalysisTransport(built.evidencePackage);
+    const wireIds = expandMemberEvidence(transport.packet).trends.map(trend => trend.id);
+    expect(transport.modelTrendIds).toEqual(wireIds);
+    const candidateSchema = z.toJSONSchema(memberAssessmentCandidateV3Schema, { target: 'draft-7' });
+    const trendField = (input: unknown) => (input as { properties: { claims: { items: { properties: { trendIds: unknown } } } } })
+      .properties.claims.items.properties.trendIds;
+    const scoped = scopeDraftTrendIds(candidateSchema, ['ref:7', 'ref:9', 'ref:7']);
+    for (const schema of [scoped, toCodexOutputSchema(scoped), sanitizeGeminiResponseSchema(scoped)]) {
+      expect(trendField(schema)).toMatchObject({ items: { enum: ['ref:7', 'ref:9'] } });
+    }
+    const empty = scopeDraftTrendIds(candidateSchema, []);
+    expect(trendField(toCodexOutputSchema(empty))).toMatchObject({ maxItems: 0 });
+    expect(trendField(candidateSchema)).toMatchObject({ items: { type: 'string' } });
+  });
+
+  it('初稿普通行动含目录外引用时只暂缓该行动，保留其余内容进入 P04', async () => {
+    const { service, personId, built } = await fixture();
+    const candidate = candidateFor(built.request, built.evidencePackage);
+    const action = candidate.actions[0]!;
+    action.evidenceIds = ['unknown-action-source'];
+    let reviewCalls = 0;
+    const result = await new MemberAssessmentPipeline(service.store, { runStructuredTurn: async input => {
+      if (input.resumeOnly) throw new Error('CODEX_REVIEW_REPARTITION_REQUIRED');
+      if (input.prompt.includes('ASSESSMENT_REQUEST=')) return { threadId: 'p02', turnId: 'one', output: candidate };
+      reviewCalls++;
+      const request = JSON.parse(input.prompt.split('REVIEW_REQUEST=')[1]!.split('\n')[0]!);
+      expect(request.targets).not.toContain(action.id);
+      expect(input.prompt).not.toContain('unknown-action-source');
+      return { threadId: 'p04', turnId: 'one', output: { schemaVersion: 1, personId, inputSignature: built.request.inputSignature,
+        results: request.targets.map((targetId: string) => ({ targetId, verdict: 'pass', reason: '只复核当前有来源的内容。', replacement: null })) } };
+    } }, undefined, undefined, undefined, 'test-model', 'medium', '2026-09-22', true, undefined, 'model', { contextWindow: 64_000 }).process(personId);
+    expect(result).toMatchObject({ status: 'published' });
+    expect(reviewCalls).toBeGreaterThan(0);
+    const snapshot = service.store.listMemberAssessmentSnapshots(personId, true)[0]!;
+    expect(snapshot.heldTargetIds).toContain(action.id);
+    expect(snapshot.actions.some(item => item.id === action.id)).toBe(false);
+    expect(snapshot.claims).toHaveLength(candidate.claims.length);
+    expect(service.store.listAcceptedObservations(personId)).toHaveLength(1);
+  });
+
+  it('API 综合回包缺少比较证据时自动重试一次原范围，再进入 P04', async () => {
+    const { service, personId, built } = await fixture();
+    const candidate = candidateFor(built.request, built.evidencePackage);
+    const incomplete = structuredClone(candidate);
+    incomplete.claims[0]!.changeAssessment = firstRecordChange([]);
+    const initial: string[] = [];
+    const result = await new MemberAssessmentPipeline(service.store, { runStructuredTurn: async input => {
+      if (input.resumeOnly) throw new Error('CODEX_REVIEW_REPARTITION_REQUIRED');
+      if (input.prompt.includes('ASSESSMENT_REQUEST=')) {
+        initial.push(input.prompt);
+        return { threadId: 'p02', turnId: `turn-${initial.length}`,
+          output: initial.length === 1 ? incomplete : candidate };
+      }
+      return { threadId: 'p04', turnId: 'one', output: focusedOutputFor(input.prompt, candidate) };
+    } }, undefined, undefined, undefined, 'test-model', 'medium', '2026-09-22', true, undefined, 'model', { contextWindow: 64_000 }).process(personId);
+    expect(result).toMatchObject({ status: 'published' });
+    expect(initial).toHaveLength(2);
+    expect(initial[1]).toContain('claims.changeAssessment.currentEvidenceIds');
+    expect(initial[1]?.split('ASSESSMENT_REQUEST=')[1]).toBe(initial[0]?.split('ASSESSMENT_REQUEST=')[1]);
+  });
+
+  it.each([
+    ['CODEX_ASSESSMENT_DRAFT_FORMAT_INVALID', 2],
+    ['CODEX_STRUCTURED_OUTPUT_INVALID', 1],
+    ['CODEX_CONNECTION_FAILED', 1]
+  ])('综合 %s 只在明确结束的格式失败时补一次同范围请求', async (firstFailure, expectedCalls) => {
+    const { service, personId, built } = await fixture();
+    const responses: string[] = [];
+    const pipeline = new MemberAssessmentPipeline(service.store, { runStructuredTurn: async input => {
+      if (input.resumeOnly) throw new Error('CODEX_REVIEW_REPARTITION_REQUIRED');
+      expect(input.prompt).toContain('ASSESSMENT_REQUEST=');
+      responses.push(input.prompt);
+      throw new Error(responses.length === 1 ? firstFailure : 'CODEX_ASSESSMENT_DRAFT_FORMAT_INVALID');
+    } }, undefined, undefined, undefined, 'test-model', 'medium', built.request.analysisReferenceDate,
+    true, undefined, 'model', { contextWindow: 64_000 });
+    await expect(pipeline.process(personId)).rejects.toThrow(firstFailure);
+    expect(responses).toHaveLength(expectedCalls);
+    if (expectedCalls === 2) {
+      expect(responses[1]).toContain('上次传输已结束');
+      expect(responses[1]?.split('ASSESSMENT_REQUEST=')[1]).toBe(responses[0]?.split('ASSESSMENT_REQUEST=')[1]);
+    }
+  });
+
+  it('无信号系统省略限制列表时本地补空列表，只发送一次综合并继续独立复核', async () => {
+    const { service, personId, built } = await fixture();
+    const candidate = candidateFor(built.request, built.evidencePackage);
+    const node = candidate.systems[0]!;
+    node.status = 'no_signal_in_scope';
+    node.limitations = [];
+    const { limitations: _limitations, ...sparse } = node;
+    let generationCalls = 0;
+    let reviewCalls = 0;
+    const result = await new MemberAssessmentPipeline(service.store, { runStructuredTurn: async input => {
+      if (input.resumeOnly) throw new Error('CODEX_REVIEW_REPARTITION_REQUIRED');
+      if (input.prompt.includes('ASSESSMENT_REQUEST=')) {
+        generationCalls++;
+        return { threadId: 'p02', turnId: 'one', output: { ...candidate, systems: [sparse, ...candidate.systems.slice(1)] } };
+      }
+      reviewCalls++;
+      return { threadId: 'p04', turnId: 'one', output: focusedOutputFor(input.prompt, candidate) };
+    } }, undefined, undefined, undefined, 'test-model', 'medium', '2026-09-22', true, undefined, 'model', { contextWindow: 64_000 }).process(personId);
+    expect(result.status).toBe('published');
+    expect(generationCalls).toBe(1);
+    expect(reviewCalls).toBeGreaterThan(0);
+    expect(service.store.listMemberAssessmentSnapshots(personId, true)[0]?.systems[0]?.limitations).toEqual([]);
+  });
+
+  it.each(['complete', 'all_missing', 'unknown_claim', 'foreign_system', 'outside_claim_scope'] as const)(
+    '综合草稿漏系统时只补有依据的缺项 (%s)', async kind => {
+    const { service, personId, built } = await fixture();
+    const candidate = candidateFor(built.request, built.evidencePackage);
+    const [missing, ...existing] = candidate.systems;
+    const { id } = missing!;
+    const draft = { ...candidate, systems: kind === 'all_missing' ? [] : existing };
+    const completionTargets = kind === 'all_missing' ? candidate.systems : [missing!];
+    if (kind === 'foreign_system') draft.systems = [...existing, { ...missing!, id: 'system:dermatological', systemId: 'dermatological' }];
+    if (kind === 'outside_claim_scope') draft.claims = candidate.claims.map(claim => ({ ...claim, systemIds: ['dermatological'] }));
+    const sends: string[] = [];
+    const reviewed: string[] = [];
+    const transport = createMemberAnalysisTransport(built.evidencePackage, built.analysisEvidenceCatalog);
+    const priorPrompt = buildP02Prompt(aliasMemberEvidenceReferences(built.request, transport.referenceIds), transport.packet);
+    const result = await new MemberAssessmentPipeline(service.store, { runStructuredTurn: async input => {
+      if (input.prompt.includes('ASSESSMENT_REQUEST=')) {
+        expect(input.prompt).toBe(priorPrompt);
+        expect(JSON.stringify(input.outputSchema)).toBe(JSON.stringify(z.toJSONSchema(memberAssessmentCandidateV3Schema, { target: 'draft-7' })));
+        sends.push('p02');
+        return { threadId: 'p02', turnId: 'draft', output: draft };
+      }
+      if (input.prompt.includes('assessment_system_completion')) {
+        sends.push('completion');
+        const request = JSON.parse(input.prompt.split('REPAIR_REQUEST=')[1]!);
+        expect(request.targets.map((target: { systemId: string }) => target.systemId))
+          .toEqual(completionTargets.map(target => target.systemId));
+        expect(input.allowWebSearch).toBe(false);
+        return { threadId: 'p03', turnId: 'missing-system', output: { systems: Object.fromEntries(completionTargets.map(target => {
+          const { id: _id, systemId: key, ...result } = target;
+          return [key, { ...result, ...(kind === 'unknown_claim' ? { claimIds: ['not-in-this-scope'] } : {}) }];
+        })) } };
+      }
+      sends.push('p04');
+      const request = JSON.parse(input.prompt.split('REVIEW_REQUEST=')[1]!.split('\n')[0]!);
+      reviewed.push(...request.targets);
+      return { threadId: 'p04', turnId: 'review', output: focusedOutputFor(input.prompt, candidate) };
+    } }, undefined, undefined, undefined, 'test-model', 'medium', '2026-09-22', true, undefined, 'model').process(personId);
+    const snapshot = service.store.listMemberAssessmentSnapshots(personId, true)[0];
+    if (kind === 'complete' || kind === 'all_missing') {
+      expect(result.status).toBe('published');
+      expect(sends.slice(0, 2)).toEqual(['p02', 'completion']);
+      expect(sends.filter(stage => stage === 'completion')).toHaveLength(1);
+      expect(reviewed).toContain(id);
+      expect(snapshot?.systems.find(system => system.id === id)).toEqual(missing);
+      expect(snapshot?.systems.filter(system => system.id !== id)).toEqual(existing);
+      expect(snapshot?.claims).toEqual(candidate.claims);
+      expect(snapshot?.actions).toEqual(candidate.actions);
+    } else {
+      expect(result).toMatchObject({ status: 'rejected', reason: 'system_scope_mismatch' });
+      expect(sends).toEqual(kind === 'unknown_claim' ? ['p02', 'completion'] : ['p02']);
+      expect(snapshot).toBeUndefined();
+    }
+    service.close();
+  });
+
+  it.each([false, true])('漏掉的系统可用本系统的已接纳事实补写，并进入 P04（越界编号=%s）', async wrongFact => {
+    const { service, personId, built } = await fixtureTwoSystems();
+    const candidate = candidateFor(built.request, built.evidencePackage);
+    const systemId = 'hepatobiliary';
+    const [fact] = built.evidencePackage.facts.filter(item => item.systemIds.includes(systemId));
+    const draft = { ...candidate, systems: candidate.systems.filter(item => item.systemId !== systemId),
+      claims: candidate.claims.map(item => ({ ...item, systemIds: item.systemIds.filter(id => id !== systemId) })),
+      actions: candidate.actions.map(item => ({ ...item, systemIds: item.systemIds.filter(id => id !== systemId) })) };
+    const reviewed: string[] = [];
+    const result = await new MemberAssessmentPipeline(service.store, { runStructuredTurn: async input => {
+      if (input.prompt.includes('ASSESSMENT_REQUEST=')) return { threadId: 'p02', turnId: 'draft', output: draft };
+      if (input.prompt.includes('assessment_system_completion')) {
+        const request = JSON.parse(input.prompt.split('REPAIR_REQUEST=')[1]!);
+        expect(request.targets).toHaveLength(1);
+        expect(request.targets[0]).toMatchObject({ systemId, claims: [], actions: [], facts: [{ id: 'f1',
+          name: fact!.originalName, value: fact!.rawValue, unit: fact!.unit, date: fact!.clinicalDate }] });
+        expect(input.prompt).not.toContain('LDL-C');
+        return { threadId: 'p03', turnId: 'scoped-facts', output: { systems: { [systemId]: {
+          status: 'insufficient', headline: '这份肝功能报告有一条记录', summary: '只有一次结果，暂不能判断变化。',
+          limitations: ['现有记录只有一次检查。'], findings: [{ title: '谷丙转氨酶', text: '报告显示谷丙转氨酶 42 U/L。',
+            rationale: '引用该报告的结果与单位。', materialUncertainty: '暂未看到可比记录。', factIds: [wrongFact ? 'f2' : 'f1'] }]
+        } } } };
+      }
+      const review = focusedOutputFor(input.prompt, candidate);
+      reviewed.push(...review.results.map(item => item.targetId));
+      return { threadId: 'p04', turnId: 'review', output: review };
+    } }, undefined, undefined, undefined, 'test-model', 'medium', '2026-09-22', true, undefined, 'model').process(personId);
+    if (wrongFact) {
+      expect(result).toMatchObject({ status: 'rejected', reason: 'system_scope_mismatch' });
+      expect(reviewed).toEqual([]);
+    } else {
+      expect(result.status).toBe('published');
+      const snapshot = service.store.listMemberAssessmentSnapshots(personId, true)[0]!;
+      const system = snapshot.systems.find(item => item.systemId === systemId)!;
+      expect(system.claimIds).toHaveLength(1);
+      const claim = snapshot.claims.find(item => item.id === system.claimIds[0]);
+      expect(claim?.evidenceIds).toEqual(fact!.evidenceIds);
+      expect(reviewed).toContain(system.id);
+      expect(reviewed).toContain(claim?.id);
+    }
+    service.close();
+  });
+
+  it.each(['current', 'wrong-reference', 'wrong-member'] as const)('一次限域重写缺失系统和悬空摘要引用 (%s)', async scenario => {
+    const { service, personId, built } = await fixtureTwoSystems();
+    const candidate = candidateFor(built.request, built.evidencePackage);
+    const [cardio, liver] = ['cardiovascular', 'hepatobiliary'] as const;
+    const draft = { ...candidate, ...(scenario === 'wrong-member' ? { personId: 'foreign-person' } : {}),
+      systems: candidate.systems.filter(node => node.systemId !== liver).map(node => node.systemId === cardio
+        ? { ...node, claimIds: ['missing-claim-1', 'missing-claim-2'] } : node),
+      claims: candidate.claims.map(node => ({ ...node, systemIds: node.systemIds.filter(id => id !== liver) })),
+      actions: candidate.actions.map(node => ({ ...node, systemIds: node.systemIds.filter(id => id !== liver) })) };
+    const sends: string[] = [];
+    const reviewed: string[] = [];
+    const result = await new MemberAssessmentPipeline(service.store, { runStructuredTurn: async input => {
+      if (input.prompt.includes('ASSESSMENT_REQUEST=')) {
+        sends.push('p02');
+        return { threadId: 'p02', turnId: 'draft', output: draft };
+      }
+      if (input.prompt.includes('assessment_system_completion')) {
+        sends.push('p03');
+        const plan = JSON.parse(input.prompt.split('REPAIR_REQUEST=')[1]!);
+        expect(plan.targets.map((target: {systemId: string}) => target.systemId)).toEqual([cardio, liver]);
+        expect(plan.targets[0]).toMatchObject({ replaceSummary: true, claims: [{ id: candidate.claims[0]!.id }],
+          actions: [{ id: candidate.actions[0]!.id }] });
+        expect(plan.targets[0]).not.toHaveProperty('facts');
+        expect(plan.targets[1]).toMatchObject({ facts: [{ id: 'f1', name: '谷丙转氨酶' }], claims: [], actions: [] });
+        expect(input.prompt).not.toContain('missing-claim-1');
+        expect(input.allowWebSearch).toBe(false);
+        const { id: _id, systemId: _systemId, ...summary } = candidate.systems.find(node => node.systemId === cardio)!;
+        return { threadId: 'p03', turnId: 'bounded', output: { systems: {
+          [cardio]: { ...summary, headline: '按血脂报告核对', claimIds: [scenario === 'wrong-reference' ? 'missing-claim-1' : summary.claimIds[0]] },
+          [liver]: { status: 'insufficient', headline: '只有一项肝功能记录', summary: '这次报告中有一项肝功能结果可读。', limitations: [],
+            findings: [{ title: '谷丙转氨酶', text: '报告显示谷丙转氨酶 42 U/L。', rationale: '引用原表。', materialUncertainty: null, factIds: ['f1'] }] }
+        } } };
+      }
+      sends.push('p04');
+      const review = focusedOutputFor(input.prompt, candidate);
+      reviewed.push(...review.results.map(item => item.targetId));
+      return { threadId: 'p04', turnId: 'review', output: review };
+    } }, undefined, undefined, undefined, 'test-model', 'medium', '2026-09-22', true, undefined, 'model').process(personId);
+    if (scenario === 'current') {
+      expect(result).toMatchObject({ status: 'published' });
+      expect(sends.filter(stage => stage === 'p03')).toHaveLength(1);
+      expect(reviewed).toEqual(expect.arrayContaining([`system:${cardio}`, `system:${liver}`, 'claim:system-completion:hepatobiliary:1']));
+      const snapshot = service.store.listMemberAssessmentSnapshots(personId, true)[0]!;
+      expect(snapshot.systems.find(node => node.systemId === cardio)?.headline).toBe('按血脂报告核对');
+      expect(snapshot.systems.filter(node => node.systemId !== cardio && node.systemId !== liver))
+        .toEqual(draft.systems.filter(node => node.systemId !== cardio));
+    } else {
+      expect(result).toMatchObject({ status: 'rejected' });
+      expect(sends).toEqual(scenario === 'wrong-member' ? ['p02'] : ['p02', 'p03']);
+      expect(service.store.listMemberAssessmentSnapshots(personId, true)).toEqual([]);
+    }
+    service.close();
+  });
+
+  it.each(['valid_draft_repair', 'invalid_claim_source', 'protected_plan'] as const)(
+    '草稿含失效叶子和系统引用时按实际依赖恢复 (%s)', async scenario => {
+      const { service, personId, built } = await fixture();
+      const candidate = candidateFor(built.request, built.evidencePackage);
+      const original = structuredClone(candidate);
+      const invalidSystem = candidate.systems[0]!;
+      invalidSystem.claimIds = ['missing-system-claim'];
+      const validClaim = candidate.claims[0]!;
+      const validAction = candidate.actions[0]!;
+      candidate.actions.push({ ...validAction, id: 'missing-action-premise', dedupeKey: 'unsupported-action-plan',
+        kind: scenario === 'protected_plan' ? 'documented_plan' : 'habit',
+        claimIds: ['missing-action-claim'], evidenceIds: [] });
+      candidate.questions = [
+        { id: 'question-partial', question: '这项检查以前做过吗？', whyItMatters: '有此前结果才能比较。',
+          relatedClaimIds: [validClaim.id, 'missing-question-claim'], evidenceIds: validClaim.evidenceIds },
+        { id: 'question-unbound', question: '目前是否还能确认这个结果？', whyItMatters: '需要对应的检查结果。',
+          relatedClaimIds: ['another-missing-claim'], evidenceIds: [] }
+      ];
+      if (scenario === 'invalid_claim_source') validClaim.evidenceIds = ['foreign-evidence'];
+      const sends: string[] = [];
+      const reviewed: string[] = [];
+      const result = await new MemberAssessmentPipeline(service.store, { runStructuredTurn: async input => {
+        if (input.prompt.includes('ASSESSMENT_REQUEST=')) {
+          sends.push('p02');
+          return { threadId: 'p02', turnId: 'draft', output: candidate };
+        }
+        if (input.prompt.includes('assessment_system_completion')) {
+          sends.push('p03');
+          const request = JSON.parse(input.prompt.split('REPAIR_REQUEST=')[1]!);
+          expect(input.allowWebSearch).toBe(false);
+          expect(request.targets.map((target: { systemId: string }) => target.systemId)).toEqual([invalidSystem.systemId]);
+          expect(request.targets[0].claims.map((claim: { id: string }) => claim.id)).toEqual([validClaim.id]);
+          expect(request.targets[0].actions.map((action: { id: string }) => action.id)).toEqual([validAction.id]);
+          const { id: _id, systemId, ...summary } = original.systems[0]!;
+          return { threadId: 'p03', turnId: 'bound', output: { systems: { [systemId]: summary } } };
+        }
+        sends.push('p04');
+        const review = focusedOutputFor(input.prompt, original);
+        reviewed.push(...review.results.map(({ targetId }) => targetId));
+        return { threadId: 'p04', turnId: 'review', output: review };
+      } }, undefined, undefined, undefined, 'test-model', 'medium', '2026-09-22', true, undefined, 'model').process(personId);
+      const published = service.store.listMemberAssessmentSnapshots(personId, true)[0];
+      if (scenario === 'valid_draft_repair') {
+        expect(result.status).toBe('published');
+        expect(sends.slice(0, 2)).toEqual(['p02', 'p03']);
+        expect(reviewed).toEqual(expect.arrayContaining([invalidSystem.id, validClaim.id, validAction.id, 'question-partial']));
+        expect(reviewed).not.toContain('missing-action-premise');
+        expect(reviewed).not.toContain('question-unbound');
+        expect(published?.questions).toEqual([{ ...candidate.questions[0], relatedClaimIds: [validClaim.id] }]);
+        expect(published?.actions.map(({ id }) => id)).toEqual([validAction.id]);
+        expect(candidate.questions[0]?.relatedClaimIds).toEqual([validClaim.id, 'missing-question-claim']);
+      } else {
+        expect(result.status).toBe('rejected');
+        expect(sends).toEqual(['p02']);
+        expect(published).toBeUndefined();
+      }
+      service.close();
+    });
+
+  it('欠缺系统没有对应资料时显示资料不足，有本人自述时按出处限域补写', async () => {
+    const { service, built } = await fixture();
+    const systemId = 'neurological' as const;
+    const request = { ...built.request, requestedSystemIds: [...built.request.requestedSystemIds, systemId] };
+    const draft = { ...candidateFor(built.request, built.evidencePackage), requestedSystemIds: request.requestedSystemIds };
+    const empty = prepareAssessmentSystemCompletion(draft, request, built.evidencePackage);
+    expect(empty?.turn).toBeNull();
+    expect(empty?.base.systems.at(-1)).toMatchObject({ systemId, status: 'insufficient', claimIds: [], actionIds: [] });
+    const context = { ...built.evidencePackage, evidenceCatalog: [...built.evidencePackage.evidenceCatalog, {
+      id: 'note-evidence', kind: 'user_note' as const, quote: '合成个人自述', locator: '2026-09-21', label: '本人补充',
+      observationId: null, eventId: null, documentId: null, sourceSpanId: null, knowledgeId: null
+    }], personalContext: [{ id: 'note-id', kind: 'history' as const,
+      text: '合成个人自述', effectiveDate: '2026-09-21', recordedAt: '2026-09-21T00:00:00Z', systemIds: [systemId],
+      evidenceId: 'note-evidence', sourceKind: 'user_reported' as const }] };
+    const scoped = prepareAssessmentSystemCompletion(draft, request, context);
+    expect(scoped?.turn?.prompt).toContain('合成个人自述');
+    expect(scoped?.localIds).toEqual([]);
+    expect(scoped?.base.systems).toEqual(draft.systems);
+    const unbound = { ...context, personalContext: context.personalContext.map(item => ({ ...item, evidenceId: 'foreign-evidence' })) };
+    expect(prepareAssessmentSystemCompletion(draft, request, unbound)).toBeUndefined();
+    const conflicting = { ...context, personalContext: context.personalContext.map(item => ({ ...item, text: '换过字的自述' })) };
+    expect(prepareAssessmentSystemCompletion(draft, request, conflicting)).toBeUndefined();
+    service.close();
+  });
+
+  it('系统补写仅重读超出引用上限的发现，同一回执的既有发现和系统继续使用', async () => {
+    const { built } = await fixture();
+    const systemId = 'hematology_immune' as const;
+    const otherSystem = 'sensory_oral' as const;
+    const request = { ...built.request, requestedSystemIds: [...built.request.requestedSystemIds, systemId, otherSystem] };
+    const draft = { ...candidateFor(built.request, built.evidencePackage), requestedSystemIds: request.requestedSystemIds };
+    const [example] = built.evidencePackage.facts;
+    const catalog = built.evidencePackage.evidenceCatalog.find(ref => ref.id === example!.evidenceIds[0])!;
+    const rows = Array.from({ length: 18 }, (_, index) => {
+      const observationId = `test-observation-${index}`;
+      const id = `test-evidence-${index}`;
+      const owner = index < 17 ? systemId : otherSystem;
+      return { evidence: { ...catalog, id, observationId },
+        fact: { ...example!, observationId, evidenceIds: [id], systemIds: [owner] } };
+    });
+    const evidence = { ...built.evidencePackage, facts: [...built.evidencePackage.facts, ...rows.map(item => item.fact)],
+      evidenceCatalog: [...built.evidencePackage.evidenceCatalog, ...rows.map(item => item.evidence)] };
+    const completion = prepareAssessmentSystemCompletion(draft, request, evidence);
+    if (!completion?.turn) throw new Error('合成系统补写请求未生成');
+    const first = { title: '需收窄的发现', text: '合成测试陈述。', rationale: '原报告给出的数值。',
+      materialUncertainty: '缺少早期资料。', factIds: Array.from({ length: 17 }, (_, index) => `f${index + 1}`) };
+    const other = { ...first, title: '已有合格的发现', factIds: ['f2'] };
+    const overview = { status: 'monitor', headline: '原概述', summary: '原总结', limitations: ['一份资料'] };
+    const response = { systems: {
+      [systemId]: { ...overview, findings: [first, other] },
+      [otherSystem]: { ...overview, headline: '原科目', findings: [{ ...other, factIds: ['f1'] }] }
+    } };
+    expect(completion.turn?.prompt).toContain('assessment_system_completion');
+    expect(completion.append(response)).toBeUndefined();
+    const repair = completion.prepareFindingRecovery(response)!;
+    expect(repair.claimIds).toEqual([`claim:system-completion:${systemId}:1`]);
+    const target = JSON.parse(repair.turn.prompt.split('REPAIR_REQUEST=')[1]!).targets;
+    expect(target).toEqual([expect.objectContaining({ key: 'finding_1', systemId, index: 0, previousFinding: first })]);
+    expect(target[0].facts.map((item: { id: string }) => item.id)).toEqual(first.factIds);
+    expect(repair.turn.prompt).not.toContain(otherSystem);
+    expect(repair.append({ findings: { finding_1: first } })).toBeUndefined();
+    expect(repair.append({ findings: { finding_1: { ...first, factIds: ['f999'] } } })).toBeUndefined();
+    expect(repair.append({ findings: { finding_1: { ...first, factIds: ['f1'] }, finding_2: other } })).toBeUndefined();
+    const corrected = { ...first, text: '只使用第一条检查结果。', factIds: ['f1'] };
+    const merged = repair.append({ findings: { finding_1: corrected } });
+    expect(merged).toEqual(completion.append({ systems: { ...response.systems,
+      [systemId]: { ...response.systems[systemId], findings: [corrected, other] } } }));
+    expect(merged?.claims.slice(-3).map(claim => claim.evidenceIds))
+      .toEqual([rows[0]!.fact.evidenceIds, rows[1]!.fact.evidenceIds, rows[17]!.fact.evidenceIds]);
+
+    for (const factIds of [['f999', ...first.factIds], ['f1', ...first.factIds]]) {
+      expect(completion.prepareFindingRecovery({ systems: { ...response.systems,
+        [systemId]: { ...response.systems[systemId], findings: [{ ...first, factIds }] } } })).toBeUndefined();
+    }
+    expect(completion.prepareFindingRecovery({ systems: { ...response.systems, unknown: response.systems[otherSystem] } })).toBeUndefined();
+  });
+
+  it('API 首次草稿只有无依据比较占位时，重试失败后保留该草稿的有据内容并执行 P04', async () => {
+    const { service, personId, built } = await fixture();
+    const candidate = candidateFor(built.request, built.evidencePackage);
+    const draft = structuredClone(candidate);
+    draft.claims[0]!.changeAssessment = { ...firstRecordChange([]), direction: 'uncertain', basis: 'insufficient' };
+    const { changeAssessment: _absentComparison, ...rest } = draft.claims[0]!;
+    const reviewed = { ...draft, claims: [rest, ...draft.claims.slice(1)] };
+    let p02Calls = 0;
+    let p04Calls = 0;
+    const result = await new MemberAssessmentPipeline(service.store, { runStructuredTurn: async input => {
+      if (input.resumeOnly) throw new Error('CODEX_REVIEW_REPARTITION_REQUIRED');
+      if (input.prompt.includes('ASSESSMENT_REQUEST=')) {
+        ++p02Calls;
+        const output = p02Calls === 1 ? draft : { ...draft, actions: [{ ...draft.actions[0], lifestyleBasis: 'made_up' }] };
+        return { threadId: 'p02', turnId: `draft-${p02Calls}`, output };
+      }
+      ++p04Calls;
+      return { threadId: 'p04', turnId: 'review', output: focusedOutputFor(input.prompt, reviewed) };
+    } }, undefined, undefined, undefined, 'test-model', 'medium', '2026-09-22', true, undefined, 'model', { contextWindow: 64_000 }).process(personId);
+    expect(result.status).toBe('published');
+    expect(p02Calls).toBe(2);
+    expect(p04Calls).toBeGreaterThan(0);
+    const snapshot = service.store.listMemberAssessmentSnapshots(personId, true)[0]!;
+    expect(snapshot.claims.find(claim => claim.id === rest.id)).toMatchObject({ text: rest.text, evidenceIds: rest.evidenceIds });
+    expect(snapshot.claims.find(claim => claim.id === rest.id)?.changeAssessment).toBeUndefined();
+    expect(draft.claims[0]?.changeAssessment).toMatchObject({ currentEvidenceIds: [] });
+  });
+
   it('model 复核包含家庭安全规则，且复核替换若混入处方指令会被硬安全底线局部隔离而不阻断整份发布', async () => {
     const { service, personId, built } = await fixture();
     const candidate = candidateFor(built.request, built.evidencePackage);
+    candidate.overview.actionIds = [];
+    candidate.systems.forEach(system => { system.actionIds = []; });
     const result = await new MemberAssessmentPipeline(service.store, { runStructuredTurn: async input => {
       if (input.prompt.includes('ASSESSMENT_REQUEST=')) return { threadId: 'p02', turnId: 'one', output: candidate };
       expect(input.prompt).toContain('不新增个体处方、药物启停或加减量指令');
@@ -1886,7 +2679,7 @@ describe('局部隔离后的系统关注状态复核', () => {
 /** 按本次P04真实目标生成完整合成回执；依赖闭包扩展时不能遗漏目标。 */
 function focusedOutputFor(prompt: string, candidate: MemberAssessmentCandidateV3,
   replacementIds: readonly string[] = [], heldIds: readonly string[] = []): ClinicalFocusedReviewV1 {
-  const request = JSON.parse(prompt.split('REVIEW_REQUEST=')[1]!.split('\nSOURCE_CONTEXT=')[0]!) as {
+  const request = JSON.parse(prompt.split('REVIEW_REQUEST=')[1]!.split('\n')[0]!) as {
     personId: string; inputSignature: string; targets: string[]
   };
   return { schemaVersion: 1, personId: request.personId, inputSignature: request.inputSignature,
@@ -2080,6 +2873,9 @@ describe('MemberAssessmentPipeline', () => {
       historicalObservationIds: originalFacts.map((fact) => fact.id), accountFingerprint, version: 1, assessmentOnly: true });
     const jobId = service.store.createWaitingAuthBatch({ cutoff: '2026-09-22T00:00:00Z', initialStatus: 'queued', consentId,
       groups: [{ personId, documentIds: [documentId], inputSignature: 'synthetic-official-body', stage: 'analyze' }] }).jobIds[0]!;
+    candidate.inputSignature = buildMemberAssessmentInput(service.store, personId, {
+      modelId: 'test-model', reasoningEffort: 'medium', analysisReferenceDate: '2026-09-22',
+      webSearchAllowed: true, refreshRequestId: jobId }).request.inputSignature;
     service.store.claimNextQueuedJob('synthetic-runner', accountFingerprint);
     const attemptId = service.store.startJobAttempt(jobId, 'synthetic-runtime', 'test-model', 'medium');
     const guard = { jobId, attemptId, consentId, accountFingerprint };
@@ -2123,6 +2919,9 @@ describe('MemberAssessmentPipeline', () => {
       historicalObservationIds: originalFacts.map(fact => fact.id), accountFingerprint, version: 1, assessmentOnly: true });
     const jobId = service.store.createWaitingAuthBatch({ cutoff: '2026-09-22T00:00:00Z', initialStatus: 'queued', consentId,
       groups: [{ personId, documentIds: [documentId], inputSignature: 'synthetic-source-preparation', stage: 'analyze' }] }).jobIds[0]!;
+    candidate.inputSignature = buildMemberAssessmentInput(service.store, personId, {
+      modelId: 'test-model', reasoningEffort: 'medium', analysisReferenceDate: '2026-09-22',
+      webSearchAllowed: true, refreshRequestId: jobId }).request.inputSignature;
     service.store.claimNextQueuedJob('synthetic-runner', accountFingerprint);
     const attemptId = service.store.startJobAttempt(jobId, 'synthetic-runtime', 'test-model', 'medium');
     const stages: string[] = [];
@@ -2163,6 +2962,9 @@ describe('MemberAssessmentPipeline', () => {
       accountFingerprint, version: 1, assessmentOnly: true });
     const jobId = service.store.createWaitingAuthBatch({ cutoff: '2026-09-22T00:00:00Z', initialStatus: 'queued', consentId,
       groups: [{ personId, documentIds: [documentId], inputSignature: 'synthetic-diagnostic', stage: 'analyze' }] }).jobIds[0]!;
+    candidate.inputSignature = buildMemberAssessmentInput(service.store, personId, {
+      modelId: 'test-model', reasoningEffort: 'medium', analysisReferenceDate: '2026-09-22',
+      webSearchAllowed: true, refreshRequestId: jobId }).request.inputSignature;
     service.store.claimNextQueuedJob('synthetic-runner', accountFingerprint);
     const attemptId = service.store.startJobAttempt(jobId, 'synthetic-runtime', 'test-model', 'medium');
     const guard = { jobId, attemptId, consentId, accountFingerprint };
@@ -2196,6 +2998,9 @@ describe('MemberAssessmentPipeline', () => {
       historicalObservationIds: originalFacts.map((fact) => fact.id), accountFingerprint, version: 1, assessmentOnly: true });
     const jobId = service.store.createWaitingAuthBatch({ cutoff: '2026-09-22T00:00:00Z', initialStatus: 'queued', consentId,
       groups: [{ personId, documentIds: [documentId], inputSignature: 'synthetic-assessment-resume', stage: 'analyze' }] }).jobIds[0]!;
+    candidate.inputSignature = buildMemberAssessmentInput(service.store, personId, {
+      modelId: 'test-model', reasoningEffort: 'medium', analysisReferenceDate: '2026-09-22',
+      webSearchAllowed: true, refreshRequestId: jobId }).request.inputSignature;
     service.store.claimNextQueuedJob('synthetic-runner', accountFingerprint);
     const attemptId = service.store.startJobAttempt(jobId, 'synthetic-runtime', 'test-model', 'medium');
     const guard = { jobId, attemptId, consentId, accountFingerprint };
@@ -2239,6 +3044,9 @@ describe('MemberAssessmentPipeline', () => {
       historicalObservationIds: facts.map((fact) => fact.id), accountFingerprint, version: 1, assessmentOnly: true });
     const jobId = service.store.createWaitingAuthBatch({ cutoff: '2026-09-22T00:00:00Z', initialStatus: 'queued', consentId,
       groups: [{ personId, documentIds: [documentId], inputSignature: 'synthetic-coverage-resume', stage: 'analyze' }] }).jobIds[0]!;
+    candidate.inputSignature = buildMemberAssessmentInput(service.store, personId, {
+      modelId: 'test-model', reasoningEffort: 'medium', analysisReferenceDate: '2026-09-22',
+      webSearchAllowed: true, refreshRequestId: jobId }).request.inputSignature;
     service.store.claimNextQueuedJob('synthetic-runner', accountFingerprint);
     const guard = { jobId, consentId, accountFingerprint,
       attemptId: service.store.startJobAttempt(jobId, 'synthetic-runtime', 'test-model', 'medium') };
@@ -3121,6 +3929,69 @@ describe('MemberAssessmentPipeline', () => {
     expect(children?.flatMap((item) => item.primaryObservationIds)).toEqual(
       expect.arrayContaining(source.facts.map((fact) => fact.observationId))
     );
+    service.close();
+  });
+
+  it.each([false, true])('空系统总览仍由原事实生成，且能续接旧请求（有旧回执=%s）', async legacyReceipt => {
+    const { service, personId } = await fixtureUnclassified();
+    const day = '2026-09-22';
+    const documentId = service.store.listAcceptedObservations(personId)[0]!.documentId;
+    const modelId = 'test-model';
+    const reasoningEffort = 'medium';
+    const accountFingerprint = 'synthetic-unclassified-checkpoint-account';
+    const consentId = service.store.createManualProcessingConsent({ documentIds: [documentId], personIds: [personId],
+      historicalObservationIds: service.store.listAcceptedObservations(personId).map((fact) => fact.id),
+      accountFingerprint, version: 1, assessmentOnly: true });
+    const jobId = service.store.createWaitingAuthBatch({ cutoff: day + 'T00:00:00Z', initialStatus: 'queued', consentId,
+      groups: [{ personId, documentIds: [documentId], inputSignature: 'synthetic-unclassified-scope', stage: 'analyze' }] }).jobIds[0]!;
+    service.store.claimNextQueuedJob('synthetic-runner', accountFingerprint);
+    const guard = { jobId, consentId, accountFingerprint,
+      attemptId: service.store.startJobAttempt(jobId, 'synthetic-runtime', modelId, reasoningEffort) };
+    const built = buildMemberAssessmentInput(service.store, personId, { modelId, reasoningEffort,
+      analysisReferenceDate: day, webSearchAllowed: false, refreshRequestId: jobId });
+    expect(built.request.requestedSystemIds).toEqual([]);
+    const original = candidateFor(built.request, built.evidencePackage);
+    const candidate: MemberAssessmentCandidateV3 = { ...original, actions: [],
+      overview: { ...original.overview, headline: '报告记录了一项检查结果', summary: '原报告给出“记录甲”。', actionIds: [] },
+      claims: [{ ...original.claims[0]!, topicKey: 'unclassified', kind: 'source_fact',
+        text: '检查报告记录“记录甲”。', knowledgeBasis: 'not_applicable' }] };
+    const oldSchema = z.toJSONSchema(memberAssessmentCandidateV3Schema, { target: 'draft-7' });
+    if (legacyReceipt) {
+      const transport = createMemberAnalysisTransport(built.evidencePackage, built.analysisEvidenceCatalog);
+      const input = { prompt: buildP02Prompt(aliasMemberEvidenceReferences(built.request, transport.referenceIds), transport.packet),
+        outputSchema: oldSchema, allowWebSearch: false };
+      const signature = stableHash({ version: 1, stage: 'member_assessment', inputSignature: built.request.inputSignature,
+        consentId, jobId, modelId, reasoningEffort, promptVersion: MEMBER_ASSESSMENT_PROMPT_VERSION,
+        rulesVersion: MEMBER_ASSESSMENT_RULES_VERSION, input });
+      const response = { threadId: 'synth-original-blank-scope', turnId: 'synth-original-turn', output: candidate };
+      service.store.saveAssessmentTurnCheckpoint({ guard, documentId, signature, output: { version: 1, signature, attempts: 1,
+        phase: 'response_saved', response, responseHash: stableHash(response) } });
+    }
+    let p02Calls = 0;
+    let p04Calls = 0;
+    const result = await new MemberAssessmentPipeline(service.store, { runStructuredTurn: async input => {
+      if (input.prompt.includes('ASSESSMENT_REQUEST=')) {
+        p02Calls++;
+        const scope = { properties: {
+          systems: { maxItems: 0 }, requestedSystemIds: { maxItems: 0 },
+          claims: { items: { properties: { systemIds: { maxItems: 0 } } } },
+          actions: { items: { properties: { systemIds: { maxItems: 0 } } } }
+        } };
+        expect(input.outputSchema).toMatchObject(scope);
+        expect(prepareDirectApiRequest('openai_compatible', input).outputSchema).toMatchObject(scope);
+        expect(toCodexOutputSchema(input.outputSchema)).toMatchObject(scope);
+        expect(sanitizeGeminiResponseSchema(input.outputSchema)).toMatchObject(scope);
+        expect(input.allowWebSearch).toBe(false);
+        return { threadId: 'synthetic-p02', turnId: 'synthetic-current', output: candidate };
+      }
+      p04Calls++;
+      return { threadId: 'synthetic-p04', turnId: 'synthetic-reviewed', output: focusedOutputFor(input.prompt, candidate) };
+    } }, undefined, guard, documentId, modelId, reasoningEffort, day, false, undefined, 'model').process(personId);
+    expect(result.status).toBe('published');
+    expect(p02Calls).toBe(legacyReceipt ? 0 : 1);
+    expect(p04Calls).toBeGreaterThan(0);
+    expect(service.getMemberAssessment(personId)).toMatchObject({ systems: [], requestedSystemIds: [],
+      overview: candidate.overview, claims: candidate.claims });
     service.close();
   });
 
@@ -4394,7 +5265,7 @@ describe('MemberAssessmentPipeline', () => {
         output: focusedOutputFor(input.prompt, candidate, [], []) };
       return { threadId: 'synthetic', turnId: String(calls), output: assessmentOutputFor(input.prompt, candidate) };
     } }, undefined, undefined, undefined, 'test-model', 'medium', '2026-09-22').process(personId);
-    expect(result, JSON.stringify(result)).toMatchObject({ status: 'published' });
+    expect(result.status).toBe('published');
     expect(calls).toBeLessThanOrEqual(3);
     const snapshot = service.store.listMemberAssessmentSnapshots(personId, true)[0]!;
     expect(snapshot.claims).toEqual(candidate.claims);
@@ -6144,7 +7015,7 @@ describe('原安排遗漏的真实生成、复核及发布对账路径', () => {
       expect(result).toMatchObject({ status: 'rejected', reason: 'source_instruction_completion_scope_invalid' });
       expect(published.id).toBe(previous.id); expect(reviews).toBe(0);
     } else {
-      expect(result, JSON.stringify(result)).toMatchObject({ status: 'published' }); expect(reviews).toBe(1);
+      expect(result.status).toBe('published'); expect(reviews).toBe(1);
       expect(published.sourceInstructionCoverage?.results).toEqual([{ observationId: fact.observationId,
         actionId: addition.id, outcome: verdict === 'pass' ? 'represented' : 'held',
         reason: verdict === 'pass' ? null : expect.any(String) }]);
@@ -6162,5 +7033,258 @@ describe('原安排遗漏的真实生成、复核及发布对账路径', () => {
         .toThrow('MEMBER_ASSESSMENT_SOURCE_INSTRUCTION_COVERAGE_INVALID');
       expect(service.store.listMemberAssessmentSnapshots(personId, true)[0]!.id).toBe(published.id);
     }
+  });
+});
+
+describe('模型复核不允许问题正文继续发布', () => {
+  async function savePrevious(service: PersonalWorkspaceService, personId: string) {
+    const built = buildMemberAssessmentInput(service.store, personId, { modelId: 'previous-model', reasoningEffort: 'medium',
+      analysisReferenceDate: '2026-09-22', webSearchAllowed: false });
+    const candidate = candidateFor(built.request, built.evidencePackage);
+    const result = await new MemberAssessmentPipeline(service.store, { runStructuredTurn: async input => ({
+      threadId: 'previous', turnId: input.prompt.includes('ASSESSMENT_REQUEST=') ? 'p02' : 'p04',
+      output: input.prompt.includes('ASSESSMENT_REQUEST=') ? candidate : focusedOutputFor(input.prompt, candidate)
+    }) }, undefined, undefined, undefined, 'previous-model', 'medium', '2026-09-22', false, undefined, 'model').process(personId);
+    expect(result.status).toBe('published');
+    return service.store.listMemberAssessmentSnapshots(personId, true)[0]!;
+  }
+
+  it.each(['overview', 'system'])('Antigravity 明确暂缓 %s 时保留旧综合，不发布错误摘要', async kind => {
+    const { service, personId } = await fixture();
+    const previous = await savePrevious(service, personId);
+    const model = 'gemini-3.8-flash';
+    const built = buildMemberAssessmentInput(service.store, personId, { modelId: model, reasoningEffort: 'high',
+      analysisReferenceDate: '2026-09-22', webSearchAllowed: false });
+    const candidate = candidateFor(built.request, built.evidencePackage);
+    const target = kind === 'overview' ? candidate.overview : candidate.systems[0]!;
+    target.summary = 'LDL-C 已恢复正常，无需继续关注。';
+    const result = await new MemberAssessmentPipeline(service.store, { runStructuredTurn: async input => {
+      if (input.prompt.includes('ASSESSMENT_REQUEST=')) return { threadId: 'r1-p02', turnId: 'one', output: candidate };
+      const review = focusedOutputFor(input.prompt, candidate, [], [target.id]);
+      return { threadId: 'r1-p04', turnId: 'one', output: review };
+    } }, undefined, undefined, undefined, model, 'high', '2026-09-22', false, undefined, 'model').process(personId);
+    expect(result).toMatchObject({ status: 'rejected', reason: 'model_review_result_incomplete' });
+    expect(service.store.listMemberAssessmentSnapshots(personId, true)).toEqual([previous]);
+  });
+
+  it('只补核明确暂缓的摘要，使用同轮已确认的只读前提后发布', async () => {
+    const { service, personId } = await fixture();
+    const model = 'test-model';
+    const built = buildMemberAssessmentInput(service.store, personId, { modelId: model, reasoningEffort: 'medium',
+      analysisReferenceDate: '2026-09-22', webSearchAllowed: false });
+    const candidate = candidateFor(built.request, built.evidencePackage);
+    candidate.overview.summary = '合成数据错误摘要。';
+    const patched = structuredClone(candidate);
+    patched.overview.summary = '本次报告有一项血脂记录，随访安排见原报告。';
+    const recovered: string[][] = [];
+    const result = await new MemberAssessmentPipeline(service.store, { runStructuredTurn: async input => {
+      if (input.prompt.includes('ASSESSMENT_REQUEST=')) return { threadId: 'p02', turnId: 'one', output: candidate };
+      const request = JSON.parse(input.prompt.split('REVIEW_REQUEST=')[1]!.split('\n')[0]!);
+      if (request.heldReviewRecovery) {
+        recovered.push(request.targets);
+        return { threadId: 'recovery', turnId: 'one', output: focusedOutputFor(input.prompt, patched, ['overview']) };
+      }
+      return { threadId: 'p04', turnId: 'one', output: focusedOutputFor(input.prompt, candidate, [], ['overview']) };
+    } }, undefined, undefined, undefined, model, 'medium', '2026-09-22', false, undefined, 'model').process(personId);
+    expect(recovered).toEqual([['overview']]);
+    expect(result.status).toBe('published');
+    expect(service.store.listMemberAssessmentSnapshots(personId, true)[0]?.overview.summary).toBe(patched.overview.summary);
+  });
+
+  it.each([
+    { scenario: '应用过程误判通过', clinicalIssue: false, recovers: true, status: 'published' },
+    { scenario: '补核后仍有应用过程', clinicalIssue: false, recovers: false, status: 'rejected' },
+    { scenario: '同一摘要还有新增用药指令', clinicalIssue: true, recovers: false, status: 'rejected' }
+  ])('只对展示问题补核一次并重新检查发布条件：$scenario', async ({ clinicalIssue, recovers, status }) => {
+    const { service, personId } = await fixture();
+    const model = 'test-model';
+    const built = buildMemberAssessmentInput(service.store, personId, { modelId: model, reasoningEffort: 'medium',
+      analysisReferenceDate: '2026-09-22', webSearchAllowed: false });
+    const candidate = candidateFor(built.request, built.evidencePackage);
+    candidate.overview.limitations = ['独立复核尚未完成。'];
+    if (clinicalIssue) candidate.overview.limitations.push('建议服用阿托伐他汀20mg。');
+    const patched = structuredClone(candidate);
+    if (recovers) patched.overview.limitations = ['目前只有这一次血脂检查记录。'];
+    else patched.overview.limitations = ['P03 尚未完成。'];
+    const recovered: string[][] = [];
+    const result = await new MemberAssessmentPipeline(service.store, { runStructuredTurn: async input => {
+      if (input.prompt.includes('ASSESSMENT_REQUEST=')) return { threadId: 'p02', turnId: 'one', output: candidate };
+      const request = JSON.parse(input.prompt.split('REVIEW_REQUEST=')[1]!.split('\n')[0]!);
+      if (request.heldReviewRecovery) {
+        recovered.push(request.targets);
+        expect(request.heldReviewRecovery.previousHolds).toEqual([{ targetId: 'overview', reason: expect.stringContaining('应用处理过程') }]);
+        return { threadId: 'recovery', turnId: 'one', output: focusedOutputFor(input.prompt, patched, ['overview']) };
+      }
+      return { threadId: 'p04', turnId: 'one', output: focusedOutputFor(input.prompt, candidate) };
+    } }, undefined, undefined, undefined, model, 'medium', '2026-09-22', false, undefined, 'model').process(personId);
+    expect(recovered).toEqual(clinicalIssue ? [] : [['overview']]);
+    expect(result.status).toBe(status);
+    const snapshots = service.store.listMemberAssessmentSnapshots(personId, true);
+    expect(snapshots).toHaveLength(recovers ? 1 : 0);
+    if (recovers) expect(snapshots[0]?.overview.limitations).toEqual(patched.overview.limitations);
+    service.close();
+  });
+
+  it.each(['test-model', 'gemini-3.8-flash'])('%s 暂缓前提后，不把原句留在摘要和建议中发布', async model => {
+    const { service, personId } = await fixture();
+    const previous = await savePrevious(service, personId);
+    const built = buildMemberAssessmentInput(service.store, personId, { modelId: model, reasoningEffort: 'medium',
+      analysisReferenceDate: '2026-09-22', webSearchAllowed: true });
+    const candidate = candidateFor(built.request, built.evidencePackage);
+    candidate.claims[0]!.text = 'LDL-C 已恢复正常。';
+    candidate.overview.summary = 'LDL-C 已恢复正常，无需继续关注。';
+    candidate.actions[0]!.why = 'LDL-C 已恢复正常，因此无需继续关注。';
+    const result = await new MemberAssessmentPipeline(service.store, { runStructuredTurn: async input => {
+      if (input.prompt.includes('ASSESSMENT_REQUEST=')) return { threadId: 'r2-p02', turnId: 'one', output: candidate };
+      return { threadId: 'r2-p04', turnId: 'one', output: focusedOutputFor(input.prompt, candidate, [], ['claim-ldl']) };
+    } }, undefined, undefined, undefined, model, 'medium', '2026-09-22', true, undefined, 'model').process(personId);
+    expect(result).toMatchObject({ status: 'rejected', reason: 'model_review_result_incomplete' });
+    expect(service.store.listMemberAssessmentSnapshots(personId, true)).toEqual([previous]);
+  });
+
+  it('个别无依据叶子在恢复轮诚实维持 hold 时，安全剪枝坏叶子并保住其余合规综合顺利发布', async () => {
+    const { service, personId } = await fixture();
+    const model = 'test-model';
+    const built = buildMemberAssessmentInput(service.store, personId, {
+      modelId: model, reasoningEffort: 'medium', analysisReferenceDate: '2026-09-22', webSearchAllowed: false
+    });
+    const candidate = candidateFor(built.request, built.evidencePackage);
+    candidate.claims.push({
+      ...candidate.claims[0]!,
+      id: 'claim-unproven-leaf',
+      topicKey: 'speculative-leaf',
+      text: '缺乏证据支持的局部过度推断。'
+    });
+    candidate.overview.claimIds = ['claim-ldl', 'claim-unproven-leaf'];
+    candidate.systems[0]!.claimIds = ['claim-ldl', 'claim-unproven-leaf'];
+
+    const patched = structuredClone(candidate);
+    patched.overview.summary = '本次报告记录 LDL-C 4.2 mmol/L 高于参考上限，建议结合复诊核对。';
+    patched.overview.claimIds = ['claim-ldl'];
+    patched.systems[0]!.summary = 'LDL-C 超出参考上限，需结合既往情况评估。';
+    patched.systems[0]!.claimIds = ['claim-ldl'];
+
+    const result = await new MemberAssessmentPipeline(service.store, {
+      runStructuredTurn: async input => {
+        if (input.prompt.includes('ASSESSMENT_REQUEST=')) return { threadId: 'leaf-p02', turnId: 'one', output: candidate };
+        const request = JSON.parse(input.prompt.split('REVIEW_REQUEST=')[1]!.split('\n')[0]!);
+        if (request.heldReviewRecovery) {
+          // 恢复轮诚实维持坏叶子 hold，并 replace 收窄 overview 与 system
+          const out = focusedOutputFor(
+            input.prompt,
+            patched,
+            ['overview', patched.systems[0]!.id],
+            ['claim-unproven-leaf']
+          );
+          return { threadId: 'leaf-recovery', turnId: 'one', output: out };
+        }
+        return { threadId: 'leaf-p04', turnId: 'one', output: focusedOutputFor(input.prompt, candidate, [], ['claim-unproven-leaf']) };
+      }
+    }, undefined, undefined, undefined, model, 'medium', '2026-09-22', false, undefined, 'model').process(personId);
+
+    expect(result.status).toBe('published');
+    const published = service.store.listMemberAssessmentSnapshots(personId, true)[0]!;
+    expect(published.claims.map(c => c.id)).toEqual(['claim-ldl']);
+    expect(published.heldTargetIds).toContain('claim-unproven-leaf');
+    expect(published.overview.claimIds).toEqual(['claim-ldl']);
+  });
+});
+
+describe('综合缓存的日期、联网设置与更新意图', () => {
+  it.each([
+    { date: '2026-11-08', web: true, explicit: false, expected: 'published' },
+    { date: '2026-09-22', web: false, explicit: false, expected: 'published' },
+    { date: '2026-09-22', web: true, explicit: true, expected: 'published' },
+    { date: '2026-09-22', web: true, explicit: false, expected: 'skipped' }
+  ])('日期=$date 联网=$web 主动更新=$explicit → $expected', async ({ date, web, explicit, expected }) => {
+    const { service, personId, documentId, built } = await fixture();
+    let candidate = candidateFor(built.request, built.evidencePackage);
+    let calls = 0;
+    const runtime = { runStructuredTurn: async (input: { prompt: string }) => {
+      calls += 1;
+      if (input.prompt.includes('ASSESSMENT_REQUEST=')) return { threadId: `cache-p02-${calls}`, turnId: 'one', output: candidate };
+      const request = JSON.parse(input.prompt.split('REVIEW_REQUEST=')[1]!.split('\n')[0]!);
+      return { threadId: `cache-p04-${calls}`, turnId: 'one', output: { schemaVersion: 1, personId,
+        inputSignature: candidate.inputSignature, results: request.targets.map((targetId: string) => ({
+          targetId, verdict: 'pass', reason: '合成核对通过。', replacement: null })) } };
+    } };
+    expect(await new MemberAssessmentPipeline(service.store, runtime, undefined, undefined, undefined,
+      'test-model', 'medium', '2026-09-22', true, undefined, 'model').process(personId)).toMatchObject({ status: 'published' });
+    const accountFingerprint = 'synthetic-cache-account';
+    const consentId = service.store.createManualProcessingConsent({ documentIds: [documentId], personIds: [personId],
+      historicalObservationIds: service.store.listAcceptedObservations(personId).map(fact => fact.id),
+      accountFingerprint, version: 1, ...(explicit ? { assessmentOnly: true as const } : {}) });
+    const jobId = service.store.createWaitingAuthBatch({ cutoff: '2026-09-22T00:00:00Z', initialStatus: 'queued', consentId,
+      groups: [{ personId, documentIds: [documentId], inputSignature: 'cache-refresh', stage: 'analyze' }] }).jobIds[0]!;
+    service.store.claimNextQueuedJob('cache-runner', accountFingerprint);
+    const attemptId = service.store.startJobAttempt(jobId, 'synthetic', 'test-model', 'medium');
+    const next = buildMemberAssessmentInput(service.store, personId, {
+      modelId: 'test-model', reasoningEffort: 'medium', analysisReferenceDate: date, webSearchAllowed: web,
+      ...(explicit ? { refreshRequestId: jobId } : {}) });
+    candidate = candidateFor(next.request, next.evidencePackage);
+    candidate.overview.summary = '更新后的合成综合：继续整理本次结果的背景。';
+    calls = 0;
+    const pipeline = new MemberAssessmentPipeline(service.store, runtime, undefined,
+      { jobId, attemptId, consentId, accountFingerprint }, documentId, 'test-model', 'medium', date, web, undefined, 'model');
+    const result = await pipeline.process(personId);
+    expect(result, JSON.stringify(result)).toMatchObject({ status: expected });
+    expect(calls > 0).toBe(expected === 'published');
+    const saved = service.store.listMemberAssessmentSnapshots(personId, true)[0]!;
+    expect(saved.generationContext).toMatchObject({ analysisReferenceDate: date, webSearchAllowed: web });
+    if (explicit) {
+      expect(saved.overview.summary).toBe(candidate.overview.summary);
+      expect(saved.generationContext?.jobId).toBe(jobId);
+      calls = 0;
+      expect(await pipeline.process(personId)).toMatchObject({ status: 'skipped', callCount: 0 });
+      expect(calls).toBe(0);
+    }
+  });
+});
+
+
+describe('模型 hold 的依赖闭包', () => {
+  function review(candidate: MemberAssessmentCandidateV3, held: string[]): ClinicalFocusedReviewV1 {
+    return { schemaVersion: 1, personId: candidate.personId, inputSignature: candidate.inputSignature,
+      results: [candidate.overview.id, ...candidate.systems.map(node => node.id), ...candidate.claims.map(node => node.id),
+        ...candidate.actions.map(node => node.id), ...candidate.questions.map(node => node.id), ...candidate.knowledgeSources.map(node => node.id)]
+        .map(targetId => ({ targetId, verdict: held.includes(targetId) ? 'hold' : 'pass', reason: '合成复核结论', replacement: null })) };
+  }
+
+  it.each(['knowledgeSourceIds', 'criteriaBasis'] as const)('暂缓知识来源沿 %s → 主张 → 行动 → 摘要传播', async field => {
+    const { built } = await fixture();
+    const candidate = candidateFor(built.request, built.evidencePackage);
+    candidate.knowledgeSources = [{ id: 'source-1', title: '合成材料', organization: null, url: null,
+      origin: 'catalog', supports: '合成测试' }];
+    if (field === 'knowledgeSourceIds') candidate.claims[0]!.knowledgeSourceIds = ['source-1'];
+    else candidate.claims[0]!.criteriaBasis = { criteriaSetId: null, sourceId: 'source-1', applicability: '合成范围', requirements: [] };
+    // 摘要仅依赖行动，必须经过多级传播，不能只检查直接 claimIds。
+    candidate.overview.claimIds = [];
+    candidate.systems.forEach(system => { system.claimIds = []; });
+    const reviewed = review(candidate, ['source-1']);
+    expect(applyModelAssessmentReview(candidate, reviewed, reviewed.results.map(result => result.targetId))).toBeNull();
+  });
+
+  it.each([false, true])('独立摘要可发布，持有直接证据的依赖行动/问题仍须隔离（删引用=%s）', async removeReference => {
+    const { built } = await fixture();
+    const candidate = candidateFor(built.request, built.evidencePackage);
+    candidate.claims.push({ ...candidate.claims[0]!, id: 'claim-independent', text: '报告中保存了一次检查结果。' });
+    candidate.overview.claimIds = ['claim-independent']; candidate.overview.actionIds = [];
+    candidate.systems.forEach(system => { system.claimIds = ['claim-independent']; system.actionIds = []; });
+    candidate.questions = [{ id: 'question-dependent', question: '基于这个判断，是否需要进一步处理？',
+      whyItMatters: '依赖暂缓前提。', relatedClaimIds: ['claim-ldl'], evidenceIds: candidate.claims[0]!.evidenceIds }];
+    const reviewed = review(candidate, ['claim-ldl']);
+    if (removeReference) {
+      const action = reviewed.results.find(result => result.targetId === 'action-review')!;
+      action.verdict = 'replace';
+      action.replacement = { nodeType: 'action', value: { ...candidate.actions[0]!, claimIds: [], kind: 'habit' } };
+      const question = reviewed.results.find(result => result.targetId === 'question-dependent')!;
+      question.verdict = 'replace';
+      question.replacement = { nodeType: 'question', value: { ...candidate.questions[0]!, relatedClaimIds: [] } };
+    }
+    const applied = applyModelAssessmentReview(candidate, reviewed, reviewed.results.map(result => result.targetId));
+    expect(applied?.heldTargetIds).toEqual(expect.arrayContaining(['claim-ldl', 'action-review', 'question-dependent']));
+    expect(applied?.candidate.claims.map(claim => claim.id)).toEqual(['claim-independent']);
+    expect(applied?.candidate.actions).toEqual([]);
+    expect(applied?.candidate.questions).toEqual([]);
   });
 });

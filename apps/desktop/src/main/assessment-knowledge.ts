@@ -50,6 +50,25 @@ export function pruneUnreferencedInvalidKnowledge(candidate: MemberAssessmentCan
   }) };
 }
 
+/** 同一项个人证据可能被模型同时填入医学知识字段。只撤掉能核实为同一依据的重复链接。 */
+export function removeDuplicatePersonalKnowledgeReferences(candidate: MemberAssessmentCandidateV3,
+  evidence: MemberEvidencePackageV3): { candidate: MemberAssessmentCandidateV3; affectedIds: string[] } {
+  const knowledgeIds = new Set([...evidence.knowledge, ...candidate.knowledgeSources].map(item => item.id));
+  const personalIds = new Set(evidence.evidenceCatalog.filter(ref => ref.kind === 'observation').map(ref => ref.id));
+  const affectedIds: string[] = [];
+  const claims = candidate.claims.map(claim => {
+    if (claim.knowledgeBasis !== 'model_general' || claim.criteriaBasis || !claim.knowledgeSourceIds.length) return claim;
+    const personalEvidence = new Set(claim.evidenceIds.filter(id => personalIds.has(id)));
+    const duplicateIds = new Set([...personalEvidence, ...evidence.facts.filter(fact =>
+      fact.evidenceIds.some(id => personalEvidence.has(id))).map(fact => fact.observationId)]);
+    const knowledgeSourceIds = claim.knowledgeSourceIds.filter(id => knowledgeIds.has(id) || !duplicateIds.has(id));
+    if (knowledgeSourceIds.length === claim.knowledgeSourceIds.length) return claim;
+    affectedIds.push(claim.id);
+    return { ...claim, knowledgeSourceIds };
+  });
+  return { candidate: { ...candidate, claims }, affectedIds };
+}
+
 /** 不再被正文、行动或诊断标准使用的目录来源不能悬挂在整份报告上。 */
 export function pruneUnusedCatalogKnowledge(candidate: MemberAssessmentCandidateV3): MemberAssessmentCandidateV3 {
   const used = new Set([

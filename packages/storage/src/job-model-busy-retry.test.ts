@@ -32,6 +32,81 @@ function fixture() {
 }
 
 describe('持久模型繁忙续跑', () => {
+  it('兼容网关的 90 秒和 240 秒分别按同一请求累计，重启保留回执和串行恢复状态', () => {
+    const f = fixture();
+    try {
+      const analysisAiPreferences = { modelId: 'synthetic-gateway-model', reasoningEffort: 'medium' as const };
+      let attempt = f.claim()!;
+      const signature = 'synthetic-saved-reading';
+      f.store.saveExtractionChunkCheckpoint({ guard: attempt.guard, documentId: f.documentId, signature,
+        chunkIndex: 0, output: { saved: true }, threadId: 'synthetic-thread', turnId: 'synthetic-turn', extractionTurnId: 'synthetic-turn' });
+      const requestA = 'a'.repeat(64);
+      const requestB = 'b'.repeat(64);
+      const requestC = 'c'.repeat(64);
+      const recordQueueRejection = (request: string, count: number) => {
+        const threadId = `api-thread-${request[0]}`;
+        const turnId = `api-turn-${request[0]}-${count}`;
+        const starting = { version: 1 as const, phase: 'turn_starting' as const, threadStarts: count, turnStarts: count,
+          threadId, turnId: null, terminalStatus: null, turnStartedAt: '2026-10-13T00:00:00.000Z',
+          connectionErrorCount: 0, connectionRecoveryStartedAt: null };
+        f.store.saveRuntimeTurnRecovery(attempt.guard, request, starting);
+        f.store.saveRuntimeTurnRecovery(attempt.guard, request, { ...starting, phase: 'turn_terminal', turnId,
+          terminalStatus: 'failed', rejectedBeforeProcessing: true, gatewayQueueRejectionCount: count });
+        return { threadId, turnId, gatewayQueueRequestSignature: request };
+      };
+      const queueRejected = (request: string, count: number) => f.store.finishModelBusyAttempt({ guard: attempt.guard,
+        analysisAiPreferences, ...recordQueueRejection(request, count) });
+      expect(() => f.store.finishModelBusyAttempt({ guard: attempt.guard, analysisAiPreferences,
+        gatewayQueueRequestSignature: requestA })).toThrow('RUNTIME_RECOVERY_UNSAFE_RESEND');
+      // 同次尝试两个请求均真实被拒，只由 A 安排等待。B 的第一次回执仍要参与其第二次退避。
+      recordQueueRejection(requestB, 1);
+      expect(queueRejected(requestA, 1)).toEqual({ status: 'retry_wait', retryCount: 1, nextRetryAt: '2026-10-13T00:01:30.000Z' });
+      expect(f.store.listStoredJobs()[0]?.statusText).toContain('请求未获得模型处理名额');
+      f.reopen(); f.advance(89_999);
+      expect(f.store.hasDueModelBusyRetry()).toBe(false);
+      expect(f.claim()).toBeNull();
+      f.advance(1); attempt = f.claim()!;
+      expect(attempt.job.modelBusyRetry).toMatchObject({ retryCount: 1, gatewayQueueRequestSignature: requestA });
+      expect(f.store.getExtractionChunkCheckpoint(attempt.guard, f.documentId, signature)?.output).toEqual({ saved: true });
+      f.store.saveExtractionChunkCheckpoint({ guard: attempt.guard, documentId: f.documentId, signature: 'new-verified-reading',
+        chunkIndex: 1, output: { verified: true }, threadId: 'verified', turnId: 'verified', extractionTurnId: 'verified',
+        verifiedProgress: true });
+      expect(f.store.listStoredJobs()[0]?.status).toBe('running');
+      expect(queueRejected(requestC, 1)).toEqual({ status: 'retry_wait', retryCount: 1, nextRetryAt: '2026-10-13T00:03:00.000Z' });
+      f.reopen(); f.advance(90_000); attempt = f.claim()!;
+      expect(attempt.job.modelBusyRetry).toMatchObject({ retryCount: 1, gatewayQueueRequestSignature: requestC });
+      expect(queueRejected(requestB, 2)).toEqual({ status: 'retry_wait', retryCount: 2, nextRetryAt: '2026-10-13T00:07:00.000Z' });
+      f.reopen(); f.advance(239_999);
+      expect(f.claim()).toBeNull();
+      f.advance(1); attempt = f.claim()!;
+      expect(f.store.getExtractionChunkCheckpoint(attempt.guard, f.documentId, signature)?.output).toEqual({ saved: true });
+      expect(queueRejected(requestB, 3)).toEqual({ status: 'failed', retryCount: 2, nextRetryAt: null });
+      f.reopen(); f.advance(1_000_000);
+      expect(f.claim()).toBeNull();
+    } finally { f.store.close(); }
+  });
+
+  it('写入新核对结果后，后续范围可继续有限重试；重写同一个断点不会重置', () => {
+    const f = fixture();
+    try {
+      const analysisAiPreferences = { modelId: 'gpt-6.1-sol', reasoningEffort: 'medium' as const };
+      let attempt = f.claim()!;
+      const busy = () => f.store.finishModelBusyAttempt({ guard: attempt.guard, analysisAiPreferences });
+      expect(busy()).toMatchObject({ status: 'retry_wait', retryCount: 1 });
+      f.advance(30_000); attempt = f.claim()!;
+      const progress = () => f.store.saveExtractionChunkCheckpoint({ guard: attempt.guard, documentId: f.documentId,
+        signature: 'synthetic-verified-page-scope', chunkIndex: 0, output: { verified: 1 },
+        threadId: 'verified-thread', turnId: 'verified-turn', extractionTurnId: 'verified-turn', verifiedProgress: true });
+      progress();
+      expect(busy()).toMatchObject({ status: 'retry_wait', retryCount: 1 });
+      f.advance(30_000); f.reopen(); attempt = f.claim()!;
+      progress();
+      expect(busy()).toMatchObject({ status: 'retry_wait', retryCount: 2 });
+      f.advance(120_000); f.reopen(); attempt = f.claim()!;
+      expect(busy()).toMatchObject({ status: 'failed', retryCount: 2 });
+    } finally { f.store.close(); }
+  });
+
   it('明确短期限流与繁忙交替共用预算，保留真实原因和完成断点，重启不重置', () => {
     const f = fixture();
     try {

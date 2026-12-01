@@ -4,6 +4,7 @@ import {
   bodySystemRegistry,
   buildMetricSeries,
   classifyHealthEventType,
+  conceptDictionary,
   linkConceptToSystems,
   mapConcept,
   normalizeUnit,
@@ -23,6 +24,9 @@ describe('检查事件只按明确依据分类', () => {
     ['ACTH检验报告', 'laboratory'], ['HLA-DR检验报告', 'laboratory'],
     ['胸部CT检查', 'imaging'], ['MR检查报告', 'imaging'], ['甲状腺彩超', 'imaging'], ['X线检查', 'imaging'],
     ['年度健康体检：检验与胸部CT', 'checkup'], ['检验与影像联合记录', 'other'],
+    ['内分泌门诊病历', 'outpatient'], ['急诊留观化验记录', 'outpatient'], ['心内科复诊记录', 'outpatient'],
+    ['心内科住院病案首页', 'inpatient'], ['普外科出院小结', 'inpatient'],
+    ['年度体检报告（含门诊随访建议）', 'checkup'],
     ['ACTH', 'other'], ['HCT', 'other'], ['HLA-DR', 'other']
   ] as const)('%s → %s', (verifiedReportText, expected) => {
     expect(classifyHealthEventType({ verifiedReportText })).toBe(expected);
@@ -32,6 +36,8 @@ describe('检查事件只按明确依据分类', () => {
     expect(classifyHealthEventType({ verifiedReportText: '普通检查', fallbackObservationTexts: ['胸部CT'] })).toBe('other');
     expect(classifyHealthEventType({ verifiedReportText: '', fallbackObservationTexts: ['甲状腺超声'] })).toBe('imaging');
     expect(classifyHealthEventType({ verifiedReportText: '', fallbackObservationTexts: ['化验'] })).toBe('laboratory');
+    expect(classifyHealthEventType({ verifiedReportText: '', fallbackObservationTexts: ['消化内科门诊复诊'] })).toBe('outpatient');
+    expect(classifyHealthEventType({ verifiedReportText: '', fallbackObservationTexts: ['住院出院记录'] })).toBe('inpatient');
     expect(classifyHealthEventType({ verifiedReportText: '', fallbackObservationTexts: ['LDL-C', 'mmol/L'] })).toBe('other');
   });
 });
@@ -89,6 +95,74 @@ describe('成员档案 v2 的术语与身体系统规则', () => {
   it('规范等价单位写法但不做未经确认的数值换算', () => {
     expect(normalizeUnit(' mmol／L ')).toBe('mmol/l');
     expect(normalizeUnit('mg/dL')).toBe('mg/dl');
+    expect(normalizeUnit('×10^9/L')).toBe('10^9/l');
+    expect(normalizeUnit('kg/㎡')).toBe('kg/m2');
+    expect(normalizeUnit('次/分钟')).toBe('次/分');
+  });
+
+  it('核心体检指标词典覆盖 100+ 项高频项目且所有 ID 与归一化别名零冲突', () => {
+    expect(conceptDictionary.length).toBeGreaterThanOrEqual(100);
+    const ids = new Set<string>();
+    const compactKey = (value: string) => value.normalize('NFKC').toLocaleLowerCase('zh-CN').replace(/[\s_()（）\-—–]/g, '');
+    const aliasOwners = new Map<string, string>();
+    const validSystems = new Set(bodySystemRegistry.map((item) => item.id));
+
+    for (const def of conceptDictionary) {
+      expect(ids.has(def.id), `重复 conceptId: ${def.id}`).toBe(false);
+      ids.add(def.id);
+      expect(def.systemLinks.some((link) => link.relation === 'direct'), `${def.id} 缺少 direct 系统归属`).toBe(true);
+      for (const link of def.systemLinks) {
+        expect(validSystems.has(link.systemId)).toBe(true);
+      }
+      for (const alias of def.aliases) {
+        const key = compactKey(alias);
+        const existingOwner = aliasOwners.get(key);
+        if (existingOwner && existingOwner !== def.id) {
+          throw new Error(`别名碰撞: "${alias}" (${key}) 同时归属 ${existingOwner} 与 ${def.id}`);
+        }
+        aliasOwners.set(key, def.id);
+      }
+    }
+  });
+
+  it.each([
+    ['谷丙转氨酶', 'U/L', '血清', 'liver-alt'],
+    ['ALT', 'IU/L', 'unknown', 'liver-alt'],
+    ['GGT', 'U/L', '血清', 'liver-ggt'],
+    ['总胆红素', 'μmol/L', '血清', 'liver-tbil'],
+    ['白蛋白', 'g/L', '血清', 'liver-alb'],
+    ['血肌酐', 'umol/L', '血清', 'renal-creatinine'],
+    ['尿素氮', 'mmol/L', '血清', 'renal-bun'],
+    ['血尿酸', 'μmol/L', '血清', 'renal-ua'],
+    ['eGFR', 'mL/min/1.73m²', '血清', 'renal-egfr'],
+    ['胱抑素C', 'mg/L', '血清', 'renal-cysc'],
+    ['白细胞计数', '×10^9/L', '全血', 'cbc-wbc'],
+    ['HGB', 'g/L', '全血', 'cbc-hgb'],
+    ['血小板', '10^9/L', 'unknown', 'cbc-plt'],
+    ['NEUT%', '%', '全血', 'cbc-neut-pct'],
+    ['尿蛋白', null, '尿液', 'urine-protein'],
+    ['尿潜血', null, 'unknown', 'urine-occult-blood'],
+    ['尿比重', null, '尿液', 'urine-sg'],
+    ['餐后2小时血糖', 'mmol/L', '血清', 'metabolic-2h-glucose'],
+    ['空腹胰岛素', 'μIU/mL', '血清', 'metabolic-fasting-insulin'],
+    ['ApoB', 'g/L', '血清', 'lipid-apob'],
+    ['Lp(a)', 'mg/L', '血清', 'lipid-lpa'],
+    ['TGAb', 'IU/mL', '血清', 'thyroid-tgab'],
+    ['血钾', 'mmol/L', '血清', 'electrolyte-k'],
+    ['铁蛋白', 'ng/mL', '血清', 'nutrition-ferritin'],
+    ['25-羟基维生素D', 'ng/mL', '血清', 'nutrition-25oh-vitd'],
+    ['hs-CRP', 'mg/L', '血清', 'inflam-hs-crp'],
+    ['同型半胱氨酸', 'μmol/L', '血清', 'cardio-hcy'],
+    ['AFP', 'ng/mL', '血清', 'tumor-afp'],
+    ['CEA', 'ng/mL', '血清', 'tumor-cea'],
+    ['CA19-9', 'U/mL', '血清', 'tumor-ca199'],
+    ['TPSA', 'ng/mL', '血清', 'tumor-tpsa'],
+    ['BMI', 'kg/㎡', null, 'vital-bmi'],
+    ['心率', 'bpm', null, 'vital-heart-rate'],
+    ['右眼眼压', 'mmHg', null, 'eye-iop-right']
+  ] as const)('高频体检项目 %s 精确映射至 %s', (rawName, unit, specimen, expectedId) => {
+    const mapped = mapConcept({ rawName, unit, specimen });
+    expect(mapped).toMatchObject({ conceptId: expectedId, status: 'verified' });
   });
 });
 
@@ -263,5 +337,33 @@ describe('成员档案 v2 的确定性趋势规则', () => {
     const result = buildMetricSeries([input])[0]!;
     expect(result).toMatchObject({ conceptId: 'loinc-like-ldl-c', name: '低密度脂蛋白胆固醇' });
     expect(result.points[0]).toMatchObject({ displayValue: '3.2' });
+  });
+
+  it('同概念同单位下，未印标本列（unknown/null）的报告与常规血液/尿液标本合并为同一连续趋势序列', () => {
+    const base = asTrendInput(cardiovascularLongitudinalFixture[0]);
+    const rows: TrendObservationInput[] = [
+      { ...base, id: 'alt-2024', rawName: '谷丙转氨酶', standardName: null, unit: 'U/L', specimen: '血清', method: null, clinicalDate: '2024-05-01', rawText: '28', numericValue: 28 },
+      { ...base, id: 'alt-2025', rawName: 'ALT', standardName: null, unit: 'U/L', specimen: 'unknown', method: null, clinicalDate: '2025-05-01', rawText: '36', numericValue: 36 },
+      { ...base, id: 'alt-2026', rawName: '丙氨酸氨基转移酶', standardName: null, unit: 'U/L', specimen: null, method: null, clinicalDate: '2026-05-01', rawText: '45', numericValue: 45 }
+    ];
+    const series = buildMetricSeries(rows);
+    expect(series).toHaveLength(1);
+    expect(series[0]).toMatchObject({
+      conceptId: 'liver-alt',
+      name: '丙氨酸氨基转移酶',
+      trendFacts: {
+        status: 'conditional',
+        direction: 'increasing',
+        usablePointCount: 3
+      }
+    });
+    expect(series[0]!.points.map((point) => point.numericValue)).toEqual([28, 36, 45]);
+
+    // 方法学不同（method: null vs method: '酶法'）仍严格拆分，不因常规标本合并而混用
+    const methodRows: TrendObservationInput[] = [
+      { ...base, id: 'alt-m1', rawName: 'ALT', standardName: null, unit: 'U/L', specimen: '血清', method: null, clinicalDate: '2025-01-01', rawText: '28', numericValue: 28 },
+      { ...base, id: 'alt-m2', rawName: 'ALT', standardName: null, unit: 'U/L', specimen: '血清', method: '酶法', clinicalDate: '2026-01-01', rawText: '32', numericValue: 32 }
+    ];
+    expect(buildMetricSeries(methodRows)).toHaveLength(2);
   });
 });

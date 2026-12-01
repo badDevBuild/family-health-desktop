@@ -31,7 +31,10 @@ function adaptNode(value: unknown, isRoot: boolean): unknown {
     if (key === 'format' && typeof child === 'string' && !supportedStringFormats.has(child)) continue;
     // Codex 结构化输出支持嵌套 anyOf，但不接受 Zod draft-7 生成的 oneOf。
     const compatibleKey = key === 'oneOf' ? 'anyOf' : key;
-    adapted[compatibleKey] = adaptNode(child, false);
+    // 属性表和定义表的键是业务键。只适配对应的子 Schema。
+    adapted[compatibleKey] = ['properties', 'definitions', '$defs'].includes(key) && isRecord(child)
+      ? Object.fromEntries(Object.entries(child).map(([name, schema]) => [name, adaptNode(schema, false)]))
+      : adaptNode(child, false);
   }
   if (isRecord(value.properties)) {
     const originallyRequired = new Set(Array.isArray(value.required) ? value.required : []);

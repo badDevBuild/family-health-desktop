@@ -11,11 +11,18 @@ export const runtimeTurnRecoverySchema = z.object({
   turnId: identifier.nullable(),
   turnStartedAt: z.string().datetime().nullable(),
   terminalStatus: z.enum(['completed', 'failed', 'interrupted']).nullable(),
+  rejectedBeforeProcessing: z.literal(true).optional(),
+  gatewayQueueRejectionCount: z.number().int().min(1).max(3).optional(),
+  clientAbortedForDeviceSleep: z.literal(true).optional(),
   connectionErrorCount: z.number().int().min(0).max(1000),
   connectionRecoveryStartedAt: z.string().datetime().nullable()
 }).strict().refine(state => (!['thread_ready', 'turn_starting', 'turn_running', 'turn_terminal', 'retry_authorized', 'superseded'].includes(state.phase) || state.threadId !== null)
   && (!['turn_running', 'turn_terminal'].includes(state.phase) || state.turnId !== null)
   && (state.phase !== 'turn_terminal' || state.terminalStatus !== null)
+  && (!state.rejectedBeforeProcessing || state.phase === 'turn_terminal' && state.terminalStatus === 'failed')
+  && (state.gatewayQueueRejectionCount === undefined
+    || state.rejectedBeforeProcessing === true && state.gatewayQueueRejectionCount <= state.turnStarts)
+  && (!state.clientAbortedForDeviceSleep || state.phase === 'turn_terminal' && state.terminalStatus === 'interrupted')
   && (state.phase !== 'superseded' || state.terminalStatus === null)
   && (state.turnStarts === 0 || state.turnStartedAt !== null), 'RUNTIME_RECOVERY_STATE_INVALID');
 export type RuntimeTurnRecovery = z.infer<typeof runtimeTurnRecoverySchema>;

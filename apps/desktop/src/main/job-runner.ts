@@ -2,30 +2,54 @@ import { EventEmitter } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { WorkspaceStore } from '@storage';
-import { stableHash } from '@core';
-import { DEFAULT_AI_PREFERENCES, aiDataRecipientForModel, isAntigravityModelId, type AiPreferences, type JobAssessmentOutcome } from '@contracts';
+import { healthAccountFingerprint, stableHash } from '@core';
+import { aiPreferencesSchema, DEFAULT_AI_PREFERENCES, type AiPreferences, type JobAssessmentOutcome } from '@contracts';
+import {
+  resolveAiDataRecipient,
+  resolveEffectiveCliProvider,
+  resolveEffectiveConnectionMode,
+  resolveEffectiveModelId,
+  type ExtendedAiPreferences
+} from '../../../../packages/contracts/src/ai-connection.js';
 import { CodexRuntimeManager } from './codex-runtime.js';
 import { MemberAssessmentPipeline, type AssessmentRepairDiagnostic } from './member-assessment-pipeline.js';
 import { DirectOriginalExtractionPipeline } from './direct-original-extraction.js';
-import { getCodexTurnFailureDetails } from './codex-turn-failure.js';
+import { getCodexTurnFailureDetails, isGatewayQueueRejection } from './codex-turn-failure.js';
 import { localResourceFailureCode } from './local-resource-failure.js';
 import { createReportFinalizationGate, MAX_PARALLEL_REPORT_READS, runBoundedReportTasks } from './report-read-scheduler.js';
 import { MAX_MODEL_TURN_CONCURRENCY } from './model-turn-scheduler.js';
 import type { OfficialKnowledgeTransport } from './official-knowledge-retrieval.js';
+import { requestTokenBudget, type ModelTokenLimits } from './ai-request-budget.js';
+import { DEVICE_SLEEP_BEFORE_SEND, DEVICE_SLEEP_DIRECT_API_ABORTED, DEVICE_SLEEP_INTERRUPTED } from './ai-runtime-policy.js';
 
 type LeanTurnStage = 'P01' | 'P02' | 'P03' | 'P04' | 'other';
 
-// 报告原件读取统一使用用户明确选择的模型，不再经过本机 OCR 提取链路。
+// 历史默认提取偏好常量（保留导出兼容）；实际原件读取遵循用户所选模型或独立 extractionModel，不再硬锁覆写。
 export const EXTRACTION_AI_PREFERENCES: AiPreferences = { modelId: 'gpt-6.1-sol', reasoningEffort: 'medium' };
 
-export function resolveExtractionAiPreferences(analysisAiPreferences: AiPreferences): AiPreferences {
-  if (isAntigravityModelId(analysisAiPreferences.modelId)) {
-    return {
-      modelId: analysisAiPreferences.modelId,
-      reasoningEffort: analysisAiPreferences.reasoningEffort
-    };
+export function resolveExtractionAiPreferences(analysisAiPreferences: ExtendedAiPreferences): ExtendedAiPreferences {
+  const effectiveAnalysisModelId = resolveEffectiveModelId(analysisAiPreferences);
+  const dedicatedExtractionModel = analysisAiPreferences.extractionModel?.trim();
+  const targetModelId = dedicatedExtractionModel || effectiveAnalysisModelId;
+  const next: ExtendedAiPreferences = {
+    ...analysisAiPreferences,
+    modelId: targetModelId,
+    ...(analysisAiPreferences.model !== undefined ? { model: targetModelId } : {}),
+    ...(analysisAiPreferences.webSearchEnabled !== undefined ? { webSearchEnabled: false } : {})
+  };
+  if (targetModelId !== effectiveAnalysisModelId) delete next.apiContextWindowTokens;
+  return next;
+}
+
+function runtimeStateTarget(preferences: ExtendedAiPreferences): string | ExtendedAiPreferences {
+  const mode = resolveEffectiveConnectionMode(preferences);
+  if (mode === 'cli_subscription') {
+    const cli = resolveEffectiveCliProvider(preferences);
+    if (cli === 'codex' || cli === 'antigravity') {
+      return resolveEffectiveModelId(preferences);
+    }
   }
-  return EXTRACTION_AI_PREFERENCES;
+  return preferences;
 }
 
 function classifyLeanTurn(prompt: string): LeanTurnStage {
@@ -44,13 +68,14 @@ function emptyTurnCounts(): Record<LeanTurnStage, number> {
 /** 同批多份失败时优先保护本机存储和执行授权，不能由可重试的繁忙吞掉其他故障。 */
 function selectReportFailure(errors: readonly unknown[]): unknown {
   const priority = (error: unknown): number => {
-    if (localResourceFailureCode(error)) return 5;
+    if (localResourceFailureCode(error)) return 6;
     const failure = getCodexTurnFailureDetails(error);
     const code = failure?.code ?? (error instanceof Error ? error.message : 'JOB_FAILED');
-    if (code === 'JOB_CANCELLED' || /CONSENT|OUTSIDE_CONSENT_SCOPE|AUTH/.test(code)) return 4;
+    if (code === 'JOB_CANCELLED' || /CONSENT|OUTSIDE_CONSENT_SCOPE|AUTH/.test(code)) return 5;
     if (code === 'CODEX_REQUEST_DISPATCH_PAUSED') return 0;
-    if (/QUOTA|RATE_LIMIT|REQUEST_LIMIT/.test(code) || failure?.httpStatus === 429) return 3;
-    return failure?.modelBusy ? 1 : 2;
+    if (/QUOTA|RATE_LIMIT|REQUEST_LIMIT/.test(code) || failure?.httpStatus === 429) return 4;
+    if (failure?.modelBusy) return isGatewayQueueRejection(failure) ? 1 : 2;
+    return 3;
   };
   return errors.reduce((selected, error) => priority(error) > priority(selected) ? error : selected);
 }
@@ -79,11 +104,13 @@ export class ProcessingJobRunner extends EventEmitter {
   private readonly activeJobIds = new Set<string>();
   // 写满时连失败回执也可能无法落盘；本进程熔断，不能由定时器或账户事件自动重发。
   private stoppedForLocalStorageFull = false;
+  private deviceSuspended = false;
+  private sleepGeneration = 0;
   private readonly leaseOwner = `desktop-${randomUUID()}`;
 
   constructor(
     private readonly runtime: CodexRuntimeManager,
-    private readonly getAiPreferences: () => AiPreferences = () => DEFAULT_AI_PREFERENCES,
+    private readonly getAiPreferences: () => ExtendedAiPreferences = () => DEFAULT_AI_PREFERENCES,
     private readonly concurrencyOptions: { reportReads?: number; memberJobs?: number } = {},
     private readonly knowledgeTransport?: OfficialKnowledgeTransport
   ) {
@@ -109,8 +136,22 @@ export class ProcessingJobRunner extends EventEmitter {
     for (const jobId of this.activeJobIds) void this.runtime.interruptActiveTurn({ jobId }).catch(() => undefined);
   }
 
+  pauseForDeviceSleep(): void {
+    if (this.deviceSuspended || this.stopped) return;
+    this.deviceSuspended = true;
+    this.sleepGeneration += 1;
+    for (const jobId of this.activeJobIds) {
+      void this.runtime.interruptActiveTurn({ jobId, reason: DEVICE_SLEEP_INTERRUPTED }).catch(() => undefined);
+    }
+  }
+
+  async resumeAfterDeviceSleep(store?: WorkspaceStore): Promise<void> {
+    this.deviceSuspended = false;
+    if (store) await this.runAvailableJobs(store);
+  }
+
   async runAvailableJobs(store: WorkspaceStore): Promise<void> {
-    if (this.stopped || this.stoppedForLocalStorageFull) return;
+    if (this.stopped || this.stoppedForLocalStorageFull || this.deviceSuspended) return;
     if (this.running) {
       this.rerunRequested = true;
       return;
@@ -124,10 +165,11 @@ export class ProcessingJobRunner extends EventEmitter {
       const worker = async () => {
       try {
       while (true) {
-        if (this.stopped || this.dispatchStopped || this.stoppedForLocalStorageFull) return;
-        const account = this.runtime.getState();
+        if (this.stopped || this.dispatchStopped || this.stoppedForLocalStorageFull || this.deviceSuspended) return;
+        const selectedPreferences = this.getAiPreferences();
+        const account = this.runtime.getState(runtimeStateTarget(selectedPreferences));
         if (account.status !== 'connected' || !account.displayLabel) return;
-        const accountFingerprint = stableHash({ provider: 'codex-chatgpt', displayLabel: account.displayLabel });
+        const accountFingerprint = healthAccountFingerprint(account);
         const job = store.claimNextQueuedJob(this.leaseOwner, accountFingerprint);
         if (!job) return;
         this.emit('changed');
@@ -139,8 +181,8 @@ export class ProcessingJobRunner extends EventEmitter {
         this.activeJobIds.add(job.id);
         if (job.requestLimitRecovery || job.modelBusyRetry) this.runtime.enterRequestRecovery?.();
         // 每个任务领取时冻结模型设置，避免用户在处理中修改设置导致同一任务混用模型。
-        const analysisAiPreferences = structuredClone(job.modelBusyRetry?.analysisAiPreferences
-          ?? job.phaseAnalysisAiPreferences ?? this.getAiPreferences());
+        const analysisAiPreferences: ExtendedAiPreferences = structuredClone(job.modelBusyRetry?.analysisAiPreferences
+          ?? job.phaseAnalysisAiPreferences ?? selectedPreferences);
         const assessmentOnly = store.isAssessmentOnlyJob(job.id);
         const resumingDerivedStage = ['analyze', 'guidance', 'review_derived', 'system_analysis', 'system_review', 'publish'].includes(job.stage);
         const explicitRepairDocumentIds = store.getJobRepairDocumentIds(job.id);
@@ -162,9 +204,19 @@ export class ProcessingJobRunner extends EventEmitter {
         const extractionAiPreferences = resolveExtractionAiPreferences(analysisAiPreferences);
         let activeAiPreferences = pendingDocumentIds.size > 0 ? extractionAiPreferences : analysisAiPreferences;
         // 同批含提取与分析时，尝试记录先标识提取模型；综合快照另记实际分析模型。
-        const attemptId = store.startJobAttempt(job.id, account.runtimeVersion, activeAiPreferences.modelId, activeAiPreferences.reasoningEffort);
+        const attemptId = store.startJobAttempt(
+          job.id,
+          account.runtimeVersion,
+          resolveEffectiveModelId(activeAiPreferences),
+          activeAiPreferences.reasoningEffort
+        );
         const attemptStartedAtMs = Date.now();
+        const attemptSleepGeneration = this.sleepGeneration;
+        const assertDeviceAwake = () => {
+          if (this.deviceSuspended || attemptSleepGeneration !== this.sleepGeneration) throw new Error(DEVICE_SLEEP_BEFORE_SEND);
+        };
         let reportReadBusyFailure: unknown = null;
+        const gatewayQueueSignatures = new Map<unknown, string>();
         const turnUsage = {
           attemptedTurnRequests: emptyTurnCounts(), completedTurnResponses: emptyTurnCounts(),
           failedTurnRequests: emptyTurnCounts(), timedOutTurnRequests: emptyTurnCounts(),
@@ -192,20 +244,34 @@ export class ProcessingJobRunner extends EventEmitter {
         const consentRecipient = job.consentId ? store.getConsentRecipient(job.consentId) : null;
         const assertCurrentAccount = () => {
           if (this.stopped) throw new Error('JOB_RUNNER_STOPPED');
-          if (consentRecipient && consentRecipient !== aiDataRecipientForModel(activeAiPreferences.modelId)) {
+          if (consentRecipient && consentRecipient !== resolveAiDataRecipient(activeAiPreferences)) {
             throw new Error('CONSENT_RECIPIENT_MISMATCH');
           }
           if (this.stoppedForLocalStorageFull) throw new Error('LOCAL_STORAGE_FULL');
-          const current = this.runtime.getState();
+          const current = this.runtime.getState(runtimeStateTarget(activeAiPreferences));
           if (current.status !== 'connected' || !current.displayLabel) throw new Error('CODEX_AUTH_REQUIRED');
-          if (stableHash({ provider: 'codex-chatgpt', displayLabel: current.displayLabel }) !== accountFingerprint) {
+          if (healthAccountFingerprint(current) !== accountFingerprint) {
             throw new Error('JOB_AUTH_ACCOUNT_CHANGED');
           }
         };
+        const readTokenLimits = async (preferences: ExtendedAiPreferences): Promise<ModelTokenLimits | undefined> => {
+          if (resolveEffectiveConnectionMode(preferences) !== 'direct_api') return undefined;
+          const limits = await this.runtime.getModelTokenLimits?.(preferences);
+          const configured = preferences.apiContextWindowTokens;
+          if (!limits && configured === undefined) return undefined;
+          return { ...limits,
+            ...(configured === undefined ? {} : { contextWindow: Math.min(configured, limits?.contextWindow ?? configured) }),
+            ...(preferences.apiProvider === 'gemini' ? { schemaAlsoInPrompt: true } : {}) };
+        };
+        let extractionTokenLimits: ModelTokenLimits | undefined;
+        let analysisTokenLimits: ModelTokenLimits | undefined;
         const jobRuntime = {
-          runStructuredTurn: async <T>(input: Omit<Parameters<CodexRuntimeManager['runStructuredTurn']>[0], 'aiPreferences'>) => {
+          runStructuredTurn: async <T>(input: Omit<Parameters<CodexRuntimeManager['runStructuredTurn']>[0], 'aiPreferences'>
+            & { recoveryDocumentId?: string }) => {
+            const { recoveryDocumentId, ...runtimeInput } = input;
+            assertDeviceAwake();
             assertCurrentAccount();
-            store.assertJobExecutionActive(executionGuard);
+            store.assertJobExecutionActive(executionGuard, recoveryDocumentId);
             if (this.dispatchFailureCode) throw new Error(this.dispatchFailureCode);
             store.assertRequestDispatchAllowed(accountFingerprint);
             const stage = classifyLeanTurn(input.prompt);
@@ -214,29 +280,58 @@ export class ProcessingJobRunner extends EventEmitter {
             try {
               // 请求绑定完整输入与真实图片内容，不以临时路径、相似提示词或旧成员版本复用回执。
               const imageHashes = (input.imagePaths ?? []).map(path => createHash('sha256').update(readFileSync(path)).digest('hex'));
-              const operationKey = stableHash({ stage, images: imageHashes });
-              const recoverySignature = stableHash({ version: 1, jobId: job.id, consentId: job.consentId,
+              const legacyKey = stableHash({ stage, images: imageHashes });
+              // 不同原件可以有相同像素。报告身份只约束本机在途操作，不改完整请求签名或传输。
+              const operationKey = recoveryDocumentId ? stableHash({ stage, documentId: recoveryDocumentId, images: imageHashes }) : legacyKey;
+              const legacyOperationKey = recoveryDocumentId ? legacyKey : undefined;
+              const recoveryIdentity = { version: 1, jobId: job.id, consentId: job.consentId,
                 accountFingerprint, aiPreferences: activeAiPreferences, stage, prompt: input.prompt,
                 outputSchema: input.outputSchema, allowWebSearch: input.allowWebSearch === true,
-                images: imageHashes });
-              const result = await this.runtime.runStructuredTurn<T>({ ...input, aiPreferences: activeAiPreferences,
+                // 用户明确重新综合后，同一输入可以开启新的传输。本轮自动续跑仍绑定同一个重启时间。
+                ...(activeAiPreferences === analysisAiPreferences && job.assessmentRestartAfter
+                  ? { assessmentRestartAfter: job.assessmentRestartAfter } : {}),
+                images: imageHashes };
+              let recoverySignature = stableHash(recoveryIdentity);
+              if (resolveEffectiveConnectionMode(activeAiPreferences) === 'direct_api'
+                && activeAiPreferences.apiProvider === 'openai_compatible') {
+                const orderedPreferences = aiPreferencesSchema.parse(activeAiPreferences);
+                const orderedSignature = stableHash({ ...recoveryIdentity, aiPreferences: orderedPreferences });
+                // 偏好快照重读时会按契约重排字段。选择已保存且等价的旧签名，新的请求固定按契约顺序。
+                const selectedForTurn = activeAiPreferences === extractionAiPreferences
+                  ? resolveExtractionAiPreferences(selectedPreferences) : selectedPreferences;
+                const candidates = new Set([orderedSignature, recoverySignature]);
+                if (stableHash(aiPreferencesSchema.parse(selectedForTurn)) === stableHash(orderedPreferences)) {
+                  candidates.add(stableHash({ ...recoveryIdentity, aiPreferences: selectedForTurn }));
+                }
+                recoverySignature = [...candidates].find(signature => store.getRuntimeTurnRecovery(executionGuard, signature)) ?? orderedSignature;
+              }
+              const limits = activeAiPreferences === extractionAiPreferences ? extractionTokenLimits : analysisTokenLimits;
+              const maxOutputTokens = stage !== 'other' && limits ? requestTokenBudget(limits, stage).maxOutputTokens : undefined;
+              const result = await this.runtime.runStructuredTurn<T>({ ...runtimeInput, aiPreferences: activeAiPreferences,
+                ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
                 expectedAccountFingerprint: accountFingerprint,
                 runScope: { jobId: job.id, attemptId },
                 recovery: {
-                  read: () => store.getRuntimeTurnRecovery(executionGuard, recoverySignature, operationKey),
-                  save: state => store.saveRuntimeTurnRecovery(executionGuard, recoverySignature, state, operationKey),
+                  // 回包探测只读对应签名。真正发送和修改断点仍受同一操作的未知请求门禁约束。
+                  read: () => input.resumeOnly && !store.getRuntimeTurnRecovery(executionGuard, recoverySignature) ? null
+                    : store.getRuntimeTurnRecovery(executionGuard, recoverySignature, operationKey, legacyOperationKey),
+                  save: state => store.saveRuntimeTurnRecovery(executionGuard, recoverySignature, state, operationKey, legacyOperationKey),
                   diagnostic: event => store.recordRuntimeRecoveryDiagnostic(executionGuard, recoverySignature, event),
                   lateReceipt: (threadId, turnId) => store.saveRuntimeLateStartReceipt(executionGuard, recoverySignature, threadId, turnId)
                 },
                 assertExecutionActive: () => { assertCurrentAccount(); store.assertJobExecutionActive(executionGuard); },
                 assertRequestAllowed: () => {
+                  assertDeviceAwake();
                   if (this.dispatchFailureCode) throw new Error(this.dispatchFailureCode);
                   store.assertRequestDispatchAllowed(accountFingerprint);
-                  if (this.runtime.getState().quota.status === 'exhausted') throw new Error('CODEX_QUOTA_EXHAUSTED');
-                  if (reportReadBusyFailure && (stage === 'P01' || stage === 'P03')) throw reportReadBusyFailure;
+                  if (this.runtime.getState(runtimeStateTarget(activeAiPreferences)).quota.status === 'exhausted') throw new Error('CODEX_QUOTA_EXHAUSTED');
+                  if (reportReadBusyFailure && (stage === 'P01' || stage === 'P03')) {
+                    throw new Error('CODEX_REQUEST_DISPATCH_PAUSED');
+                  }
                 },
                 onRequestFailure: (error) => {
                   const failure = getCodexTurnFailureDetails(error);
+                  if (isGatewayQueueRejection(failure)) gatewayQueueSignatures.set(error, recoverySignature);
                   if (failure?.modelBusy && activeAiPreferences === extractionAiPreferences) reportReadBusyFailure ??= error;
                   const localCode = localResourceFailureCode(error);
                   if (localCode || failure?.httpStatus === 429
@@ -299,6 +394,11 @@ export class ProcessingJobRunner extends EventEmitter {
                 turnUsage.failedTurnRequests[stage] += 1;
                 if (error instanceof Error && error.message === 'CODEX_TURN_TIMEOUT') turnUsage.timedOutTurnRequests[stage] += 1;
               }
+              const code = failure?.code ?? (error instanceof Error ? error.message : '');
+              if (attemptSleepGeneration !== this.sleepGeneration
+                && ['CODEX_TURN_TIMEOUT', 'CODEX_CONNECTION_FAILED', 'CODEX_TURN_INTERRUPTED'].includes(code)) {
+                throw new Error(DEVICE_SLEEP_INTERRUPTED, { cause: error });
+              }
               throw error;
             }
           }
@@ -339,12 +439,18 @@ export class ProcessingJobRunner extends EventEmitter {
           this.emit('changed');
           // 仅综合任务的锚点不经过提取器；即使任务续跑时原件状态变化，也只允许明确失败。
           const withSerializedFinalization = createReportFinalizationGate({ stopAfterFailure: true });
+          if (!assessmentOnly && pendingDocumentIds.size > 0) extractionTokenLimits = await readTokenLimits(extractionAiPreferences);
+          store.assertJobExecutionActive(executionGuard);
           const pipeline = assessmentOnly ? null : new DirectOriginalExtractionPipeline(store, jobRuntime, executionGuard,
-            { withSerializedFinalization, semanticReviewPolicy: 'model', modelId: extractionAiPreferences.modelId });
+            { withSerializedFinalization, semanticReviewPolicy: 'model', modelId: resolveEffectiveModelId(extractionAiPreferences),
+              repartitionTimedOutApiGroups: resolveEffectiveConnectionMode(extractionAiPreferences) === 'direct_api',
+              ...(extractionTokenLimits ? { tokenLimits: extractionTokenLimits } : {}) });
           // 读取槽位只是待执行上限；所有成员/阶段实际发给模型的并发由 runtime 自适应池统一裁定。
           // 明确受限后的原任务逐份完成初读、补核和提交，避免补核排在大量新初读之后。
           // 普通批次仍使用自适应并发；这不是降低正常任务的并发上限。
-          const concurrency = job.requestLimitRecovery ? 1 : this.concurrencyOptions.reportReads ?? MAX_PARALLEL_REPORT_READS;
+          // 同一批遇到繁忙就逐份续读，避免运行时升档后又把长请求挤进网关队列。
+          const concurrency = job.requestLimitRecovery || job.modelBusyRetry
+            ? 1 : this.concurrencyOptions.reportReads ?? MAX_PARALLEL_REPORT_READS;
           const processDocument = async (documentId: string) => {
             if (reportReadBusyFailure) throw reportReadBusyFailure;
             store.assertJobExecutionActive(executionGuard, documentId);
@@ -426,13 +532,15 @@ export class ProcessingJobRunner extends EventEmitter {
             }
           }
           activeAiPreferences = analysisAiPreferences;
+          analysisTokenLimits = await readTokenLimits(analysisAiPreferences);
+          const effectiveAnalysisModel = resolveEffectiveModelId(analysisAiPreferences);
           const assessment = await new MemberAssessmentPipeline(
             store, jobRuntime, (stage) => {
               store.updateJobStage(job.id, stage);
               this.emit('changed');
             }, executionGuard, job.documentIds[0]!,
-            analysisAiPreferences.modelId, analysisAiPreferences.reasoningEffort,
-            undefined, analysisAiPreferences.webSearchEnabled === true, this.knowledgeTransport, 'model'
+            effectiveAnalysisModel, analysisAiPreferences.reasoningEffort,
+            undefined, analysisAiPreferences.webSearchEnabled === true, this.knowledgeTransport, 'model', analysisTokenLimits
           ).process(job.personId);
           if ('repairDiagnostics' in assessment && assessment.repairDiagnostics) {
             turnUsage.memberAssessmentRepairDiagnostics = assessment.repairDiagnostics;
@@ -479,21 +587,33 @@ export class ProcessingJobRunner extends EventEmitter {
           const failure = getCodexTurnFailureDetails(error);
           if (failure) turnUsage.safeRuntimeFailure = {
             code: failure.code, safeReason: failure.safeReason,
-            modelId: activeAiPreferences.modelId, reasoningEffort: activeAiPreferences.reasoningEffort,
+            modelId: resolveEffectiveModelId(activeAiPreferences), reasoningEffort: activeAiPreferences.reasoningEffort,
             ...(failure.serviceCode ? { serviceCode: failure.serviceCode } : {}),
             ...(failure.httpStatus === undefined ? {} : { httpStatus: failure.httpStatus })
           };
           const runtimeFailureCode = localResourceFailureCode(error)
             ?? failure?.code ?? (error instanceof Error ? error.message : 'JOB_FAILED');
           let code = runtimeFailureCode;
+          if ([DEVICE_SLEEP_BEFORE_SEND, DEVICE_SLEEP_DIRECT_API_ABORTED, DEVICE_SLEEP_INTERRUPTED].includes(code)) {
+            try {
+              store.requeueJobAfterDeviceSleep({ guard: executionGuard, analysisAiPreferences, usage: {
+                ...turnUsage, attemptDurationMs: Math.max(0, Date.now() - attemptStartedAtMs)
+              } });
+              this.emit('changed');
+              continue;
+            } catch (guardError) {
+              code = guardError instanceof Error ? guardError.message : 'JOB_FAILED';
+            }
+          }
           const isRequestLimitFailure = failure?.httpStatus === 429
             || ['CODEX_QUOTA_EXHAUSTED', 'CODEX_RATE_LIMITED', 'CODEX_REQUEST_LIMITED_UNKNOWN'].includes(code);
-          let state = this.runtime.getState();
+          const activeTarget = runtimeStateTarget(activeAiPreferences);
+          let state = this.runtime.getState(activeTarget);
           let refreshedQuota = false;
           if (isRequestLimitFailure) {
             // 429 不等于额度耗尽。仅刷新一次账户状态，不用旧缓存猜原因，也不重发健康资料。
-            try { state = await this.runtime.refreshAccount(); refreshedQuota = true; }
-            catch { state = this.runtime.getState(); }
+            try { state = await this.runtime.refreshAccount(activeTarget); refreshedQuota = true; }
+            catch { state = this.runtime.getState(activeTarget); }
           }
           // 刷新或忙碌回执都不是恢复授权的理由；异步读取后再次检查取消、撤权及账户切换。
           if (failure?.modelBusy || isRequestLimitFailure) {
@@ -501,7 +621,7 @@ export class ProcessingJobRunner extends EventEmitter {
             catch (guardError) { code = guardError instanceof Error ? guardError.message : 'JOB_FAILED'; }
             if (code === runtimeFailureCode
               && state.status === 'connected' && state.displayLabel
-              && stableHash({ provider: 'codex-chatgpt', displayLabel: state.displayLabel }) !== accountFingerprint) {
+              && healthAccountFingerprint(state) !== accountFingerprint) {
               code = 'JOB_AUTH_ACCOUNT_CHANGED';
             }
           }
@@ -511,10 +631,19 @@ export class ProcessingJobRunner extends EventEmitter {
           }
           const confirmedTemporaryLimit = code === 'CODEX_RATE_LIMITED' && failure?.code === 'CODEX_RATE_LIMITED' && refreshedQuota
             && (state.quota.status === 'available' || state.quota.status === 'low');
-          if ((code === 'CODEX_MODEL_BUSY' && state.quota.status !== 'exhausted' || confirmedTemporaryLimit)
-            && state.status === 'connected') {
+          const directApi = resolveEffectiveConnectionMode(activeAiPreferences) === 'direct_api';
+          const gatewayQueueRequestSignature = code === 'CODEX_MODEL_BUSY' && directApi
+            && activeAiPreferences.apiProvider === 'openai_compatible'
+            ? gatewayQueueSignatures.get(error) : undefined;
+          const queueReceipt = gatewayQueueRequestSignature ? store.getRuntimeTurnRecovery(executionGuard, gatewayQueueRequestSignature) : null;
+          const confirmedQueueRejection = queueReceipt?.gatewayQueueRejectionCount !== undefined && queueReceipt.threadId === failure?.threadId
+            && queueReceipt.turnId === failure?.turnId;
+          const canRetryBusy = code === 'CODEX_MODEL_BUSY' && state.quota.status !== 'exhausted'
+            && (!directApi || confirmedQueueRejection);
+          if ((canRetryBusy || confirmedTemporaryLimit) && state.status === 'connected') {
             const retry = store.finishModelBusyAttempt({ guard: executionGuard, analysisAiPreferences,
               reasonCode: confirmedTemporaryLimit ? 'CODEX_RATE_LIMITED' : 'CODEX_MODEL_BUSY',
+              ...(confirmedQueueRejection && gatewayQueueRequestSignature ? { gatewayQueueRequestSignature } : {}),
               ...(failure?.threadId ? { threadId: failure.threadId } : {}),
               ...(failure?.turnId ? { turnId: failure.turnId } : {}), usage: turnUsage });
             if (retry.status === 'failed') this.emit('terminal', { jobId: job.id, status: retry.status });

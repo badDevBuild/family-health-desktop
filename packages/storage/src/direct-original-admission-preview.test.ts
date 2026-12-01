@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import type Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ObservationCandidate, ReportMetadataCandidate, SourceManifest, SourceSpan } from '@contracts';
-import { projectDirectOriginalCandidateFields } from '@core';
+import { DIRECT_ORIGINAL_RANGE_REVIEW_BLOCK, DIRECT_ORIGINAL_RANGE_REVIEW_REASON,
+  projectDirectOriginalCandidateFields, type DirectOriginalFieldAdmissionReview } from '@core';
 import { WorkspaceStore, type PublishFactsInput } from './index.js';
 
 const fixtures: Array<{ store: WorkspaceStore; root: string }> = [];
@@ -13,18 +14,19 @@ afterEach(() => {
   for (const { store, root } of fixtures.splice(0)) { store.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-function fixture() {
+function fixture(mediaType: SourceManifest['mediaType'] = 'image/png') {
   const root = mkdtempSync(join(tmpdir(), 'direct-admission-preview-synthetic-'));
   const store = new WorkspaceStore({ rootDirectory: root, now: () => new Date('2026-01-01T00:00:00Z') });
   fixtures.push({ store, root });
   const person = store.createPerson({ displayName: '合成预检成员' });
   const other = store.createPerson({ displayName: '另一合成成员' });
-  const source = store.putSourceObject({ bytes: Buffer.from('仅测试使用的合成原件'), mediaType: 'image/png', displayName: 'synthetic.png' });
+  const displayName = mediaType === 'application/pdf' ? 'synthetic.pdf' : 'synthetic.png';
+  const source = store.putSourceObject({ bytes: Buffer.from('仅测试使用的合成原件'), mediaType, displayName });
   const { documentId } = store.registerImportedDocument({ personId: person.id, sourceObjectId: source.id });
   const page: SourceSpan = { id: randomUUID(), documentId, spanKind: 'image', page: 1, blockId: 'direct-original-page:1',
     lineStart: null, lineEnd: null, quote: null, readability: 'unreadable' };
-  const manifest: SourceManifest = { id: randomUUID(), sourceObjectId: source.id, sha256: source.sha256, mediaType: 'image/png',
-    originalDisplayName: 'synthetic.png', totalUnits: 1, coveredUnitIndexes: [0], spans: [page],
+  const manifest: SourceManifest = { id: randomUUID(), sourceObjectId: source.id, sha256: source.sha256, mediaType,
+    originalDisplayName: displayName, totalUnits: 1, coveredUnitIndexes: [0], spans: [page],
     normalizerVersion: 'direct-original-preparation-v1', conversionWarnings: [], createdAt: '2026-01-01T00:00:00Z' };
   store.saveSourceManifest(manifest);
   const consentId = store.createManualProcessingConsent({ documentIds: [documentId], personIds: [person.id],
@@ -87,8 +89,67 @@ function fixture() {
       tables: db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all()
         .map((row) => String((row as { name: string }).name)).map((name) => [name, db.prepare(`SELECT * FROM ${name} ORDER BY rowid`).all()]) };
   };
-  return { store, db, source, person, other, documentId, manifest, excerpt, candidate, observation, memoryManifest, preview, save, publish, append, state };
+  return { store, db, source, person, other, documentId, manifest, excerpt, candidate, observation, memoryManifest, preview, save, publish, append, state, guard };
 }
+
+describe('已保存结果的原页矛盾待核', () => {
+  it('仅排除版本和原页证据吻合的一项，保留修订、原件和人工决定，重复提交不推进版本', () => {
+    const f = fixture('application/pdf');
+    const numeric = (name: string, decimal: string) => {
+      const finding = f.excerpt(name + '：' + decimal + ' mg/L');
+      return { finding, candidate: f.candidate(name, finding, {
+        value: { kind: 'numeric', rawText: decimal, decimal, comparator: 'eq' }, unitRaw: 'mg/L'
+      }) };
+    };
+    const disputed = numeric('合成原页待核项', '7');
+    const supported = numeric('合成同报告有据项', '11');
+    const manuallyAccepted = numeric('合成人工复核项', '19');
+    const userAcceptanceId = f.store.saveAcceptanceDecision({
+      actor: 'user', method: 'user_resolution', decision: 'accept', rulesVersion: 'synthetic',
+      inputSignature: 'synthetic-user-check', outputHash: 'synthetic-user-accept', reviewRef: null
+    });
+    f.save(f.memoryManifest(disputed.finding, supported.finding, manuallyAccepted.finding));
+    f.store.publishFacts({
+      personId: f.person.id, documentId: f.documentId, documentCommitKey: 'a'.repeat(64), changeSetHash: 'b'.repeat(64),
+      expectedRevision: 0, summary: '合成原页待核测试', executionGuard: f.guard,
+      observations: [f.observation(disputed.candidate), f.observation(supported.candidate),
+        { ...f.observation(manuallyAccepted.candidate), acceptanceId: userAcceptanceId }]
+    });
+    const before = f.store.listAcceptedObservations(f.person.id);
+    const disputedObservation = before.find((row) => row.sourceSpanId === disputed.finding.id)!;
+    f.store.setObservationConceptMapping({ personId: f.person.id, observationId: disputedObservation.id,
+      conceptId: 'renal-creatinine', reason: '合成人工标注' });
+    const control = f.store.listAcceptedObservations(f.person.id).filter((row) => row.id !== disputedObservation.id);
+    const [proof] = f.store.listObservationPageEvidenceCandidates(f.person.id)
+      .filter((row) => row.observationId === disputedObservation.id);
+    expect(proof).toMatchObject({ page: 1, sourceObjectId: f.source.id, originalSha256: f.source.sha256 });
+    expect(f.store.listObservationPageEvidenceCandidates(f.person.id)).toHaveLength(2);
+    const receipt = { ...proof!, proofSha256: 'd'.repeat(64) };
+    const scope = { personId: f.person.id, factRevision: f.store.getFactRevision(f.person.id),
+      contextRevision: f.store.getClinicalContextRevision(f.person.id), reviewScopeSignature: f.store.getOpenReviewScopeSignature(f.person.id) };
+    const tables = ['observations', 'observation_revisions', 'documents', 'source_objects', 'source_spans',
+      'source_manifest_spans', 'acceptance_decisions', 'concept_mapping_corrections'];
+    const historicalRecords = () => tables.map((table) => f.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
+    const history = historicalRecords();
+    expect(f.store.holdContradictedObservationPageEvidence(f.person.id, [{ ...receipt, revisionSignature: 'e'.repeat(64) },
+      { ...receipt, originalSha256: 'f'.repeat(64) }]).heldObservationIds).toEqual([]);
+    expect(f.store.holdContradictedObservationPageEvidence(f.other.id, [receipt]).heldObservationIds).toEqual([]);
+    expect(f.store.holdContradictedObservationPageEvidence(f.person.id, [receipt, receipt])).toEqual({
+      heldObservationIds: [disputedObservation.id], factRevision: scope.factRevision + 1
+    });
+    expect(f.store.listAcceptedObservations(f.person.id)).toEqual(control);
+    expect(f.store.listActiveObservationEvidenceHolds(f.person.id)).toEqual([expect.objectContaining({
+      observationId: disputedObservation.id, observationRevision: proof!.observationRevision, sourceSpanId: disputed.finding.id
+    })]);
+    expect(f.store.listOpenExtractionReviewIssues()).toHaveLength(1);
+    expect(f.store.getObservationEvidenceHoldCoverage(scope)).toEqual({ observationIds: [disputedObservation.id] });
+    expect(f.store.getObservationEvidenceHoldCoverage({ ...scope, reviewScopeSignature: 'stale' })).toBeNull();
+    expect(f.store.holdContradictedObservationPageEvidence(f.person.id, [receipt])).toEqual({
+      heldObservationIds: [], factRevision: scope.factRevision + 1
+    });
+    expect(historicalRecords()).toEqual(history);
+  });
+});
 
 const heldKeys = (items: ObservationCandidate[]) => items.map((item) => item.localKey).sort();
 const metadataFor = (date: SourceSpan, role: 'examined' | 'report_issued' = 'examined', value = '2026-01-02'): ReportMetadataCandidate => ({
@@ -97,6 +158,64 @@ const metadataFor = (date: SourceSpan, role: 'examined' | 'report_issued' = 'exa
 });
 
 describe('直接原件接纳预检与正式保存共享计划', () => {
+  it('参考范围待核时原值与独立检测下限入账，待核字段留在原件范围并经重开与重复保存保持', () => {
+    const f = fixture();
+    const finding = f.excerpt('合成项目甲：<4 临时单位');
+    const limit = f.excerpt('检测下限\t4', 'context');
+    const candidate = f.candidate('合成项目甲', finding, {
+      value: { kind: 'numeric', rawText: '<4', decimal: '4', comparator: 'lt' },
+      unitRaw: '临时单位', referenceRangeRaw: '9–11', reportedAbnormalFlag: 'low',
+      issues: [{ code: DIRECT_ORIGINAL_RANGE_REVIEW_BLOCK, message: '参考范围待核' }]
+    });
+    const noRangeFinding = f.excerpt('合成项目乙：12 临时单位');
+    const blankRange = f.excerpt('参考范围栏空白', 'context');
+    const noRange = f.candidate('合成项目乙', noRangeFinding, {
+      value: { kind: 'numeric', rawText: '12', decimal: '12', comparator: 'eq' }, unitRaw: '临时单位'
+    });
+    const manifest = f.memoryManifest(finding, limit, noRangeFinding, blankRange);
+    const referenceRangeReview = { fieldPath: 'referenceRangeRaw', reasonCodes: [DIRECT_ORIGINAL_RANGE_REVIEW_REASON],
+      evidence: [{ sourceSpanId: limit.id, quote: limit.quote }] };
+    const projection = projectDirectOriginalCandidateFields(candidate, manifest,
+      { personConsistent: true, overwritesUserLockedValue: false, referenceRangeReview });
+    const fieldReviews: DirectOriginalFieldAdmissionReview[] = [{ kind: 'candidate', original: candidate, fields: projection.reviews }];
+    const observation = { ...f.observation(projection.candidate), candidate, referenceRangeStatus: 'pending_review' as const,
+      detectionLimitRaw: '4', detectionLimitEvidence: [{ sourceSpanId: limit.id, quote: '4' }] };
+    const noRangeObservation = { ...f.observation(noRange), referenceRangeStatus: 'not_printed' as const,
+      referenceRangeEvidence: [{ sourceSpanId: blankRange.id, quote: blankRange.quote }] };
+    const before = f.state();
+    const preview = (observations: PublishFactsInput['observations'], reviews = fieldReviews) =>
+      f.store.previewDirectOriginalAdmission({ personId: f.person.id, documentId: f.documentId,
+        manifest, observations, fieldReviews: reviews });
+    expect(preview([observation, noRangeObservation])).toMatchObject({ acceptedCount: 2, held: [] });
+    expect(() => preview([{ ...observation, rawText: '<5' }])).toThrow('DIRECT_ORIGINAL_FIELD_PROJECTION_INVALID');
+    expect(() => preview([{ ...observation, abnormalFlag: 'normal' }])).toThrow('DIRECT_ORIGINAL_FIELD_PROJECTION_INVALID');
+    expect(() => preview([{ ...observation, detectionLimitRaw: '3' }])).toThrow('DIRECT_ORIGINAL_REFERENCE_DETAILS_INVALID');
+    expect(() => preview([observation], [])).toThrow('DIRECT_ORIGINAL_REFERENCE_DETAILS_INVALID');
+    expect(f.state()).toEqual(before);
+    f.save(manifest);
+    const scope = f.store.getOpenReviewScopeSignature(f.person.id);
+    const input: PublishFactsInput = { personId: f.person.id, documentId: f.documentId, expectedRevision: 0,
+      summary: '合成范围发布', documentCommitKey: 'r'.repeat(64), changeSetHash: 's'.repeat(64),
+      observations: [observation, noRangeObservation],
+      unresolvedReview: { kind: 'coverage_gap', evidenceRefs: [limit.id], reasonCodes: referenceRangeReview.reasonCodes, fieldReviews } };
+    expect(f.store.publishFacts(input)).toMatchObject({ heldCount: 0, duplicateCount: 0, idempotent: false });
+    const facts = f.store.listAcceptedObservations(f.person.id);
+    expect(facts.find((fact) => fact.originalName === candidate.originalName)).toMatchObject({
+      referenceRange: null, referenceRangeStatus: 'pending_review', detectionLimitRaw: '4',
+      rawText: '<4', decimalValue: '4', qualifier: 'lt', unit: '临时单位', abnormalFlag: 'unknown', sourceSpanId: finding.id
+    });
+    expect(facts.find((fact) => fact.originalName === noRange.originalName)?.referenceRangeStatus).toBe('not_printed');
+    expect(f.store.listOpenExtractionReviewIssues()[0]?.fieldReviews).toEqual(fieldReviews);
+    expect(f.store.getOpenReviewScopeSignature(f.person.id)).not.toBe(scope);
+    expect(f.store.publishFacts(input).idempotent).toBe(true);
+    f.store.close();
+    const reopened = new WorkspaceStore({ rootDirectory: f.store.rootDirectory });
+    try {
+      expect(reopened.listAcceptedObservations(f.person.id)).toEqual(facts);
+      expect(reopened.listOpenExtractionReviewIssues()[0]?.fieldReviews).toEqual(fieldReviews);
+    } finally { reopened.close(); }
+  });
+
   it.each(['absent', 'added_binding', 'changed_value'] as const)('可选来源绑定%s时日期投影不会哈希空值；真实差异仍拒绝', mode => {
     const f = fixture(); const finding = f.excerpt('合成项目 合成结果');
     const bound = f.candidate('合成项目', finding, { clinicalDate: '2024-02-02' });

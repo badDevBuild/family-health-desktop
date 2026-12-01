@@ -71,7 +71,8 @@ export const READABLE_ASSESSMENT_VERSIONS = [
   ['member-assessment-v64', 'lean-health-v3.74+assessment-validation-v52'],
   ['member-assessment-v65', 'lean-health-v3.75+assessment-validation-v53'],
   // 收回 Antigravity 专用的门禁放宽：引用只许删减、按下标硬绑取消、复核口径回到统一提示词。
-  ['member-assessment-v66', 'lean-health-v3.76+assessment-validation-v53']
+  ['member-assessment-v66', 'lean-health-v3.76+assessment-validation-v53'],
+  ['member-assessment-v67', 'lean-health-v3.77+assessment-validation-v53']
 ] as const;
 
 const readableVersionKeys = new Set<string>(READABLE_ASSESSMENT_VERSIONS.map((pair) => JSON.stringify(pair)));

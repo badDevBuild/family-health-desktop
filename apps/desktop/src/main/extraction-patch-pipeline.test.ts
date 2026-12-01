@@ -1,12 +1,8 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { ExtractionResult, ExtractionRepairV1, ObservationCandidate, SourceSpan } from '@contracts';
 import type { DocumentExtractionBundle, WorkspaceStore } from '@storage';
 import { DocumentExtractionPipeline } from './processing-pipeline.js';
 import { syntheticExtractionRepair } from './extraction-repair.fixture.js';
-import * as sourceNormalization from './source-normalization.js';
 
 function fixture() {
   const source = '合成检验甲 9 U/L\n合成检验乙 7 U/L';
@@ -127,48 +123,20 @@ describe('提取P03按目标补丁完成后再接纳', () => {
     expect(f.publishFacts.mock.calls[0]![0].observations[0]).toMatchObject({ rawText: '<2.50E+02', decimalValue: '250', qualifier: 'lt', unit: 'U/L' });
   });
 
-  it('可定位疑点先独立区域重读一次，辅助依据不增加检查页或必覆盖项', async () => {
+  it('旧局部识别片段只能供历史查看，不能进入新请求或用于补丁接纳', async () => {
     const f = fixture();
-    const root = mkdtempSync(join(tmpdir(), 'synthetic-extraction-region-'));
-    f.bundle.sourcePath = join(root, 'synthetic-image.png');
-    writeFileSync(f.bundle.sourcePath, Buffer.from('pure synthetic source; mocked recognizer'));
-    f.bundle.manifest.mediaType = 'image/png';
-    f.bundle.manifest.normalizerVersion = 'image-v1+local-visual-evidence-v1+local-visual-layout-v2+local-visual-geometry-v1';
-    const originalSpan = f.bundle.manifest.spans[0]!;
-    originalSpan.spanKind = 'image';
-    originalSpan.visualEvidence = { version: 1, engine: 'apple-vision-local-v1', layoutVersion: 'local-visual-layout-v2',
-      coordinateSystem: 'normalized-bottom-left', reading: { mode: 'full_image', fallbackUsed: false }, omittedBoxes: [], rows: [
-        { line: 1, text: '合成检验甲 9 U/L', bounds: [0.1, 0.7, 0.7, 0.05], boxes: [{ text: '合成检验甲 9 U/L', confidence: 0.99, bounds: [0.1, 0.7, 0.7, 0.05] }] },
-        { line: 2, text: '合成检验乙 7 U/L', bounds: [0.1, 0.5, 0.7, 0.05], boxes: [{ text: '合成检验乙 7 U/L', confidence: 0.99, bounds: [0.1, 0.5, 0.7, 0.05] }] }
-      ] };
-    const reread = vi.spyOn(sourceNormalization, 'rereadStoredSourceRegion').mockImplementation(async (input) => ({
-      readSpanId: 'synthetic-region', diagnostic: { code: 'LOCAL_VISUAL_REGION_READ', attempts: 1 },
-      manifest: { ...input.manifest, normalizerVersion: `${input.manifest.normalizerVersion}+local-visual-region-v1`,
-        spans: [...input.manifest.spans, { ...originalSpan, id: 'synthetic-region', blockId: 'local-vision-region:synthetic-span',
-          quote: '合成检验甲 9 U/L', lineStart: 1, lineEnd: 1, visualEvidence: { ...originalSpan.visualEvidence!,
-            reading: { mode: 'region', regionBounds: [0.09, 0.69, 0.72, 0.08], fallbackUsed: false }, rows: [originalSpan.visualEvidence!.rows[0]!] } }] }
-    }));
-    const append = vi.fn((manifest: DocumentExtractionBundle['manifest']) => { f.bundle.manifest = manifest; });
-    Object.assign(f.store, { appendLocalVisualEvidenceForReprocessing: append });
-    try {
-      const { result } = await run(f, (patch) => {
-        const entry = patch.results[0]!;
-        if (entry.nodeType === 'candidate' && entry.decision.verdict === 'replace') {
-          entry.decision.replacement.evidence = [{ sourceSpanId: 'synthetic-region', quote: '合成检验甲 9 U/L' }];
-        }
-        return patch;
-      });
-      expect(result).toMatchObject({ status: 'published', candidateCount: 2 });
-      expect(reread).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sourceSpanId: 'synthetic-span', lineStart: 1, lineEnd: 1 }));
-      expect(append).toHaveBeenCalledOnce();
-      expect(f.bundle.manifest.totalUnits).toBe(1);
-      expect(f.bundle.manifest.coveredUnitIndexes).toEqual([0]);
-      expect(f.bundle.manifest.spans[0]).toBe(originalSpan);
-      expect(f.publishFacts.mock.calls[0]![0].observations[0]!.sourceSpanId).toBe('synthetic-region');
-    } finally {
-      reread.mockRestore();
-      rmSync(root, { recursive: true, force: true });
-    }
+    f.bundle.manifest.spans.push({ ...f.bundle.manifest.spans[0]!, id: 'old-region',
+      blockId: 'local-vision-region:synthetic-span', quote: '仅旧识别可见的字' });
+    const { result, runtime } = await run(f, patch => {
+      const first = patch.results[0]!;
+      if (first.nodeType === 'candidate' && first.decision.verdict === 'replace') {
+        first.decision.replacement.evidence = [{ sourceSpanId: 'old-region', quote: '仅旧识别可见的字' }];
+      }
+      return patch;
+    });
+    expect(result).toMatchObject({ status: 'partial', candidateCount: 1 });
+    for (const [input] of runtime.runStructuredTurn.mock.calls) expect(input.prompt).not.toContain('仅旧识别可见的字');
+    expect(f.publishFacts.mock.calls[0]![0].observations.map(item => item.rawText)).toEqual(['7']);
   });
 
   it('输出分组始终读取全报告原文，后页可引用首页身份和检查日但不复制其他页结果', async () => {

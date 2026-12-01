@@ -64,6 +64,22 @@ describe('成员综合资料无损传输', () => {
     expect(expandMemberEvidence(transport.packet, transport.referenceIds)).toEqual(source);
   });
 
+  it('预算不足时可为较小的混合字段包启用共享编码，保留顺序和可选检查条件', () => {
+    const source = fixture();
+    const fact = source.facts[0]!;
+    source.facts = Array.from({ length: 100 }, (_, index) => ({ ...fact,
+      observationId: `synthetic-observation-${String(index).padStart(5, '0')}`,
+      ...(index % 2 ? { clinicalContext: { version: 1 as const, status: 'complete' as const,
+        conditions: [{ sourceSpanId: source.evidenceCatalog[0]!.sourceSpanId!, quote: '原检查条件仅适用于所列日期及部位。' }] } } : {}) }));
+    const legacy = createMemberEvidenceTransport(source);
+    const shared = createMemberEvidenceTransport(source, true);
+    expect(legacy.packet.format).toBe('member-evidence-table-v1');
+    expect(shared.packet.format).toBe('member-evidence-table-v2');
+    expect(Buffer.byteLength(JSON.stringify(shared.packet))).toBeLessThan(Buffer.byteLength(JSON.stringify(legacy.packet)));
+    expect(expandMemberEvidence(shared.packet, shared.referenceIds)).toEqual(source);
+    expect(shared.referenceIds).toEqual(legacy.referenceIds);
+  });
+
   it('短编号只替换 ID 字段，不改正文；未知引用不能被伪造为有效依据', () => {
     const source = fixture();
     source.existingActions.push({ id: 'ref:1', title: '合成事项', detail: '', status: 'open', systemIds: [] });
@@ -115,9 +131,9 @@ describe('成员综合资料无损传输', () => {
     const transport = createMemberEvidenceTransport(source);
     const hash = (text: string) => createHash('sha256').update(text).digest('hex');
     expect(hash(JSON.stringify(transport))).toBe('69cebc749cc3b3e8370b44f125a8e99b7534e952f75d7149931e1778a637f39e');
-    expect(hash(buildP02Prompt({}, transport.packet))).toBe('09c62faea5f274ba5d2632d9b080d048132ab898015389121cb0ff98c2995452');
+    expect(hash(buildP02Prompt({}, transport.packet))).toBe('75aac240d41bb027f9f10370577852f19cf97acb9ab81bac4c8955743238cf64');
     expect(hash(buildP03Prompt({ stage: 'assessment' }, transport.packet, {})))
-      .toBe('daabbbb9ea2a757734215fba569d5c3c4fb2811c6a03604add48837c7b6073c7');
+      .toBe('21ed4f0290fb2221688811d44790042292beaaefe0df822de76e4e557bddc6b5');
     expect(hash(buildComparisonCompletionPrompt({}, transport.packet)))
       .toBe('7eb828a1fa8f0abfe32ad8739d1146cbd01065ef3549335dcaceb57535d0f0bc');
   });

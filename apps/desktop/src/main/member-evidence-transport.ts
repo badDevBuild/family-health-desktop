@@ -56,7 +56,8 @@ function mapReferences<T>(value: T, mapping: ReadonlyMap<string, string>, key = 
   return value;
 }
 
-export function createMemberEvidenceTransport<T extends { evidenceCatalog: unknown[] }>(input: T): MemberEvidenceTransport {
+export function createMemberEvidenceTransport<T extends { evidenceCatalog: unknown[] }>(input: T,
+  tryShared = false): MemberEvidenceTransport {
   const ids = new Set<string>();
   const collect = (value: unknown, key = ''): void => {
     if (typeof value === 'string' && isReferenceKey(key)) ids.add(value);
@@ -73,13 +74,15 @@ export function createMemberEvidenceTransport<T extends { evidenceCatalog: unkno
   const aliased = mapReferences(input, aliases);
   const legacy = compactMemberEvidence(aliased);
   let packet: CompactMemberEvidence = legacy;
-  const legacyChars = JSON.stringify(legacy).length;
-  if (legacyChars >= SHARED_EVIDENCE_THRESHOLD_CHARS) {
+  const legacyJson = JSON.stringify(legacy);
+  if (tryShared || legacyJson.length >= SHARED_EVIDENCE_THRESHOLD_CHARS) {
     // 仅完全相同的字符串/对象共享，记录顺序、字段、空值和引用出现次数全部保留。
     const shared: CompactMemberEvidenceV2 = {
       ...compactReviewMaterial(aliased), format: SHARED_MEMBER_EVIDENCE_TRANSPORT_VERSION
     };
-    if (JSON.stringify(shared).length < legacyChars) packet = shared;
+    const sharedJson = JSON.stringify(shared);
+    const size = (value: string) => tryShared ? Buffer.byteLength(value, 'utf8') : value.length;
+    if (size(sharedJson) < size(legacyJson)) packet = shared;
   }
   return {
     packet,

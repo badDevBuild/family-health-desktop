@@ -1,6 +1,6 @@
 import { PassThrough } from 'node:stream';
 import { describe, expect, it } from 'vitest';
-import { CodexRpcClient, redactSensitiveLog, type JsonRpcTransport } from './index.js';
+import { buildCrossPlatformSafeEnv, CodexRpcClient, redactSensitiveLog, type JsonRpcTransport } from './index.js';
 
 function createHarness() {
   const toServer = new PassThrough();
@@ -77,8 +77,49 @@ describe('Codex RPC framing', () => {
     expect(terminated).toBe(true);
   });
 
-  it('日志脱敏认证信息', () => {
+  it('日志脱敏认证信息与各平台 API Key', () => {
     expect(redactSensitiveLog('Authorization: Bearer abc.def.ghi')).not.toContain('abc.def.ghi');
+    expect(redactSensitiveLog('key=sk-proj-1234567890abcdef and AIzaSyD1234567890abcdefghijk')).not.toContain('sk-proj-');
+    expect(redactSensitiveLog('x-api-key: secret-ant-token')).not.toContain('secret-ant-token');
+  });
+
+  it('跨平台安全环境保留 Windows 核心变量与代理证书，自动兜底 HOME 并剔除宿主无关密钥', () => {
+    const winEnv = buildCrossPlatformSafeEnv(
+      {
+        SystemRoot: 'C:\\Windows',
+        WINDIR: 'C:\\Windows',
+        COMSPEC: 'C:\\Windows\\System32\\cmd.exe',
+        USERPROFILE: 'C:\\Users\\alice',
+        APPDATA: 'C:\\Users\\alice\\AppData\\Roaming',
+        LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local',
+        TEMP: 'C:\\Users\\alice\\AppData\\Local\\Temp',
+        TMP: 'C:\\Users\\alice\\AppData\\Local\\Temp',
+        HOMEDRIVE: 'C:',
+        HOMEPATH: '\\Users\\alice',
+        Path: 'C:\\Windows\\System32;C:\\Users\\alice\\AppData\\Roaming\\npm',
+        HTTPS_PROXY: 'http://127.0.0.1:7890',
+        SSL_CERT_FILE: 'C:\\certs\\corp-ca.pem',
+        OPENAI_API_KEY: 'sk-should-not-leak',
+        GITHUB_TOKEN: 'ghp-should-not-leak'
+      },
+      {
+        defaultLang: 'zh_CN.UTF-8',
+        proxyEnv: { NO_PROXY: 'localhost,127.0.0.1' },
+        overrides: { CODEX_HOME: 'C:\\Users\\alice\\.family-health\\codex' }
+      }
+    );
+
+    expect(winEnv.SystemRoot).toBe('C:\\Windows');
+    expect(winEnv.USERPROFILE).toBe('C:\\Users\\alice');
+    expect(winEnv.APPDATA).toBe('C:\\Users\\alice\\AppData\\Roaming');
+    expect(winEnv.HOME).toBe('C:\\Users\\alice');
+    expect(winEnv.PATH).toBe('C:\\Windows\\System32;C:\\Users\\alice\\AppData\\Roaming\\npm');
+    expect(winEnv.HTTPS_PROXY).toBe('http://127.0.0.1:7890');
+    expect(winEnv.NO_PROXY).toBe('localhost,127.0.0.1');
+    expect(winEnv.SSL_CERT_FILE).toBe('C:\\certs\\corp-ca.pem');
+    expect(winEnv.CODEX_HOME).toBe('C:\\Users\\alice\\.family-health\\codex');
+    expect(winEnv.OPENAI_API_KEY).toBeUndefined();
+    expect(winEnv.GITHUB_TOKEN).toBeUndefined();
   });
 
   it('App Server 的 error 重连通知不会触发 Node 未处理异常', async () => {

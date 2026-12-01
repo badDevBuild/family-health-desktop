@@ -2,9 +2,13 @@ import { healthClaimTitle } from '@contracts';
 import type { BodySystemId, DashboardSnapshot, ExportMemberSummaryInput, MemberAssessmentSnapshotV3 } from '@contracts';
 import type { AcceptedObservationSummary } from '@storage';
 
+export const MEDICAL_DISCLAIMER_TEXT =
+  '本摘要由 AI 辅助整理自个人检查原件，仅供参考，不构成医疗诊断、处方或调药依据；如有急症或不适请及时线下就医。';
+
 export interface MemberSummaryData {
   schemaVersion: 1;
   exportedAt: string;
+  medicalDisclaimer?: string;
   member: {
     id: string;
     displayName: string;
@@ -18,6 +22,7 @@ export interface MemberSummaryData {
     summary: string | null;
     // 追加可选字段，仍可读取旧版只含 summary 的摘要。
     headline?: string | null;
+    scopeNote?: string | null;
     limitations?: string[];
     systems?: Array<{ name: string; headline: string; summary: string; limitations: string[] }>;
     findings?: Array<{
@@ -99,6 +104,18 @@ function diagnosticContext(status: MemberAssessmentSnapshotV3['claims'][number][
   return null;
 }
 
+function resolveAssessmentReferenceDate(
+  assessment: MemberAssessmentSnapshotV3 | null,
+  exportedAt: string
+): string {
+  const refDate = assessment?.generationContext?.analysisReferenceDate?.trim();
+  if (refDate) return refDate;
+  const generatedAt = typeof assessment?.generatedAt === 'string' ? assessment.generatedAt.trim() : '';
+  if (generatedAt.length >= 10) return generatedAt.slice(0, 10);
+  const exportedDay = exportedAt.trim().slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(exportedDay) ? exportedDay : '当前导出时';
+}
+
 export function buildMemberSummaryData(
   snapshot: DashboardSnapshot,
   input: Pick<ExportMemberSummaryInput, 'personId' | 'dateFrom' | 'dateTo'>,
@@ -108,10 +125,20 @@ export function buildMemberSummaryData(
 ): MemberSummaryData {
   const person = snapshot.persons.find((item) => item.id === input.personId);
   if (!person) throw new Error('PERSON_NOT_FOUND');
-  // V3 是全历史综合，不把它塞进只导出某一日期区间的文件中。
   const fullHistoryExport = input.dateFrom === null && input.dateTo === null;
-  const currentAssessment = fullHistoryExport && person.derivedStatus === 'current'
-    && memberAssessment?.personId === person.id && memberAssessment.status === 'current' ? memberAssessment : null;
+  const isPersonCurrent = person.derivedStatus === 'current';
+  const currentAssessment = isPersonCurrent
+    && memberAssessment?.personId === person.id
+    && memberAssessment.status === 'current'
+    ? memberAssessment
+    : null;
+  const effectiveSummary = isPersonCurrent
+    ? currentAssessment?.overview.summary ?? (memberAssessment ? null : person.assessmentSummary)
+    : null;
+  const hasActiveAssessmentContent = Boolean(currentAssessment || effectiveSummary);
+  const assessmentScopeNote = !fullHistoryExport && hasActiveAssessmentContent
+    ? `综合解读基于截至 ${resolveAssessmentReferenceDate(currentAssessment, exportedAt)} 的档案生成，下方仅列出所选日期范围内的检查记录`
+    : null;
   // 页面趋势只带最近窗口，导出正式入口必须传完整事实；旧调用保留原有字段兼容。
   const observations: MemberSummaryData['observations'] = completeObservations
     ? completeObservations.filter((item) => item.personId === person.id
@@ -158,10 +185,17 @@ export function buildMemberSummaryData(
   const unknownReportDateCount = completeObservations?.filter((item) => item.personId === person.id && item.clinicalDate === null).length ?? 0;
   if ((input.dateFrom || input.dateTo) && unknownReportDateCount > 0) warnings.push(`有 ${unknownReportDateCount} 条检查日期未记录的报告结果未纳入所选日期范围。`);
   if (person.derivedStatus === 'stale') warnings.push('健康解读待更新，本摘要未使用此前的健康解读。');
-  if (!fullHistoryExport) warnings.push('按日期筛选仅限制报告指标与本人补充；跨期综合及建议未纳入。后续事项和资料清单仍按成员列出。');
+  if (!fullHistoryExport) {
+    warnings.push(
+      assessmentScopeNote
+        ? `${assessmentScopeNote}；本人补充按所选日期筛选，后续事项和资料清单仍按成员列出。`
+        : '按日期筛选仅限制报告检查记录与本人补充；后续事项和资料清单仍按成员列出。'
+    );
+  }
   return {
     schemaVersion: 1,
     exportedAt,
+    medicalDisclaimer: MEDICAL_DISCLAIMER_TEXT,
     member: {
       id: person.id,
       displayName: person.displayName,
@@ -171,10 +205,10 @@ export function buildMemberSummaryData(
     },
     dateRange: { from: input.dateFrom, to: input.dateTo },
     assessment: {
-      status: fullHistoryExport ? person.derivedStatus : 'unavailable',
-      summary: fullHistoryExport && person.derivedStatus === 'current'
-        ? currentAssessment?.overview.summary ?? (memberAssessment ? null : person.assessmentSummary) : null,
+      status: hasActiveAssessmentContent ? 'current' : person.derivedStatus,
+      summary: effectiveSummary,
       headline: currentAssessment?.overview.headline ?? null,
+      scopeNote: assessmentScopeNote,
       // 不能假定摘要已经重复了这些条件。按原范围保留完整句子，不截字、不改写医学判断。
       limitations: currentAssessment ? [...new Set([...currentAssessment.overview.limitations, ...currentAssessment.limitations])] : [],
       systems: currentAssessment?.systems.map((system) => ({
@@ -211,7 +245,7 @@ export function buildMemberSummaryData(
       kind: action.kind
     })) ?? [],
     // V3 发布后不再把旧派生建议混入同一份导出；已采纳行动仍从 actionItems 单独列出。
-    lifestyleGuidance: (fullHistoryExport && person.derivedStatus === 'current' && !currentAssessment
+    lifestyleGuidance: (isPersonCurrent && !currentAssessment && !memberAssessment
       ? snapshot.guidance : []).filter((item) => item.personId === person.id).map((item) => ({
       title: item.title,
       detail: item.detail,
@@ -277,11 +311,16 @@ export function renderMemberSummaryHtml(summary: MemberSummaryData): string {
   const systems = (summary.assessment.systems ?? []).map((system) => `<article><span class="pill">${escapeHtml(system.name)}</span><h3>${escapeHtml(system.headline)}</h3><p>${escapeHtml(system.summary)}</p>${renderLimitations(system.limitations)}</article>`).join('');
   const findings = (summary.assessment.findings ?? []).map((finding) => `<article><h3>${escapeHtml(finding.title)}</h3>${finding.bodySystems.length ? `<span class="meta">${escapeHtml(finding.bodySystems.join(' · '))}</span>` : ''}${finding.diagnosticContext ? `<span class="pill blue">${escapeHtml(finding.diagnosticContext)}</span>` : ''}<p>${escapeHtml(finding.text)}</p><p>${escapeHtml(finding.rationale)}</p>${finding.materialUncertainty ? `<div class="conditions"><strong>仍需注意</strong><p>${escapeHtml(finding.materialUncertainty)}</p></div>` : ''}</article>`).join('');
   const questions = (summary.assessment.questions ?? []).map((question) => `<li><strong>${escapeHtml(question.question)}</strong><p>${escapeHtml(question.whyItMatters)}</p></li>`).join('');
+  const disclaimerText = summary.medicalDisclaimer ?? MEDICAL_DISCLAIMER_TEXT;
+  const scopeBanner = summary.assessment.scopeNote
+    ? `<p class="scope-note">${escapeHtml(summary.assessment.scopeNote)}</p>`
+    : '';
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${escapeHtml(summary.member.displayName)}的健康资料摘要</title><style>
-    :root{color:#39352f;background:#fbfaf7;font:15px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}*{box-sizing:border-box}body{max-width:920px;margin:0 auto;padding:44px 48px}header{padding:28px;border:1px solid #dfe8e2;border-radius:22px;background:#f0f7f3}h1{margin:4px 0 8px;font-size:30px}h2{margin:30px 0 12px;font-size:20px}h3{margin:8px 0 2px;font-size:15px}p{margin:5px 0;color:#625c54}.meta{display:flex;gap:12px;flex-wrap:wrap;color:#6d665e}.pill{display:inline-block;padding:3px 9px;border-radius:999px;color:#35644d;background:#dcefe5;font-size:12px}.blue{color:#365d7d;background:#e8f2fa}section{break-inside:avoid}article,li{break-inside:avoid}article{margin:10px 0;padding:14px;border:1px solid #e7e2da;border-radius:14px;background:#fff}table{width:100%;border-collapse:collapse;background:#fff}th,td{padding:9px;border-bottom:1px solid #e7e2da;text-align:left;vertical-align:top}th{color:#6d665e;font-size:12px}ul{padding-left:20px}li{margin:8px 0}li span{display:block;color:#837b71;font-size:12px}.warning{padding:16px;border-radius:14px;background:#fff6dc}.footer{margin-top:32px;padding-top:14px;border-top:1px solid #e7e2da;color:#837b71;font-size:12px}@media print{body{max-width:none;padding:20mm 16mm}header{background:#f0f7f3;-webkit-print-color-adjust:exact;print-color-adjust:exact}}
+    :root{color:#39352f;background:#fbfaf7;font:15px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}*{box-sizing:border-box}body{max-width:920px;margin:0 auto;padding:44px 48px}header{padding:28px;border:1px solid #dfe8e2;border-radius:22px;background:#f0f7f3}h1{margin:4px 0 8px;font-size:30px}h2{margin:30px 0 12px;font-size:20px}h3{margin:8px 0 2px;font-size:15px}p{margin:5px 0;color:#625c54}.meta{display:flex;gap:12px;flex-wrap:wrap;color:#6d665e}.pill{display:inline-block;padding:3px 9px;border-radius:999px;color:#35644d;background:#dcefe5;font-size:12px}.blue{color:#365d7d;background:#e8f2fa}.disclaimer{margin-top:16px;padding:14px 18px;border:1px solid #ead9b8;border-left:4px solid #c9963b;border-radius:14px;background:#fdf8ee;color:#5c4b2c;font-size:15px;line-height:1.6}.disclaimer strong{color:#4a3b20}.scope-note{margin:8px 0 12px;padding:10px 14px;border-radius:10px;background:#eef5f0;color:#35644d;font-size:14px}section{break-inside:avoid}article,li{break-inside:avoid}article{margin:10px 0;padding:14px;border:1px solid #e7e2da;border-radius:14px;background:#fff}table{width:100%;border-collapse:collapse;background:#fff}th,td{padding:9px;border-bottom:1px solid #e7e2da;text-align:left;vertical-align:top}th{color:#6d665e;font-size:12px}ul{padding-left:20px}li{margin:8px 0}li span{display:block;color:#837b71;font-size:12px}.warning{padding:16px;border-radius:14px;background:#fff6dc}.footer{margin-top:32px;padding-top:14px;border-top:1px solid #e7e2da;color:#837b71;font-size:12px}@media print{body{max-width:none;padding:20mm 16mm}header,.disclaimer,.scope-note{ -webkit-print-color-adjust:exact;print-color-adjust:exact}}
     p,.conditions li{white-space:pre-line;overflow-wrap:anywhere}.conditions{margin-top:12px;padding:12px;border-left:3px solid #8cb49c;background:#f4f8f5}.conditions h4{margin:0 0 6px}.conditions ul{margin:0}h3{font-size:18px}:root{font-size:16px}
   </style></head><body><header><span class="pill">个人健康资料</span><h1>${escapeHtml(summary.member.displayName)}的健康资料摘要</h1><div class="meta"><span>${escapeHtml(summary.member.relation)}</span><span>${escapeHtml(range)}</span></div></header>
-  <section><h2>整体健康解读</h2>${summary.assessment.summary ? `${summary.assessment.headline ? `<h3>${escapeHtml(summary.assessment.headline)}</h3>` : ''}<p>${escapeHtml(summary.assessment.summary)}</p>${renderLimitations(summary.assessment.limitations)}` : '<p>当前还没有可导出的最新健康解读。已有检查记录与本人补充仍按各自来源列出。</p>'}</section>
+  <aside class="disclaimer" role="note"><strong>免责提示：</strong>${escapeHtml(disclaimerText)}</aside>
+  <section><h2>整体健康解读</h2>${scopeBanner}${summary.assessment.summary ? `${summary.assessment.headline ? `<h3>${escapeHtml(summary.assessment.headline)}</h3>` : ''}<p>${escapeHtml(summary.assessment.summary)}</p>${renderLimitations(summary.assessment.limitations)}` : '<p>当前还没有可导出的最新健康解读。已有检查记录与本人补充仍按各自来源列出。</p>'}</section>
   ${systems ? `<section><h2>按身体系统理解</h2>${systems}</section>` : ''}
   ${findings ? `<section><h2>相关结果与说明</h2>${findings}</section>` : ''}
   <section><h2>报告检查记录</h2>${rows ? `<table><thead><tr><th>检查日期</th><th>项目</th><th>结果与检查条件</th><th>来源</th></tr></thead><tbody>${rows}</tbody></table>` : '<p>所选范围内没有可列出的报告检查记录。</p>'}</section>

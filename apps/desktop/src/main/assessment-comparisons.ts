@@ -14,7 +14,8 @@ export function assessmentPriorityTopicKeys(candidate: MemberAssessmentCandidate
 }
 
 /** 以生成时的重点为基线；本地重建摘要不能把全部常规记录升级为新的重点。 */
-export function assessmentComparisonCoverage(candidate: MemberAssessmentCandidateV3, originalPriorityTopics?: readonly string[]) {
+export function assessmentComparisonCoverage(candidate: MemberAssessmentCandidateV3, originalPriorityTopics?: readonly string[],
+  unboundTopics?: ReadonlySet<string>) {
   const topics = new Map<string, HealthClaim[]>();
   for (const claim of candidate.claims) {
     const group = topics.get(claim.topicKey) ?? [];
@@ -24,9 +25,11 @@ export function assessmentComparisonCoverage(candidate: MemberAssessmentCandidat
   const keys = originalPriorityTopics === undefined ? assessmentPriorityTopicKeys(candidate)
     : [...new Set([...originalPriorityTopics, ...assessmentPriorityTopicKeys(candidate, false)])];
   const priorityTopics = keys.map((key) => [key, topics.get(key) ?? []] as const);
+  const coveredTopicKeys = priorityTopics.filter(([key, claims]) => !unboundTopics?.has(key)
+    && claims.some(claim => claim.changeAssessment)).map(([key]) => key);
+  const covered = new Set(coveredTopicKeys);
   return { version: 1 as const, topicCount: priorityTopics.length,
-    coveredTopicKeys: priorityTopics.filter(([, claims]) => claims.some((claim) => claim.changeAssessment)).map(([key]) => key),
-    missingTopicKeys: priorityTopics.filter(([, claims]) => !claims.some((claim) => claim.changeAssessment)).map(([key]) => key) };
+    coveredTopicKeys, missingTopicKeys: keys.filter(key => !covered.has(key)) };
 }
 
 /** 有限补写只针对现有主题代表节点；不能凭质量检查增加医学事实或无限重跑。 */

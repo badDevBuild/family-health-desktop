@@ -5,6 +5,7 @@ import { buildAssessmentPriorities } from './assessment-priorities.js';
 
 /** 展示投影独立版本化：不改变事实、模型提示词、校验规则或旧快照的有效性。 */
 export const ASSESSMENT_PRESENTATION_VERSION = 'result-summary-v14';
+export const UNAVAILABLE_SYSTEM_ASSESSMENT_NOTICE = '部分系统暂无可确认的解读。相关检查记录仍可查看。';
 
 const heldHeadlines = new Set(['部分健康判断仍需核实', '部分判断仍需核实', '这部分判断仍需核实']);
 const heldSummaries = new Set([
@@ -97,10 +98,12 @@ export function retainedOverviewNarrative(claims: HealthClaim[], nodeLimitations
 
 /** 家庭与成员读取同一份完整概况；折叠属于界面行为，不另做字符预算摘要。 */
 export function familyAssessmentNarrative(snapshot: MemberAssessmentSnapshotV3): Pick<OverviewNode, 'headline' | 'summary'> {
-  if (!snapshot.presentation?.rebuiltNodeIds.includes('overview')) return snapshot.overview;
-  return retainedOverviewNarrative(snapshot.claims, snapshot.overview.limitations, Number.POSITIVE_INFINITY,
-    { systems: snapshot.systems, rebuiltNodeIds: snapshot.presentation.rebuiltNodeIds,
-      actions: snapshot.actions, overviewClaimIds: snapshot.overview.claimIds });
+  const narrative = snapshot.presentation?.rebuiltNodeIds.includes('overview')
+    ? retainedOverviewNarrative(snapshot.claims, snapshot.overview.limitations, Number.POSITIVE_INFINITY,
+      { systems: snapshot.systems, rebuiltNodeIds: snapshot.presentation.rebuiltNodeIds,
+        actions: snapshot.actions, overviewClaimIds: snapshot.overview.claimIds }) : snapshot.overview;
+  return snapshot.limitations.includes(UNAVAILABLE_SYSTEM_ASSESSMENT_NOTICE)
+    ? { ...narrative, summary: `${narrative.summary}\n\n${UNAVAILABLE_SYSTEM_ASSESSMENT_NOTICE}` } : narrative;
 }
 
 /**

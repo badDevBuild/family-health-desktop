@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { stableHash } from '@core';
 import type { MemberAssessmentCandidateV3 } from '@contracts';
-import { focusedReviewEditsSchema, materializeFocusedReviewEdits, focusedReviewPatchBinding, scopedFocusedReviewResultSchema } from './assessment-review-edits.js';
-import { createCompleteFocusedReviewer } from './assessment-review-coverage.js';
+import { bindFocusedReviewApiRequest, focusedReviewEditBindings, focusedReviewEditsSchema, materializeFocusedReviewEdits,
+  focusedReviewPatchBinding, scopedFocusedReviewResultSchema } from './assessment-review-edits.js';
+import { createCompleteFocusedReviewer, focusedReviewOutputSchema } from './assessment-review-coverage.js';
 import { inspectAssessmentReviewBoundary } from './assessment-review-boundary.js';
 import { AssessmentReviewAuditCollector } from './assessment-review-audit.js';
 import { toCodexOutputSchema, restoreCodexOptionalFields } from './structured-output-schema.js';
 import { z } from 'zod';
+import { buildP04Prompt } from './prompts/lean.js';
+import { expandReviewMaterial } from './assessment-review-transport.js';
+import { FOCUSED_REVIEW_SOURCE_SCOPE } from './assessment-review-partition.js';
 
 function candidate(): MemberAssessmentCandidateV3 {
   return { schemaVersion: 3, personId: 'synthetic-member', inputSignature: 'a'.repeat(64), mode: 'full', requestedSystemIds: [],
@@ -26,6 +30,121 @@ function patch(targetId: string, node: unknown, nodeType: string, edits: Array<{
   }] };
 }
 describe('复核字段补丁与完整节点绑定', () => {
+  it('系统摘要定点补核只接收原类型的摘要字段，由应用绑定节点和哈希', () => {
+    const before = candidate();
+    const node = { id: 'system:cardiovascular', systemId: 'cardiovascular', status: 'monitor', headline: '原系统标题',
+      summary: '原系统说明', claimIds: ['claim'], actionIds: [], limitations: ['原范围'] };
+    const targetNodes = [{ id: node.id, node }];
+    const request = { personId: before.personId, inputSignature: before.inputSignature, targets: [node.id],
+      reviewPolicy: 'model_semantics_v1', sourceScope: FOCUSED_REVIEW_SOURCE_SCOPE,
+      coverageRecovery: { invalidFormatTargetIds: [node.id] } };
+    const sourceContext = {};
+    const prompt = buildP04Prompt({ ...request, replacementBindings: focusedReviewEditBindings(targetNodes) }, sourceContext, targetNodes);
+    const api = bindFocusedReviewApiRequest(prompt, focusedReviewOutputSchema(request, { request, sourceContext, targetNodes }, true))!;
+    expect(api.prompt).toContain('SUMMARY_REPAIR_TARGETS=');
+    const reply = (replacement: object) => ({ resultsByTarget: { [node.id]: { verdict: 'replace', reason: '补核已确认', replacement } } });
+    const applied = materializeFocusedReviewEdits(api.restore(reply({ summary: '核对后的系统说明' })), targetNodes);
+    expect(applied?.results[0]?.replacement).toEqual({ nodeType: 'system', value: { ...node, summary: '核对后的系统说明' } });
+    const unusedProof = reply({ summary: '核对后的系统说明' });
+    Object.assign(unusedProof.resultsByTarget[node.id]!, { evidenceResolutionProofs: [
+      { kind: 'source_context_text', contextKind: 'method', evidenceId: 'evidence', sourceQuote: '原文', field: 'summary' }
+    ] });
+    expect(materializeFocusedReviewEdits(api.restore(unusedProof), targetNodes)).toEqual(applied);
+    expect(unusedProof.resultsByTarget[node.id]).toHaveProperty('evidenceResolutionProofs');
+    const generic = { nodeType: 'system', edits: [{ field: 'systemId', value: node.systemId },
+      { field: 'summary', value: '核对后的系统说明' }] };
+    expect(materializeFocusedReviewEdits(api.restore(reply(generic)), targetNodes)).toEqual(applied);
+    expect(materializeFocusedReviewEdits(api.restore(reply({ ...generic,
+      edits: [{ field: 'systemId', value: 'respiratory' }, generic.edits[1]!] })), targetNodes)).toBeNull();
+    expect(materializeFocusedReviewEdits(api.restore(reply({ ...generic,
+      edits: [...generic.edits, { field: 'summary', value: '冲突的第二个值' }] })), targetNodes)).toBeNull();
+    expect(materializeFocusedReviewEdits(api.restore(reply({ text: '其他类型字段' })), targetNodes)).toBeNull();
+    expect(materializeFocusedReviewEdits(api.restore(reply({ systemId: 'respiratory' })), targetNodes)).toBeNull();
+  });
+  it('两个同型决定共用输出约束，目标仍独立绑定自己的原节点', () => {
+    const before = candidate();
+    const claim = before.claims[0]!;
+    const second = { ...claim, id: 'second', text: '另一个独立结果。' };
+    const targetNodes = [claim, second].map(node => ({ id: node.id, node }));
+    const request = { personId: before.personId, inputSignature: before.inputSignature, targets: targetNodes.map(item => item.id),
+      reviewPolicy: 'model_semantics_v1' };
+    const sourceContext = {};
+    const build = (sourceScope?: string) => bindFocusedReviewApiRequest(buildP04Prompt({ ...request, sourceScope,
+      replacementBindings: focusedReviewEditBindings(targetNodes) }, sourceContext, targetNodes),
+    focusedReviewOutputSchema(request, { request, sourceContext, targetNodes }, true))!;
+    const legacy = build(), scoped = build(FOCUSED_REVIEW_SOURCE_SCOPE);
+    expect(JSON.stringify(scoped.outputSchema).length).toBeLessThan(JSON.stringify(legacy.outputSchema).length * 0.7);
+    const props = scoped.outputSchema.properties as { resultsByTarget: { properties: Record<string, unknown> } };
+    expect(props.resultsByTarget.properties.claim).toEqual(props.resultsByTarget.properties.second);
+    const raw = { resultsByTarget: { claim: { verdict: 'pass', reason: '合成确认', replacement: null },
+      second: { verdict: 'replace', reason: '合成编辑', replacement: { nodeType: 'claim', edits: [{ field: 'text', value: '改写第二条。' }] } } } };
+    expect(scoped.restore(raw)).toEqual(legacy.restore(raw));
+    const result = materializeFocusedReviewEdits(scoped.restore(raw), targetNodes);
+    expect(result?.results[1]?.replacement?.value).toEqual({ ...second, text: '改写第二条。' });
+  });
+  it('直连 API 由本次请求绑定哈希、成员和目标，模型的医学编辑及原始回包不变', () => {
+    const before = candidate();
+    const node = before.questions[0]!;
+    const targetNodes = [{ id: node.id, node }];
+    const request = { personId: before.personId, inputSignature: before.inputSignature, targets: [node.id],
+      reviewPolicy: 'model_semantics_v1' as const };
+    const sourceContext = {};
+    const prompt = buildP04Prompt({ ...request, replacementBindings: focusedReviewEditBindings(targetNodes) }, sourceContext, targetNodes, true);
+    const schema = focusedReviewOutputSchema(request, { request, sourceContext, targetNodes }, true);
+    const api = bindFocusedReviewApiRequest(prompt, schema)!;
+    expect(api.prompt).not.toContain(stableHash(node));
+    expect(JSON.stringify(api.outputSchema)).not.toMatch(/originalNodeHash|inputSignature|targetId/u);
+    const raw = { resultsByTarget: { [node.id]: { verdict: 'replace', reason: '合成测试', replacement: {
+      nodeType: 'question', edits: [{ field: 'question', value: '哪项复查已经完成？' }]
+    } } } };
+    const frozen = structuredClone(raw);
+    const restored = api.restore(raw);
+    expect(raw).toEqual(frozen);
+    const review = materializeFocusedReviewEdits(restored, targetNodes);
+    expect(review?.results[0]?.replacement?.value).toEqual({ ...node, question: '哪项复查已经完成？' });
+    const wrong = structuredClone(raw);
+    Object.assign(wrong.resultsByTarget[node.id]!.replacement, { originalNodeHash: 'b'.repeat(64) });
+    expect(materializeFocusedReviewEdits(api.restore(wrong), targetNodes)).toBeNull();
+    expect(materializeFocusedReviewEdits(api.restore({ ...raw, inputSignature: 'b'.repeat(64) }), targetNodes)).toBeNull();
+  });
+  it('P04 只把证据引用换成本轮短编号，嵌套比较及回包按同一目录还原', () => {
+    const before = candidate();
+    const claim = before.claims[0]!;
+    const evidenceId = 'evidence-a028146f-71fd-4688-9946-65accd35d2e8';
+    claim.evidenceIds = [evidenceId];
+    const sourceContext = { evidenceCatalog: [{ id: evidenceId, kind: 'observation', observationId: 'ev:1',
+      eventId: null, documentId: null, sourceSpanId: null, knowledgeId: null, label: '合成证据', locator: null, quote: `${evidenceId} $&` }],
+    unresolvedScope: { scopes: [{ documentId: 'synthetic-doc', affectedItemNames: ['待核项'] }],
+      acceptedReports: [{ documentId: 'synthetic-doc', acceptedItems: [
+        { observationId: 'ev:1', originalName: '本组原名', evidenceIds: [evidenceId] },
+        { observationId: 'ev:outside-group', originalName: '其他已接纳原名', evidenceIds: ['source-outside-group'] }
+      ] }] } };
+    const request = { personId: before.personId, inputSignature: before.inputSignature,
+      targets: [claim.id], reviewPolicy: 'model_semantics_v1' };
+    const targetNodes = [{ id: claim.id, node: claim }];
+    const schema = focusedReviewOutputSchema(request, { request, sourceContext, targetNodes }, true);
+    const prompt = buildP04Prompt({ ...request, replacementBindings: focusedReviewEditBindings(targetNodes) }, sourceContext, targetNodes, true);
+    const apiRequest = bindFocusedReviewApiRequest(prompt, schema)!;
+    const line = apiRequest.prompt.split('\n').find(line => line.startsWith('REVIEW_MATERIAL='))!;
+    const packet = expandReviewMaterial<{ sourceContext: typeof sourceContext; targetNodes: typeof targetNodes }>(
+      JSON.parse(line.slice('REVIEW_MATERIAL='.length)));
+    expect(packet.sourceContext.evidenceCatalog[0]).toEqual({ ...sourceContext.evidenceCatalog[0], id: 'xev:1' });
+    expect(packet.targetNodes[0]?.node.evidenceIds).toEqual(['xev:1']);
+    expect(packet.sourceContext.unresolvedScope.scopes).toEqual(sourceContext.unresolvedScope.scopes);
+    expect(packet.sourceContext.unresolvedScope.acceptedReports[0]?.acceptedItems).toEqual([
+      { observationId: 'ev:1', originalName: '本组原名', evidenceIds: ['xev:1'] }, { originalName: '其他已接纳原名' }
+    ]);
+    expect(sourceContext.unresolvedScope.acceptedReports[0]?.acceptedItems[1]?.evidenceIds).toEqual(['source-outside-group']);
+    const change = { direction: 'first_record', basis: 'insufficient', summary: '合成摘要', reason: '合成理由',
+      currentEvidenceIds: ['xev:1'], previousEvidenceIds: [] };
+    const out = { resultsByTarget: { [claim.id]: { verdict: 'replace', reason: '合成修正', replacement: {
+      nodeType: 'claim', edits: [{ field: 'changeAssessment', value: change }]
+    } } } };
+    expect(JSON.stringify(apiRequest.outputSchema)).toContain('"enum":["xev:1"]');
+    const parsed = materializeFocusedReviewEdits(apiRequest.restore(out), targetNodes);
+    expect(parsed?.results[0]?.replacement?.value).toEqual({ ...claim, changeAssessment: { ...change, currentEvidenceIds: [evidenceId] } });
+    expect(out.resultsByTarget[claim.id]?.replacement.edits[0]?.value.currentEvidenceIds).toEqual(['xev:1']);
+  });
   it('输出契约只允许保留或撤去原来源，精确别名单独授权，不能补入同页其他结果', () => {
     const claim = candidate().claims[0]!;
     const schema = scopedFocusedReviewResultSchema(claim.id, claim, ['same-fact-alias'])!;

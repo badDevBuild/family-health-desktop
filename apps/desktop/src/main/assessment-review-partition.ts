@@ -1,5 +1,6 @@
 import type { ClinicalFocusedReviewV1 } from '@contracts';
 import { stableHash } from '@core';
+import { isReportDemographicLabel } from './member-report-background.js';
 
 export type ReviewRequest = Record<string, unknown> & { personId: string; inputSignature: string; targets: string[] };
 export type ReviewInput = {
@@ -13,6 +14,47 @@ const object = (value: unknown): ObjectValue => value !== null && typeof value =
   ? value as ObjectValue : {};
 const array = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
 const ids = (value: unknown): string[] => array(value).filter((id): id is string => typeof id === 'string');
+
+export const FOCUSED_REVIEW_SOURCE_SCOPE = 'target-sources-v1';
+
+function reviewSourceReferences(values: unknown[]) {
+  const references = new Set<string>(), observations = new Set<string>(), spans = new Set<string>();
+  const collect = (value: unknown, key = ''): void => {
+    if (typeof value === 'string') {
+      if (['evidenceIds', 'counterEvidenceIds', 'currentEvidenceIds', 'previousEvidenceIds', 'evidenceId', 'fromEvidenceId', 'toEvidenceId'].includes(key)) references.add(value);
+      if (['observationId', 'sourceInstructionObservationId'].includes(key)) observations.add(value);
+      if (key === 'sourceSpanId') spans.add(value);
+    } else if (Array.isArray(value)) value.forEach((item) => collect(item, key));
+    else for (const [field, child] of Object.entries(object(value))) collect(child, field);
+  };
+  values.forEach(value => collect(value));
+  return { references, observations, spans };
+}
+
+/** 只省掉没有被本组及其前提引用的其他报告背景，保留全批的待核和已接纳目录。 */
+export function scopeReviewGroupSources(input: ReviewInput): ReviewInput {
+  const request: ReviewRequest = { ...input.request, sourceScope: FOCUSED_REVIEW_SOURCE_SCOPE };
+  const source = object(input.sourceContext);
+  const background = array(source.reportBackground).map(object);
+  const catalog = array(source.evidenceCatalog).map(object);
+  if (!background.length || input.request.targets.includes('overview')) return { ...input, request };
+
+  const { references, observations, spans } = reviewSourceReferences([input.targetNodes,
+    source.readOnlyNodes, source.readOnlyClaims, source.readOnlyActions, source.sourceInstructions,
+    source.factTimes, source.factContexts, object(request.partitionReview).readOnlyDecisions,
+    object(request.coverageRecovery).readOnlyDecisions]);
+  const explicitlyUsed = (ref: ObjectValue) => references.has(ref.id as string)
+    || observations.has(ref.observationId as string) || spans.has(ref.sourceSpanId as string);
+  const documents = new Set(catalog.filter(explicitlyUsed).flatMap(ref => typeof ref.documentId === 'string' ? [ref.documentId] : []));
+  if (!documents.size) return { ...input, request };
+  const retained = background.filter(row => documents.has(row.documentId as string) || row.sourceRole === 'identity'
+    || (typeof row.quote === 'string' && typeof row.sourceRole === 'string' && isReportDemographicLabel(row.quote, row.sourceRole))
+    || spans.has(row.sourceSpanId as string) || ids(row.evidenceIds).some(id => references.has(id)));
+  const backgrounds = new Set(background.flatMap(row => ids(row.evidenceIds)));
+  const retainedIds = new Set(retained.flatMap(row => ids(row.evidenceIds)));
+  return { ...input, request, sourceContext: { ...source, reportBackground: retained,
+    evidenceCatalog: catalog.filter(ref => !backgrounds.has(ref.id as string) || retainedIds.has(ref.id as string) || explicitlyUsed(ref)) } };
+}
 
 /** 只读结构化引用；不从医学文本、器官名或相同数值猜依赖。 */
 export function reviewNodeDependencies(node: unknown): string[] {
@@ -75,6 +117,9 @@ export function orderedReviewComponents(input: ReviewInput): string[][] {
 /** 分组仍携带完整跨系统前提、反证和共同背景；已审前提使用真实最终回执，不能再改判。 */
 export function projectReviewGroup(input: ReviewInput, targets: readonly string[], decisions: readonly Decision[], groupIndex: number): ReviewInput {
   const source = object(input.sourceContext), nodes = new Map(input.targetNodes.map((item) => [item.id, item.node]));
+  for (const value of array(source.readOnlyNodes).map(object)) {
+    if (typeof value.id === 'string' && value.node && !nodes.has(value.id)) nodes.set(value.id, value.node);
+  }
   for (const key of ['readOnlyClaims', 'readOnlyActions']) for (const value of array(source[key])) {
     const node = object(value);
     if (typeof node.id === 'string' && !nodes.has(node.id)) nodes.set(node.id, value);

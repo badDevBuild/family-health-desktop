@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { RuntimeTurnRecovery } from '@contracts';
+import { stableHash } from '@core';
 import { WorkspaceStore } from './index.js';
 
 const roots: string[] = [];
@@ -35,6 +36,101 @@ function setup() {
     } };
 }
 describe('启动恢复的持久范围与预算', () => {
+  it('明确拒绝入队的直连请求可按同一签名重试，断开的请求仍不能直接重发', () => {
+    const f = setup();
+    try {
+      const started: RuntimeTurnRecovery = { ...f.initial, phase: 'turn_starting', threadId: 'api-pending-fixture',
+        turnStarts: 1, turnStartedAt: new Date().toISOString() };
+      const rejected: RuntimeTurnRecovery = { ...started, phase: 'turn_terminal', terminalStatus: 'failed', turnId: 'api-rejected-fixture' };
+      const next: RuntimeTurnRecovery = { ...started, threadStarts: 2, turnStarts: 2 };
+      f.store.saveRuntimeTurnRecovery(f.guard, f.signature, started);
+      f.store.saveRuntimeTurnRecovery(f.guard, f.signature, rejected);
+      expect(() => f.store.saveRuntimeTurnRecovery(f.guard, f.signature, next)).toThrow('RUNTIME_RECOVERY_UNSAFE_RESEND');
+      const acknowledged = 'a'.repeat(64);
+      f.store.saveRuntimeTurnRecovery(f.guard, acknowledged, started);
+      f.store.saveRuntimeTurnRecovery(f.guard, acknowledged, { ...rejected, rejectedBeforeProcessing: true });
+      f.store.saveRuntimeTurnRecovery(f.guard, acknowledged, next);
+      expect(f.store.getRuntimeTurnRecovery(f.guard, acknowledged)).toEqual(next);
+      expect(() => f.store.saveRuntimeTurnRecovery(f.guard, acknowledged, next)).not.toThrow();
+    } finally { f.store.close(); }
+  });
+
+  it('本机休眠中止的直连请求只可从原签名和原预算继续', () => {
+    const f = setup();
+    try {
+      const sent: RuntimeTurnRecovery = { ...f.initial, phase: 'turn_starting', threadId: 'api-pending-sample',
+        turnStarts: 1, turnStartedAt: new Date().toISOString() };
+      const aborted: RuntimeTurnRecovery = { ...sent, phase: 'turn_terminal', terminalStatus: 'interrupted',
+        turnId: 'api-aborted-sample', clientAbortedForDeviceSleep: true };
+      expect(() => f.store.saveRuntimeTurnRecovery(f.guard, f.signature, aborted))
+        .toThrow('RUNTIME_RECOVERY_BUDGET_RESET');
+      f.store.saveRuntimeTurnRecovery(f.guard, f.signature, sent);
+      f.store.saveRuntimeTurnRecovery(f.guard, f.signature, aborted);
+      f.store.requeueJobAfterDeviceSleep({ guard: f.guard, analysisAiPreferences: { modelId: 'gpt-6.1-sol', reasoningEffort: 'medium' } });
+      const guard = f.claim();
+      expect(f.store.getRuntimeTurnRecovery(guard, f.signature)).toEqual(aborted);
+      const next = { ...sent, threadStarts: 2, turnStarts: 2 };
+      expect(() => f.store.saveRuntimeTurnRecovery(guard, f.signature, { ...next, threadId: 'api-other-request' }))
+        .toThrow('RUNTIME_RECOVERY_UNSAFE_RESEND');
+      f.store.saveRuntimeTurnRecovery(guard, f.signature, next);
+      expect(f.store.getRuntimeTurnRecovery(guard, f.signature)).toEqual(next);
+    } finally { f.store.close(); }
+  });
+
+  it('App 退出后的未知直连请求经明确确认后可按原签名补跑一次', () => {
+    const f = setup();
+    try {
+      const sent: RuntimeTurnRecovery = { ...f.initial, phase: 'turn_starting', threadId: 'api-pending-fixture',
+        turnStarts: 1, turnStartedAt: new Date().toISOString() };
+      const next = { ...sent, threadStarts: 2, turnStarts: 2 };
+      f.store.saveRuntimeTurnRecovery(f.guard, f.signature, sent);
+      expect(() => f.store.saveRuntimeTurnRecovery(f.guard, f.signature, next)).toThrow('RUNTIME_RECOVERY_UNSAFE_RESEND');
+      f.store.finishJob(f.jobId, 'failed');
+      f.store.finishJobAttempt({ attemptId: f.guard.attemptId, status: 'failed', errorCode: 'APP_RESTART_INTERRUPTED' });
+      f.store.retryFailedJob(f.jobId, { attemptId: f.guard.attemptId, accountFingerprint: f.guard.accountFingerprint });
+      const guard = f.claim();
+      expect(f.store.getRuntimeTurnRecovery(guard, f.signature)).toMatchObject({ phase: 'retry_authorized', turnStarts: 1 });
+      f.store.saveRuntimeTurnRecovery(guard, f.signature, next);
+      expect(f.store.getRuntimeTurnRecovery(guard, f.signature)).toEqual(next);
+      expect(() => f.store.saveRuntimeTurnRecovery(guard, f.signature, { ...next, threadStarts: 3, turnStarts: 3 }))
+        .toThrow('RUNTIME_RECOVERY_UNSAFE_RESEND');
+    } finally { f.store.close(); }
+  });
+
+  it('复核中断且缺真实回执时只确认最后一个复核请求，保留已处理的提取失败记录', () => {
+    const f = setup();
+    try {
+      const sent: RuntimeTurnRecovery = { ...f.initial, phase: 'turn_starting', threadId: 'api-pending-fixture',
+        turnStarts: 1, turnStartedAt: new Date().toISOString() };
+      const failed: RuntimeTurnRecovery = { ...sent, phase: 'turn_terminal',
+        terminalStatus: 'failed', turnId: 'api-failed-fixture' };
+      const extraction = 'e'.repeat(64);
+      const review = stableHash({ stage: 'P04', images: [] });
+      f.store.saveRuntimeTurnRecovery(f.guard, extraction, sent);
+      f.store.saveRuntimeTurnRecovery(f.guard, extraction, failed);
+      f.store.updateJobStage(f.jobId, 'review_derived');
+      f.store.saveRuntimeTurnRecovery(f.guard, f.signature, sent, review);
+      f.store.saveRuntimeTurnRecovery(f.guard, f.signature, failed, review);
+      const next = { ...sent, threadStarts: 2, turnStarts: 2 };
+      expect(() => f.store.saveRuntimeTurnRecovery(f.guard, f.signature, next, review))
+        .toThrow('RUNTIME_RECOVERY_UNSAFE_RESEND');
+      f.store.finishJob(f.jobId, 'failed');
+      f.store.finishJobAttempt({ attemptId: f.guard.attemptId, status: 'failed', errorCode: 'CODEX_CONNECTION_FAILED' });
+      expect(f.store.listStoredJobs()[0]!.recoveryConfirmation).toEqual({ attemptId: f.guard.attemptId, requestCount: 1 });
+      f.store.retryFailedJob(f.jobId, { attemptId: f.guard.attemptId, accountFingerprint: f.guard.accountFingerprint });
+      const guard = f.claim();
+      expect(f.store.getRuntimeTurnRecovery(guard, extraction)).toEqual(failed);
+      expect(f.store.getRuntimeTurnRecovery(guard, f.signature, review)).toMatchObject({
+        phase: 'retry_authorized', terminalStatus: null, turnStarts: 1
+      });
+      const probe = 'd'.repeat(64);
+      expect(f.store.getRuntimeTurnRecovery(guard, probe)).toBeNull();
+      expect(() => f.store.getRuntimeTurnRecovery(guard, probe, review)).toThrow('RUNTIME_RECOVERY_INPUT_CHANGED');
+      f.store.saveRuntimeTurnRecovery(guard, f.signature, next, review);
+      expect(f.store.getRuntimeTurnRecovery(guard, f.signature, review)).toEqual(next);
+    } finally { f.store.close(); }
+  });
+
   it('只有明确恢复授权能为容量重分组让出旧未知请求，原回执与预算不能伪造或复活', () => {
     const f = setup();
     try {
@@ -144,6 +240,44 @@ describe('启动恢复的持久范围与预算', () => {
       } finally { db.close(); }
     } finally { f.store.close(); }
   });
+  it('两个报告共享原页像素时可分别派发，同一报告仍拒绝在未知回执期间更换输入', () => {
+    const f = setup();
+    try {
+      const legacy = 'same-image-operation';
+      const first = 'first-document-operation';
+      const second = 'second-document-operation';
+      const changed = 'e'.repeat(64);
+      const other = 'f'.repeat(64);
+      f.store.saveRuntimeTurnRecovery(f.guard, f.signature, f.initial, first, legacy);
+      expect(f.store.getRuntimeTurnRecovery(f.guard, other, second, legacy)).toBeNull();
+      f.store.saveRuntimeTurnRecovery(f.guard, other, f.initial, second, legacy);
+      expect(f.store.getRuntimeTurnRecovery(f.guard, f.signature, first, legacy)).toEqual(f.initial);
+      expect(f.store.getRuntimeTurnRecovery(f.guard, other, second, legacy)).toEqual(f.initial);
+      expect(() => f.store.getRuntimeTurnRecovery(f.guard, changed, first, legacy)).toThrow('RUNTIME_RECOVERY_INPUT_CHANGED');
+      expect(() => f.store.getRuntimeTurnRecovery(f.guard, f.signature, second, legacy)).toThrow('RUNTIME_RECOVERY_SCOPE_MISMATCH');
+    } finally { f.store.close(); }
+  });
+
+  it('升级后按完整请求签名继续旧未知操作，诚实保留门禁和原预算', () => {
+    const f = setup();
+    try {
+      const legacy = 'old-operation';
+      const scoped = 'bound-document-operation';
+      const other = 'e'.repeat(64);
+      f.store.saveRuntimeTurnRecovery(f.guard, f.signature, f.initial, legacy);
+      const pending = { ...f.initial, threadId: 'api-pending-unchanged', phase: 'turn_starting' as const,
+        threadStarts: 1, turnStarts: 1, turnStartedAt: new Date().toISOString() };
+      f.store.saveRuntimeTurnRecovery(f.guard, f.signature, { ...pending, phase: 'thread_ready', turnStarts: 0,
+        turnStartedAt: null }, legacy);
+      f.store.saveRuntimeTurnRecovery(f.guard, f.signature, pending, legacy);
+      expect(() => f.store.getRuntimeTurnRecovery(f.guard, other, scoped, legacy)).toThrow('RUNTIME_RECOVERY_INPUT_CHANGED');
+      expect(f.store.getRuntimeTurnRecovery(f.guard, f.signature, scoped, legacy)).toEqual(pending);
+      f.store.saveRuntimeTurnRecovery(f.guard, f.signature, pending, scoped, legacy);
+      expect(() => f.store.getRuntimeTurnRecovery(f.guard, other, scoped, legacy)).toThrow('RUNTIME_RECOVERY_INPUT_CHANGED');
+      expect(f.store.getRuntimeTurnRecovery(f.guard, other, 'different-document', legacy)).toBeNull();
+    } finally { f.store.close(); }
+  });
+
   it('同一操作回执未知时，改提示词或版本不能绕过绑定再次发送', () => {
     const f = setup();
     try {

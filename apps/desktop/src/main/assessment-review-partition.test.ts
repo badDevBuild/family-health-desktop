@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { stableHash } from '@core';
 import type { ClinicalFocusedReviewV1 } from '@contracts';
 import { createCompleteFocusedReviewer, FocusedReviewCoverageRecoveryError } from './assessment-review-coverage.js';
-import { orderedReviewComponents, projectReviewGroup, type ReviewInput } from './assessment-review-partition.js';
+import { orderedReviewComponents, projectReviewGroup, scopeReviewGroupSources, type ReviewInput } from './assessment-review-partition.js';
 import { expandReviewMaterial } from './assessment-review-transport.js';
 import { runCheckpointedAssessmentTurn } from './assessment-turn-checkpoint.js';
 
@@ -47,6 +47,51 @@ function separatedFixture() {
 }
 
 describe('复核容量与跨系统依赖', () => {
+  it('启用来源收窄后仍先复用旧的固定目标回包，已审组不再次发送', async () => {
+    const input = fixture();
+    input.request.reviewPolicy = 'model_semantics_v1';
+    const cached = new Map<string, { threadId: string; turnId: string; output: ClinicalFocusedReviewV1 }>();
+    let sends = 0;
+    const review = (scopeSources: boolean) => createCompleteFocusedReviewer(async ({ resumeOnly, ...modelInput }) => {
+      const signature = stableHash(modelInput);
+      const saved = cached.get(signature);
+      if (saved) return saved;
+      if (resumeOnly) throw new Error('CODEX_REVIEW_REPARTITION_REQUIRED');
+      sends++;
+      const response = { threadId: 'old-group', turnId: String(sends), output: output(parse(modelInput.prompt).request) };
+      cached.set(signature, response);
+      return response;
+    }, { compactContext: true, scopeSources, maxOutputTargets: 2 })(input);
+    const original = await review(false);
+    expect(original.ok).toBe(true);
+    expect(sends).toBe(2);
+    expect(await review(true)).toEqual(original);
+    expect(sends).toBe(2);
+  });
+  it('本组保留关联报告、前组反证、身份和全批待核目录，整份总述保留全部报告背景', () => {
+    const targetNodes = [{ id: 'action', node: { id: 'action', evidenceIds: ['first'] } }];
+    const request = { personId: 'synthetic-person', inputSignature: 'a'.repeat(64), targets: ['action'] };
+    const refs = [
+      { id: 'first', documentId: 'a', quote: '原文甲' },
+      { id: 'counter', documentId: 'b', quote: '反证乙' },
+      { id: 'a-bg', documentId: 'a', quote: '原有检查条件甲' },
+      { id: 'b-bg', documentId: 'b', quote: '原有检查条件乙' },
+      { id: 'other-bg', documentId: 'c', quote: '仅适用于第三份原件' },
+      { id: 'demographic', documentId: 'c', quote: '年龄：42岁' }
+    ];
+    const sourceContext = {
+      evidenceCatalog: refs,
+      readOnlyNodes: [{ id: 'claim', node: { counterEvidenceIds: ['counter'] } }],
+      factTimes: [{ observationId: 'obs-b', sourceTime: { value: '2025-01-15', role: 'report_issued' } }],
+      factContexts: [{ observationId: 'obs-b', method: '原检查方法', clinicalContext: { conditions: [{ quote: '带条件' }] } }],
+      reportBackground: refs.slice(2).map(ref => ({ documentId: ref.documentId, quote: ref.quote, sourceRole: 'context', evidenceIds: [ref.id] })),
+      unresolvedScope: { scopes: [{ documentId: 'c', affectedItemNames: ['待核项'] }], acceptedReports: [] }
+    };
+    const result = scopeReviewGroupSources({ request, sourceContext, targetNodes }).sourceContext as typeof sourceContext;
+    expect(result).toEqual({ ...sourceContext, evidenceCatalog: refs.filter(ref => ref.id !== 'other-bg'),
+      reportBackground: sourceContext.reportBackground.filter(row => !row.evidenceIds.includes('other-bg')) });
+    expect(scopeReviewGroupSources({ request: { ...request, targets: ['overview'] }, sourceContext, targetNodes }).sourceContext).toEqual(sourceContext);
+  });
   it('输入很小但目标过多仍分组，完整保留跨系统前提和回执，已完成组跨进程复用', async () => {
     const input = fixture();
     input.sourceContext = { evidenceCatalog: [{ id: 'ea', observationId: 'oa', quote: '来源甲' },

@@ -25,7 +25,7 @@ function fixture(quotes: Array<string | null>, options: { image?: boolean; alias
       id: 'synthetic-manifest', sourceObjectId: 'synthetic-source', sha256: 'a'.repeat(64),
       mediaType: options.image ? 'image/png' : 'text/plain', originalDisplayName: '纯合成资料',
       totalUnits: spans.length, coveredUnitIndexes: spans.map((_, index) => index), spans,
-      normalizerVersion: options.image ? 'image-evidence-v1+local-visual-evidence-v1+local-visual-layout-v2+local-visual-geometry-v1' : 'txt-v2',
+      normalizerVersion: options.image ? 'synthetic-model-image-transcription' : 'txt-v2',
       conversionWarnings: [], createdAt: '2026-10-13T00:00:00Z'
     }
   };

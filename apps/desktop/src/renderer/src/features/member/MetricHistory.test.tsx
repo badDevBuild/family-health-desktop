@@ -148,6 +148,23 @@ describe('指标阅读分组', () => {
     expect(within(table).getByText('报告未记录参考范围')).toBeTruthy();
   });
 
+  it('同一结果仍展示原比较符、单位和独立检测下限，区分参考范围待核与原报告未印', () => {
+    const base = fixture()[0]!;
+    const row = { ...base.tableRows[0]!, displayValue: '<4', numericValue: null,
+      comparator: 'lt' as const, referenceLow: null, referenceHigh: null, abnormalFlag: 'unknown' as const };
+    const rows = [
+      { ...row, id: 'range-pending', referenceRangeStatus: 'pending_review' as const, detectionLimitRaw: '4' },
+      { ...row, id: 'range-absent', referenceRangeStatus: 'not_printed' as const }
+    ];
+    render(<MetricHistory series={[{ ...base, tableRows: rows }]} onBack={vi.fn()} onOpenEvidence={vi.fn()} />);
+    const table = within(screen.getByRole('table'));
+    const pending = within(table.getByText('参考范围待核').closest('[role=row]')! as HTMLElement);
+    expect(pending.getByText('<4 mmol/l')).toBeTruthy();
+    expect(pending.getByText('报告检测下限 4')).toBeTruthy();
+    expect(table.getByText('原报告未印参考范围')).toBeTruthy();
+    expect(table.queryByText('报告未记录参考范围')).toBeNull();
+  });
+
   it('不能画趋势时仍保留已有的检测条件限制，不展示处理状态或补写医学解释', () => {
     const base = fixture()[0]!;
     const limitation = '检测方法未记录，暂不能判断这些数值是否可以直接比较。';

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { FileCheck2 } from 'lucide-react';
 import type { MemberEvidenceRef, MetricSeriesDetailV2 } from '@contracts';
 import { MemberTrendChart } from './MemberTrendChart.js';
-import { formatResult, sortHistoryPoints } from './metric-presentation.js';
+import { formatResult, referenceRangeStatusLabel, sortHistoryPoints } from './metric-presentation.js';
 import { memberText, reportDateLabel, uniqueMemberTexts } from './member-content.js';
 
 const flagLabels = { high: '偏高', low: '偏低', positive: '阳性', negative: '阴性', normal: '正常', unknown: '未标记' };
@@ -29,6 +29,8 @@ export function MetricHistory({ series, onBack, onOpenEvidence }: {
     `部位：${item.comparisonConditions.bodySite ?? '未记录'}`
   ].join(' · ');
   const referenceRange = (point: MetricSeriesDetailV2['tableRows'][number]) => {
+    const statusLabel = referenceRangeStatusLabel(point.referenceRangeStatus);
+    if (statusLabel) return statusLabel;
     if (point.referenceLow !== null && point.referenceHigh !== null) return `报告参考范围：${formatResult(`${point.referenceLow}–${point.referenceHigh}`, point.unit)}`;
     if (point.referenceHigh !== null) return `报告参考上限：${formatResult(String(point.referenceHigh), point.unit)}`;
     if (point.referenceLow !== null) return `报告参考下限：${formatResult(String(point.referenceLow), point.unit)}`;
@@ -44,7 +46,13 @@ export function MetricHistory({ series, onBack, onOpenEvidence }: {
       <label>选择趋势分组<select value={selected.id} onChange={(event) => setSelectedId(event.target.value)}>{series.map((item, index) => <option key={item.id} value={item.id}>第 {index + 1} 组 · {item.points.length} 条 · {item.unit ?? '单位未记录'}</option>)}</select></label>
     </div>}
     <details className="analysis-boundaries"><summary>{series.length > 1 ? '为什么分开比较' : '查看检测条件'}</summary><p>单位、标本、检测方法和部位会影响结果能否直接比较。条件未记录的结果保留在历史表格中。</p>{series.map((item, index) => <p key={item.id}>{series.length > 1 ? `第 ${index + 1} 组：` : ''}{conditions(item)}</p>)}</details>
-    <MemberTrendChart series={selected} />
+    <MemberTrendChart
+      series={selected}
+      onSelectPoint={(point) => {
+        const source = point.evidenceSources?.[0] ?? point.evidence;
+        if (source) onOpenEvidence(`${series[0]!.name}原始依据`, source);
+      }}
+    />
     {limitations.length > 0 && <details className="analysis-boundaries"><summary>理解这些变化时需注意</summary>{limitations.map((text) => <p key={text}>{text}</p>)}</details>}
     <h3>全部历史记录</h3>
     <p className="muted-copy">优先按检查日期排列；单项日期未明确时，按有依据的报告日期记录并标注。历史对照使用自己的日期，仍未对应的保留说明。</p>
@@ -55,7 +63,8 @@ export function MetricHistory({ series, onBack, onOpenEvidence }: {
         const sources = point.evidenceSources?.length ? point.evidenceSources : [point.evidence];
         return <div role="row" key={`${point.seriesId}-${point.id}`}>
           <span role="cell">{reportDateLabel(point.time.value ? point.time.displayLabel : point.documentTime?.displayLabel ?? point.time.displayLabel)}{!point.time.value && point.documentTime && <small className="metric-row-group">单项检查日期尚未对应</small>}{series.length > 1 && <small className="metric-row-group">第 {groupNumber(point.seriesId)} 组</small>}</span>
-          <span role="cell"><strong>{formatResult(point.displayValue, point.unit)}</strong><small className="metric-row-group">{referenceRange(point)}</small></span>
+          <span role="cell"><strong>{formatResult(point.displayValue, point.unit)}</strong><small className="metric-row-group">{referenceRange(point)}</small>
+            {point.detectionLimitRaw !== undefined && <small className="metric-row-group">报告检测下限 {point.detectionLimitRaw}</small>}</span>
           <span role="cell">{flagLabels[point.abnormalFlag]}</span>
           <span role="cell">{sources.length === 1
             ? <button className="evidence-link" onClick={() => onOpenEvidence(`${series[0]!.name}原始依据`, sources[0]!)}><FileCheck2 size={16} /> 查看依据</button>

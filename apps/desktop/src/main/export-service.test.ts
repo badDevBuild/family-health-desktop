@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type { MemberAssessmentSnapshotV3 } from '@contracts';
 import { createDemoSnapshot } from '../../../../packages/test-fixtures/src/index.js';
-import { buildMemberSummaryData, renderMemberSummaryHtml, renderMemberSummaryJson } from './export-service.js';
+import {
+  MEDICAL_DISCLAIMER_TEXT,
+  buildMemberSummaryData,
+  renderMemberSummaryHtml,
+  renderMemberSummaryJson
+} from './export-service.js';
 
 const syntheticAssessment = {
   id: 'synthetic-v3-current', personId: 'person-lin-ming', status: 'current',
@@ -90,19 +95,102 @@ describe('成员摘要导出', () => {
     expect(renderMemberSummaryJson(staleSummary)).not.toContain('旧综合敏感正文');
     expect(renderMemberSummaryJson(staleSummary)).not.toContain('新版合成行动');
 
+    const staleWithDateRange = buildMemberSummaryData(stale, {
+      personId: 'person-lin-ming', dateFrom: '2026-01-01', dateTo: '2026-12-31'
+    }, '2026-09-22T00:00:00.000Z', syntheticAssessment);
+    expect(staleWithDateRange.assessment.summary).toBeNull();
+    expect(staleWithDateRange.suggestedActions).toEqual([]);
+    expect(staleWithDateRange.lifestyleGuidance).toEqual([]);
+
     const otherMember = buildMemberSummaryData(createDemoSnapshot(), {
-      personId: 'person-zhou-lan', dateFrom: null, dateTo: null
+      personId: 'person-zhou-lan', dateFrom: '2026-01-01', dateTo: '2026-12-31'
     }, '2026-09-22T00:00:00.000Z', syntheticAssessment);
     expect(otherMember.suggestedActions).toEqual([]);
     expect(renderMemberSummaryJson(otherMember)).not.toContain('新版合成行动');
+  });
+
+  it('按日期区间导出时仅过滤检查明细与本人补充，保留当前有效综合解读、系统说明、拟问清单与生活建议并注明范围', () => {
+    const richAssessment = structuredClone(syntheticAssessment);
+    richAssessment.generationContext = {
+      analysisReferenceDate: '2026-09-15',
+      webSearchUsed: false
+    } as unknown as MemberAssessmentSnapshotV3['generationContext'];
+    richAssessment.systems = [{
+      id: 'system:cardiovascular',
+      systemId: 'cardiovascular',
+      status: 'monitor',
+      headline: '血脂需持续随访',
+      summary: '结合历年记录，低密度脂蛋白胆固醇偏高。',
+      claimIds: [],
+      actionIds: [],
+      limitations: ['需结合近期饮食变化判断。']
+    }];
+    richAssessment.questions = [{
+      id: 'question-lipid',
+      question: '下次复查血脂前需要空腹多久？',
+      whyItMatters: '空腹时长会影响甘油三酯与血脂评估。',
+      relatedClaimIds: [],
+      evidenceIds: []
+    }];
 
     const limited = buildMemberSummaryData(createDemoSnapshot(), {
       personId: 'person-lin-ming', dateFrom: '2026-01-01', dateTo: '2026-12-31'
+    }, '2026-09-22T00:00:00.000Z', richAssessment);
+
+    expect(limited.observations).toHaveLength(2);
+    expect(limited.observations.every((item) => item.date.startsWith('2026-'))).toBe(true);
+    expect(limited.assessment.status).toBe('current');
+    expect(limited.assessment.summary).toBe(richAssessment.overview.summary);
+    expect(limited.assessment.systems).toEqual([expect.objectContaining({
+      name: '心血管',
+      headline: '血脂需持续随访'
+    })]);
+    expect(limited.assessment.questions).toEqual([{
+      question: '下次复查血脂前需要空腹多久？',
+      whyItMatters: '空腹时长会影响甘油三酯与血脂评估。'
+    }]);
+    expect(limited.suggestedActions).toEqual([expect.objectContaining({ title: '新版合成行动' })]);
+    expect(limited.assessment.scopeNote).toBe(
+      '综合解读基于截至 2026-09-15 的档案生成，下方仅列出所选日期范围内的检查记录'
+    );
+    expect(limited.warnings.some((warning) =>
+      warning.includes('综合解读基于截至 2026-09-15 的档案生成，下方仅列出所选日期范围内的检查记录')
+    )).toBe(true);
+
+    const html = renderMemberSummaryHtml(limited);
+    expect(html).toContain('综合解读基于截至 2026-09-15 的档案生成，下方仅列出所选日期范围内的检查记录');
+    expect(html).toContain('血脂需持续随访');
+    expect(html).toContain('下次复查血脂前需要空腹多久？');
+    expect(html).toContain('新版合成行动');
+
+    // 无 V3 快照但旧版派生解读与生活建议有效时，日期区间导出同样保留生活建议
+    const legacyLimited = buildMemberSummaryData(createDemoSnapshot(), {
+      personId: 'person-lin-ming', dateFrom: '2026-01-01', dateTo: '2026-12-31'
+    }, '2026-09-22T00:00:00.000Z', null);
+    expect(legacyLimited.assessment.summary).toBeTruthy();
+    expect(legacyLimited.lifestyleGuidance.length).toBeGreaterThan(0);
+    expect(legacyLimited.assessment.scopeNote).toBe(
+      '综合解读基于截至 2026-09-22 的档案生成，下方仅列出所选日期范围内的检查记录'
+    );
+  });
+
+  it('导出的 HTML/PDF 首屏显著位置包含常驻医疗免责声明框', () => {
+    const summary = buildMemberSummaryData(createDemoSnapshot(), {
+      personId: 'person-lin-ming', dateFrom: null, dateTo: null
     }, '2026-09-22T00:00:00.000Z', syntheticAssessment);
-    expect(limited.assessment.summary).toBeNull();
-    expect(limited.suggestedActions).toEqual([]);
-    expect(limited.lifestyleGuidance).toEqual([]);
-    expect(limited.warnings.some((warning) => warning.includes('跨期综合及建议未纳入'))).toBe(true);
+    const html = renderMemberSummaryHtml(summary);
+    expect(MEDICAL_DISCLAIMER_TEXT).toContain(
+      '本摘要由 AI 辅助整理自个人检查原件，仅供参考，不构成医疗诊断、处方或调药依据；如有急症或不适请及时线下就医'
+    );
+    const headerEnd = html.indexOf('</header>');
+    const disclaimerPos = html.indexOf('<aside class="disclaimer"');
+    const firstSectionPos = html.indexOf('<section>');
+    expect(headerEnd).toBeGreaterThan(0);
+    expect(disclaimerPos).toBeGreaterThan(headerEnd);
+    expect(disclaimerPos).toBeLessThan(firstSectionPos);
+    expect(html).toContain(
+      '本摘要由 AI 辅助整理自个人检查原件，仅供参考，不构成医疗诊断、处方或调药依据；如有急症或不适请及时线下就医'
+    );
   });
 
   it('短标题不代替完整结果，HTML/PDF共用正文与JSON保留各层医学条件', () => {

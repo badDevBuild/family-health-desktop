@@ -385,16 +385,22 @@ export async function replaceWorkspaceWithPreparedRestore(input: {
   liveRoot: string;
   stagedRoot: string;
   signal?: AbortSignal;
-}): Promise<{ recoveryRoot: string }> {
+}): Promise<{ recoveryRoot: string; archivedPreviousWorkspace: boolean }> {
   throwIfRestoreAborted(input.signal);
   const recoveryRoot = `${input.liveRoot}.before-restore-${randomUUID()}`;
-  await rename(input.liveRoot, recoveryRoot);
+  await mkdir(dirname(input.liveRoot), { recursive: true, mode: 0o700 });
+  const hadLiveWorkspace = existsSync(input.liveRoot);
+  if (hadLiveWorkspace) {
+    await rename(input.liveRoot, recoveryRoot);
+  }
   try {
     throwIfRestoreAborted(input.signal);
     await rename(input.stagedRoot, input.liveRoot);
-    return { recoveryRoot };
+    return { recoveryRoot, archivedPreviousWorkspace: hadLiveWorkspace };
   } catch (error) {
-    await rename(recoveryRoot, input.liveRoot).catch(() => undefined);
+    if (hadLiveWorkspace) {
+      await rename(recoveryRoot, input.liveRoot).catch(() => undefined);
+    }
     throw error;
   }
 }
@@ -402,6 +408,7 @@ export async function replaceWorkspaceWithPreparedRestore(input: {
 export function recoverInterruptedWorkspaceSwitch(liveRoot: string): { recovered: boolean; recoveryRoot: string | null } {
   if (existsSync(join(liveRoot, 'health.db'))) return { recovered: false, recoveryRoot: null };
   const parent = dirname(liveRoot);
+  if (!existsSync(parent)) return { recovered: false, recoveryRoot: null };
   const prefix = `${basename(liveRoot)}.before-restore-`;
   const candidates = readdirSync(parent, { withFileTypes: true })
     .filter((entry) => entry.isDirectory() && entry.name.startsWith(prefix))

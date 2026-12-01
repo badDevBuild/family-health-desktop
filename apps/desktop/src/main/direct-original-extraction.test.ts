@@ -1,20 +1,24 @@
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
+import { createCanvas, loadImage } from '@napi-rs/canvas';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { directOriginalReadingResultSchema, type DirectOriginalReadingResult, type DirectOriginalReadingRepair,
   type DirectOriginalRepairTarget, type ObservationCandidate, type SourceManifest } from '@contracts';
 import { prepareDirectOriginalReport, prepareOriginalSource, type PreparedOriginalModelInput } from '@ingestion';
 import { stableHash, type DirectOriginalCandidateDiagnostic } from '@core';
 import { directOriginalSourceRefinementReviewSignature, WorkspaceStore } from '@storage';
-import { DirectOriginalExtractionPipeline } from './direct-original-extraction.js';
+import { DirectOriginalExtractionPipeline, readVerifiedImageGroupCheckpoint } from './direct-original-extraction.js';
+import { pdfTableExcerptKey } from './direct-original-pdf-evidence.js';
+import { bindDirectOriginalSlotPageReferences, bindReviewedImageLiterals, sliceImageGroupReading } from './direct-original-image-groups.js';
+import * as reviewedTables from './direct-original-reviewed-table-rows.js';
 import { CodexRuntimeManager } from './codex-runtime.js';
 import { ACCEPTANCE_RULES_VERSION, EXTRACTION_PROMPT_VERSION } from './prompts/shared.js';
 import { DIRECT_ORIGINAL_WIRE_KEY_MAP, DIRECT_ORIGINAL_WIRE_VERSION,
-  encodeDirectOriginalReading, encodeDirectOriginalRepair } from './direct-original-wire.js';
+  directOriginalFixedReviewWire, encodeDirectOriginalReading, encodeDirectOriginalRepair } from './direct-original-wire.js';
 import { decodeDirectOriginalInput, DIRECT_ORIGINAL_INPUT_SECTIONS,
   DIRECT_ORIGINAL_INPUT_V6_VERSION } from './direct-original-input.js';
 import type { DirectOriginalRepairComparisonContext } from './direct-original-comparison.js';
@@ -240,6 +244,9 @@ describe('正式问题页补读不重提已完成原页', () => {
     f.store.finishJobAttempt({ attemptId: f.guard.attemptId, status: 'completed_with_issues' });
     expect(() => f.store.getReportSupplementScope(f.documentId, [f.manifest.spans[0]!.id])).toThrow('REPORT_SUPPLEMENT_SCOPE_UNAVAILABLE');
     const scope = f.store.getReportSupplementScope(f.documentId);
+    expect(f.store.getLatestReportReadingAudit(f.documentId)).toMatchObject({
+      id: scope.baseAuditId, audit: { savedCandidates: 0, pending: [{ localKey: 'c_a' }] }
+    });
     const consentId = f.store.createManualProcessingConsent({ documentIds: [f.documentId], personIds: [f.person.id],
       accountFingerprint: f.guard.accountFingerprint, version: 1, supplementScopes: [scope] });
     const batch = f.store.createWaitingAuthBatch({ cutoff: new Date().toISOString(), initialStatus: 'queued', consentId,
@@ -307,6 +314,7 @@ function reading(f: Pick<Fixture, 'documentId' | 'manifest'>): DirectOriginalRea
     extraction: { schemaVersion: 1, documentId: f.documentId, subject: { reportedName: null, confidence: 'absent', evidence: [] },
       reportMetadata: null, coveredSourceSpanIds: f.manifest.spans.map((span) => span.id), candidates: [candidate()] } };
 }
+
 // 合成模型回执的盘点清单。仅测试已知夹具，不用于读取原件或补写生产结果。
 function inventoryForSyntheticReading(output: DirectOriginalReadingResult): void {
   for (const page of output.pageReadings) {
@@ -334,6 +342,51 @@ function readingWithBoundHeading(f: Fixture): DirectOriginalReadingResult {
   output.extraction.candidates.push(second);
   return output;
 }
+
+describe('原生 PDF 表格的旧已核页组断点', () => {
+  function legacyGroup() {
+    const report = reading(fixture());
+    const page = report.pageReadings[0]!.sourceSpanId;
+    const location = { version: 1 as const, top: 84, bottom: 120 };
+    const quote = '合成项目\t合成结果\n合成指标\t7 U/L';
+    const key = pdfTableExcerptKey(page, 'context', quote, location);
+    report.sourceExcerpts.push(
+      { localKey: key, pageSourceSpanId: page, role: 'context', clarity: 'clear', quote },
+      { quote, pageSourceSpanId: page, localKey: key, clarity: 'clear', role: 'context' }
+    );
+    const receipt = { threadId: '原核对会话', turnId: '原核对回合' };
+    const value = { group: { pages: [page], reading: report, receipt,
+      excerptReceipts: { e_a: receipt, [key]: receipt },
+      review: { policy: 'model_semantics_v1', readingHash: stableHash(report), inputHash: 'a'.repeat(64),
+        outputHash: 'b'.repeat(64), ...receipt, transmissionId: '原发出记录', targetIds: ['c_a'] },
+      nativeVerification: { candidateKeys: ['c_a'], locations: { [key]: location } } },
+    incomplete: [], pages: [{ sourceSpanId: page, candidateKeys: ['c_a'], hasGap: false }] };
+    return { value, key, receipt };
+  }
+
+  it('同键同文同原位只恢复一次，保留本轮原回执与原项目', () => {
+    const { value, key, receipt } = legacyGroup();
+    const result = readVerifiedImageGroupCheckpoint({ value, hash: stableHash(value) });
+    expect(result.migrated).toBe(true);
+    expect(result.checkpoint.value.group.reading.sourceExcerpts.filter(source => source.localKey === key)).toHaveLength(1);
+    expect(result.checkpoint.value.group.excerptReceipts[key]).toEqual(receipt);
+    expect(result.checkpoint.value.group.nativeVerification).toEqual(value.group.nativeVerification);
+    expect(result.checkpoint.value.group.reading.extraction).toEqual(value.group.reading.extraction);
+    expect(value.group.reading.sourceExcerpts.filter(source => source.localKey === key)).toHaveLength(2);
+  });
+
+  it.each(['不同原文', '缺原坐标', '缺原回执', '错误读取指纹', '错误存档指纹'] as const)('%s 时拒绝推断旧摘录', scenario => {
+    const { value, key } = legacyGroup();
+    switch (scenario) {
+      case '不同原文': value.group.reading.sourceExcerpts.at(-1)!.quote += '异文'; break;
+      case '缺原坐标': delete value.group.nativeVerification.locations[key]; break;
+      case '缺原回执': delete value.group.excerptReceipts[key]; break;
+    }
+    value.group.review.readingHash = scenario === '错误读取指纹' ? 'c'.repeat(64) : stableHash(value.group.reading);
+    const hash = scenario === '错误存档指纹' ? 'd'.repeat(64) : stableHash(value);
+    expect(() => readVerifiedImageGroupCheckpoint({ value, hash })).toThrow();
+  });
+});
 
 describe('读取完整性不等于任务终态', () => {
   it('没有候选引用的错误原页摘录也进入唯一一次修复，修正后正式接纳有效候选', async () => {
@@ -487,6 +540,50 @@ function pipeline(f: Fixture, runtime: { runStructuredTurn: ReturnType<typeof vi
 }
 
 describe('提取后的一轮完整原图复核', () => {
+  it.each([['检查日期：', '2026-01-03 08:00', 1], ['报告日期：', '2026-01-03', 0], ['检查日期：', '2026-01-04', 0]] as const)(
+    '已有固定回包只补缺失页眉，%s %s 按原角色验收', async (label, value, count) => {
+      const f = fixture();
+      const first = reading(f);
+      const missing = { sourceSpanId: 'e_date', quote: null };
+      first.extraction.candidates[0]!.clinicalDate = '2026-01-03';
+      first.extraction.candidates[0]!.evidence = [...first.extraction.candidates[0]!.evidence, missing];
+      first.extraction.reportMetadata = { reportKind: null, title: null, organization: null, campus: null, department: null,
+        reportNumber: null, examItems: [], primaryClinicalTimeIndex: 0,
+        times: [{ role: 'examined', precision: 'day', value: '2026-01-03', evidence: [missing] }] };
+      const runtime = { runStructuredTurn: vi.fn(async (input: { prompt: string; imagePaths?: string[] }) => {
+        if (input.prompt.includes('HEADER_REPAIR_REQUEST=')) {
+          expect(input.imagePaths).toEqual(f.prepared.imagePaths);
+          expect(input.prompt).not.toContain('合成指标');
+          expect(input.prompt).not.toContain('2026-01-03');
+          return rawReceipt({ byKey: { e_date: { label, value } } }, 3);
+        }
+        return input.prompt.includes('REPAIR_REQUEST=') ? receipt(targetRepair(f, first, input), 2) : receipt(first);
+      }) };
+      const pipe = new DirectOriginalExtractionPipeline(f.store, runtime, f.guard,
+        { prepareOriginal: f.prepareOriginal, semanticReviewPolicy: 'model', repartitionTimedOutApiGroups: true });
+      expect(await pipe.process(f.documentId)).toMatchObject({ status: count ? 'published' : 'partial', candidateCount: count });
+      expect(runtime.runStructuredTurn).toHaveBeenCalledTimes(3);
+      const observations = f.store.listAcceptedObservations(f.person.id);
+      expect(observations).toHaveLength(count);
+      if (count) expect(observations[0]).toMatchObject({ clinicalDate: '2026-01-03', rawText: '7' });
+    });
+
+  it.each([['eq', null], ['gte', '↑']] as const)('两份同原行一致时恢复数字的原字，比较符 %s', (comparator, arrow) => {
+    const f = fixture();
+    const original = reading(f);
+    const item = original.extraction.candidates[0]!;
+    item.value = { kind: 'numeric', rawText: '7', decimal: '7', comparator };
+    item.reportedAbnormalFlag = arrow ? 'high' : null;
+    item.evidence = [{ sourceSpanId: 'e_a', quote: null }];
+    item.sourceBinding!.findingEvidence = item.evidence;
+    original.sourceExcerpts[0]!.quote = arrow ? '合成指标 ↑ 7 U/L' : '合成指标 7 U/L';
+    const reviewed = structuredClone(original);
+    reviewed.extraction.candidates[0]!.value = { ...item.value, rawText: `7 ${comparator}` };
+    expect(bindReviewedImageLiterals(original, reviewed).extraction.candidates[0]!.value)
+      .toEqual({ kind: 'numeric', rawText: '7', decimal: '7', comparator: 'eq' });
+    reviewed.sourceExcerpts[0]!.quote = '合成指标 ≥7 U/L';
+    expect(bindReviewedImageLiterals(original, reviewed)).toBe(reviewed);
+  });
   it('无局部规则报错也复核整页，只发P01与一轮P03，不叠加盲读或修后再核', async () => {
     const f = fixture();
     const original = reading(f);
@@ -496,7 +593,15 @@ describe('提取后的一轮完整原图复核', () => {
         expect(input.prompt).toContain('唯一一轮完整原图复核');
         const request = repairRequest(input);
         expect(request.targets.map(item => item.targetId)).toEqual(expect.arrayContaining(['c_a', 'e_a', 'subject', 'metadata', f.manifest.spans[0]!.id]));
-        return receipt(targetRepair(f, original, input), 2);
+        const ids = request.targets.map(item => item.targetId);
+        const payloadSchema = input.outputSchema.properties.payload;
+        expect(payloadSchema.properties.byTarget.required).toEqual(ids);
+        expect(payloadSchema.properties.d.const).toBe(f.documentId);
+        expect(payloadSchema.properties.oh.const).toBe(stableHash(directOriginalReadingResultSchema.parse(original)));
+        const wire = encodeDirectOriginalRepair(targetRepair(f, original, input));
+        const { sv, d, oh } = wire.payload;
+        return { ...receipt(null, 2), output: { ...wire,
+          payload: { sv, d, oh, byTarget: Object.fromEntries(ids.map(id => [id, null])) } } };
       }) };
     const result = await new DirectOriginalExtractionPipeline(f.store, runtime, f.guard,
       { prepareOriginal: f.prepareOriginal, semanticReviewPolicy: 'model' }).process(f.documentId);
@@ -505,19 +610,931 @@ describe('提取后的一轮完整原图复核', () => {
     expect(f.store.listAcceptedObservations(f.person.id)).toHaveLength(1);
   });
 
-  it('复核回包缺目标时不把初读直接写入，也不自动开启第二轮内容复核', async () => {
+  it('缺目标只补核一次，补核仍不完整时不接纳初读', async () => {
     const f = fixture(); const original = reading(f);
     const runtime = { runStructuredTurn: vi.fn().mockResolvedValueOnce(receipt(original))
-      .mockImplementationOnce(async input => {
+      .mockImplementation(async input => {
         const partial = targetRepair(f, original, input);
         partial.results = partial.results.slice(0, 1);
-        return receipt(partial, 2);
+        return receipt(partial, runtime.runStructuredTurn.mock.calls.length);
       }) };
     const result = await new DirectOriginalExtractionPipeline(f.store, runtime, f.guard,
       { prepareOriginal: f.prepareOriginal, semanticReviewPolicy: 'model' }).process(f.documentId);
     expect(result).toMatchObject({ reason: 'DIRECT_ORIGINAL_MODEL_REVIEW_INCOMPLETE' });
-    expect(runtime.runStructuredTurn).toHaveBeenCalledTimes(2);
+    expect(runtime.runStructuredTurn).toHaveBeenCalledTimes(3);
+    expect(runtime.runStructuredTurn.mock.calls[2]![0].prompt).toContain('## P03 局部重试');
     expect(f.store.listAcceptedObservations(f.person.id)).toHaveLength(0);
+  });
+
+  it.each(['valid', 'redundant_heading', 'changed_value', 'unlisted_target', 'ambiguous_row', 'other_row', 'truncated_value'] as const)(
+    'P03仍缺槽位出处时仅补原页引用，问题单独保留 (%s)', async kind => {
+    const f = fixture();
+    const original = reading(f);
+    const page = f.manifest.spans[0]!.id;
+    const originalCandidate = original.extraction.candidates[0]!;
+    const slot = { version: 1 as const, kind: 'table_cell' as const,
+      contextEvidence: [{ sourceSpanId: page, quote: 'Value\n合成指标 7 U/L' }],
+      rowEvidence: [{ sourceSpanId: 'e_a', quote: '合成指标' }],
+      columnEvidence: [{ sourceSpanId: page, quote: 'Value' }], axes: [], component: null };
+    originalCandidate.sourceBinding!.structuredSlot = slot;
+    if (kind === 'redundant_heading') {
+      original.sourceExcerpts.push({ localKey: 'e_heading', pageSourceSpanId: page, role: 'heading', clarity: 'clear', quote: '合成指标' });
+      originalCandidate.sourceBinding!.headingEvidence = [{ sourceSpanId: 'e_heading', quote: null }];
+      original.pageReadings[0]!.resultInventory!.unshift({ sourceSpanId: 'e_heading', candidateKeys: ['c_a'] });
+    }
+    if (kind === 'truncated_value') {
+      original.sourceExcerpts[0]!.quote = '合成指标 17 U/L';
+      originalCandidate.evidence[0]!.quote = '合成指标 17 U/L';
+    }
+    const runtime = { runStructuredTurn: vi.fn().mockResolvedValueOnce(receipt(original))
+      .mockImplementationOnce(async input => receipt(targetRepair(f, original, input), 2))
+      .mockImplementationOnce(async input => {
+        expect(input.prompt).toContain('TABLE_REPAIR_REQUEST=');
+        expect(input.imagePaths).toEqual(f.prepared.imagePaths);
+        const request = JSON.parse(input.prompt.split('TABLE_REPAIR_REQUEST=')[1]!);
+        expect(request).toMatchObject({ pageId: page, targets: [{ id: 'c_a' }] });
+        expect(request.targets).toHaveLength(1);
+        const row = kind === 'other_row' ? '另一指标 8 U/L' : kind === 'truncated_value' ? '合成指标 17 U/L' : '合成指标 7 U/L';
+        const text = kind === 'ambiguous_row' ? `Value\n${row}\n${row}` : `Value\n${row}`;
+        return receipt({ tables: [{ id: 't1', text }], bindings: [{
+          candidateId: kind === 'unlisted_target' ? 'c_elsewhere' : 'c_a', tableId: 't1',
+          row, rowLabel: kind === 'other_row' ? '另一指标' : '合成指标', columnLabel: 'Value',
+          result: kind === 'other_row' ? '8 U/L' : '7 U/L', axes: [],
+          ...(kind === 'changed_value' ? { value: '8' } : {})
+        }] }, 3);
+      }) };
+    const result = await new DirectOriginalExtractionPipeline(f.store, runtime, f.guard,
+      { prepareOriginal: f.prepareOriginal, semanticReviewPolicy: 'model' }).process(f.documentId);
+    expect(runtime.runStructuredTurn).toHaveBeenCalledTimes(3);
+    if (kind !== 'valid' && kind !== 'redundant_heading') {
+      expect(result).toMatchObject({ reason: 'DIRECT_ORIGINAL_NO_ACCEPTABLE_FACTS' });
+      expect(f.store.listAcceptedObservations(f.person.id)).toHaveLength(0);
+    } else {
+      expect(result).toMatchObject({ status: 'published', candidateCount: 1 });
+      expect(f.store.listAcceptedObservations(f.person.id)[0]?.decimalValue).toBe('7');
+      expect(f.store.getLatestReportReadingAudit(f.documentId)?.audit.ledger?.pages[0]?.inventory)
+        .toEqual([expect.objectContaining({ sourceKey: 'e_a', candidateKeys: ['c_a'] })]);
+    }
+  });
+
+  it.each(['same_cells', 'page_references', 'other_component', 'blank_flag', 'missing_marked_flag', 'wrong_column', 'changed_method', 'shared_finding'] as const)(
+    'P03 把列顺序不同的整行对回原页并保留医疗字段 (%s)', async mode => {
+      const f = fixture();
+      const original = reading(f);
+      const page = f.manifest.spans[0]!.id;
+      const c = original.extraction.candidates[0]!;
+      const blankFlag = mode === 'blank_flag' || mode === 'missing_marked_flag';
+      const old = blankFlag ? '合成指标 合成方法 7 U/L 5~9' : '合成指标 合成方法 7 U/L 5~9 原提示';
+      original.sourceExcerpts[0]!.quote = old;
+      const whole = { sourceSpanId: 'e_a', quote: null };
+      c.evidence = [whole];
+      c.value.rawText = '7 U/L';
+      c.method = '合成方法';
+      c.referenceRangeRaw = '5~9';
+      if (mode === 'missing_marked_flag') c.reportedAbnormalFlag = 'high';
+      const pageReferences = mode === 'page_references' || mode === 'other_component';
+      c.sourceBinding = { headingEvidence: pageReferences ? [{ sourceSpanId: page, quote: '合成化验' }] : [], findingEvidence: [whole], structuredSlot: {
+        version: 1, kind: 'table_cell', contextEvidence: [{ sourceSpanId: page, quote: `结果\n${old}` }],
+        rowEvidence: [{ sourceSpanId: 'e_a', quote: '合成指标' }], columnEvidence: [{ sourceSpanId: page, quote: '结果' }],
+        axes: [{ kind: 'method', evidence: [{ sourceSpanId: 'e_a', quote: c.method }] }],
+        component: { kind: 'quantitative', evidence: pageReferences
+          ? [{ sourceSpanId: page, quote: mode === 'other_component' ? '5~9' : '7 U/L' }] : [whole] }
+      } };
+      if (mode === 'shared_finding') c.clinicalContext!.conditions = [{ ...whole, quote: '原提示' }];
+      const runtime = { runStructuredTurn: vi.fn().mockResolvedValueOnce(receipt(original))
+        .mockImplementationOnce(async input => receipt(targetRepair(f, original, input), 2))
+        .mockImplementationOnce(async () => {
+          const row = blankFlag ? '合成指标\t7\tU/L\t5~9\t合成方法'
+            : mode === 'changed_method' ? '合成指标\t合成方法\t7\tU/L\t5~9\t原提示'
+            : '合成指标\t原提示\t7\tU/L\t5~9\t合成方法';
+          return receipt({ tables: [{ id: 't1', text: `${pageReferences ? '合成化验\n' : ''}项目\t提示\t结果\t单位\t参考范围\t检测方法(仪器)\n${row}` }],
+            bindings: [{ candidateId: 'c_a', tableId: 't1', row, rowLabel: '合成指标',
+              columnLabel: mode === 'wrong_column' ? '参考范围' : '结果', result: '7 U/L',
+              axes: [{ kind: 'method', label: '合成方法' }] }] }, 3);
+        }) };
+      const result = await new DirectOriginalExtractionPipeline(f.store, runtime, f.guard,
+        { prepareOriginal: f.prepareOriginal, semanticReviewPolicy: 'model' }).process(f.documentId);
+      expect(runtime.runStructuredTurn).toHaveBeenCalledTimes(3);
+      const accepted = f.store.listAcceptedObservations(f.person.id);
+      if (mode !== 'same_cells' && mode !== 'blank_flag' && mode !== 'page_references') {
+        expect(result).toMatchObject({ reason: 'DIRECT_ORIGINAL_NO_ACCEPTABLE_FACTS' });
+        expect(accepted).toHaveLength(0);
+      } else {
+        expect(result).toMatchObject({ status: 'published', candidateCount: 1 });
+        expect(accepted).toEqual([expect.objectContaining({ rawText: '7 U/L', decimalValue: '7', unit: 'U/L',
+          referenceRange: '5~9', method: '合成方法' })]);
+        expect(f.store.getLatestReportReadingAudit(f.documentId)?.audit.ledger?.pages[0]?.inventory)
+          .toEqual([expect.objectContaining({ sourceKey: expect.stringMatching(/^p03_table_/u), candidateKeys: ['c_a'] })]);
+      }
+    });
+
+  it.each(['same_page', 'other_page', 'duplicate_label', 'unsupported_flag', 'different_unit', 'invisible_glyphs'] as const)(
+    '初读短摘录只在同一原生文字行完整对应时扩为表格行 (%s)', async mode => {
+      const f = fixture();
+      const original = reading(f);
+      const page = f.manifest.spans[0]!.id;
+      const c = original.extraction.candidates[0]!;
+      const old = '合成指标 7 U/L 5~9';
+      const whole = { sourceSpanId: 'e_a', quote: null };
+      original.sourceExcerpts[0]!.quote = old;
+      c.evidence = [whole];
+      c.value.rawText = mode === 'different_unit' ? '7' : '7 U/L';
+      c.method = '合成方法';
+      c.referenceRangeRaw = '5~9';
+      c.sourceBinding = { headingEvidence: [], findingEvidence: [whole], structuredSlot: {
+        version: 1, kind: 'table_cell', contextEvidence: [{ sourceSpanId: page, quote: `结果\n${old}` }],
+        rowEvidence: [{ sourceSpanId: 'e_a', quote: '合成指标' }], columnEvidence: [{ sourceSpanId: page, quote: '结果' }],
+        axes: [], component: { kind: 'quantitative', evidence: [whole] }
+      } };
+      const unit = mode === 'different_unit' ? 'mg/L' : 'U/L';
+      if (mode === 'different_unit') original.sourceExcerpts[0]!.quote = '合成指标 7 5~9';
+      const nativeRow = `合成指标 合成方法 7 ${unit} 5~9${mode === 'unsupported_flag' ? '' : ' 【标志】'}`;
+      f.prepared.pdfPageTexts = [{ page: mode === 'other_page' ? 2 : 1,
+        nativeText: mode === 'duplicate_label' ? `${nativeRow}\n合成指标 9 U/L 5~9` : nativeRow,
+        layout: { ...(mode === 'invisible_glyphs' ? {} : { reviewTextCoverage: 'native_glyphs' as const }), rows: [
+          { baseline: 20, cells: [{ text: nativeRow, left: 20, right: 300 }] }
+        ] } }];
+      const runtime = { runStructuredTurn: vi.fn().mockResolvedValueOnce(receipt(original))
+        .mockImplementationOnce(async input => receipt(targetRepair(f, original, input), 2))
+        .mockImplementationOnce(async () => {
+          const row = `合成指标\t【标志】\t7\t${unit}\t5~9\t合成方法`;
+          return receipt({ tables: [{ id: 't1', text: `项目\t提示\t结果\t单位\t参考范围\t检测方法\n${row}` }],
+            bindings: [{ candidateId: 'c_a', tableId: 't1', row, rowLabel: '合成指标', columnLabel: '结果',
+              result: mode === 'different_unit' ? '7' : '7 U/L', axes: [] }] }, 3);
+        }) };
+      const result = await new DirectOriginalExtractionPipeline(f.store, runtime, f.guard,
+        { prepareOriginal: f.prepareOriginal, semanticReviewPolicy: 'model' }).process(f.documentId);
+      const accepted = f.store.listAcceptedObservations(f.person.id);
+      if (mode === 'same_page') {
+        expect(result).toMatchObject({ status: 'published', candidateCount: 1 });
+        expect(accepted).toEqual([expect.objectContaining({ rawText: '7 U/L', decimalValue: '7', unit: 'U/L', method: '合成方法' })]);
+      } else {
+        expect(result).toMatchObject({ reason: 'DIRECT_ORIGINAL_NO_ACCEPTABLE_FACTS' });
+        expect(accepted).toHaveLength(0);
+      }
+    });
+
+  it.each(['CODEX_STRUCTURED_OUTPUT_MISSING', 'CODEX_CONTEXT_WINDOW_EXCEEDED'])(
+    '一组遇到%s时只补其原页，补核保存后重启不再发送其他组或本页', async (code) => {
+    const f = fixture(2); const original = reading(f);
+    const missingPage = f.manifest.spans[1]!.id;
+    const sends: Array<{ retry: boolean; targetIds: string[] }> = [];
+    const runtime = { runStructuredTurn: vi.fn().mockResolvedValueOnce(receipt(original))
+      .mockImplementation(async input => {
+        const retry = input.prompt.includes('## P03 局部重试');
+        const targetIds = repairRequest(input).targets.map(item => item.targetId);
+        sends.push({ retry, targetIds });
+        if (retry) {
+          expect(input.imagePaths).toEqual([f.prepared.imagePaths[1]]);
+          expect(targetIds).toEqual(sends.at(-2)?.targetIds);
+        } else if (targetIds.includes(missingPage)) throw new Error(code);
+        return receipt(targetRepair(f, original, input), sends.length + 1);
+      }) };
+    const save = f.store.saveExtractionChunkCheckpoint.bind(f.store);
+    let interrupted = false;
+    vi.spyOn(f.store, 'saveExtractionChunkCheckpoint').mockImplementation(input => {
+      const output = save(input);
+      const saved = input.output as { repairPartitionRecovery?: { parts: Array<{ contentRetry?: { phase: string } }> } };
+      if (!interrupted && saved.repairPartitionRecovery?.parts.some(part => part.contentRetry?.phase === 'response_saved')) {
+        interrupted = true;
+        throw new Error('SYNTHETIC_RETRY_SAVED');
+      }
+      return output;
+    });
+    const process = () => new DirectOriginalExtractionPipeline(f.store, runtime, f.guard,
+      { prepareOriginal: f.prepareOriginal, semanticReviewPolicy: 'model' }).process(f.documentId);
+    await expect(process()).rejects.toThrow('SYNTHETIC_RETRY_SAVED');
+    expect(f.store.listAcceptedObservations(f.person.id)).toHaveLength(0);
+    expect(await process()).toMatchObject({ status: 'published', candidateCount: 1 });
+    expect(runtime.runStructuredTurn).toHaveBeenCalledTimes(4);
+    expect(sends.filter(item => item.retry)).toHaveLength(1);
+  });
+});
+
+describe('首次上传长报告的有限原页组', () => {
+  function reportForPages(f: Fixture, indexes: number[]) {
+    const scoped = reading({ ...f, manifest: { ...f.manifest, spans: indexes.map(index => f.manifest.spans[index]!) } });
+    const value = String(indexes.at(-1)! + 1);
+    scoped.extraction.candidates = [candidate('c_a', 'e_a', value)];
+    scoped.sourceExcerpts[0]!.quote = `合成指标 ${value} U/L`;
+    return scoped;
+  }
+
+  function denseScanFixture(f: Fixture, noCut = false) {
+    const image = f.prepared.imageMappings[0]!;
+    const width = 420;
+    const height = 1_120;
+    const canvas = createCanvas(width, height);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, width, height);
+    ctx.fillStyle = '#000';
+    ctx.fillRect(42, 45, 320, 3);
+    for (let row = 0; row < 38; row++) for (const left of [45, 130, 230, 320]) {
+      ctx.fillRect(left, 61 + row * 24, 28, 12);
+    }
+    if (noCut) {
+      ctx.fillStyle = '#e0e0e0';
+      ctx.fillRect(8, 0, 3, height);
+    }
+    const bytes = canvas.toBuffer('image/png');
+    const path = join(f.rootDirectory, 'synthetic-compact-scan.png');
+    writeFileSync(path, bytes);
+    Object.assign(image, { path, width, height, sha256: createHash('sha256').update(bytes).digest('hex') });
+    f.prepared.imagePaths = [path];
+    f.prepared.tempRoot = f.rootDirectory;
+    return { image, path, width, height };
+  }
+
+  it('仅已有派发或断点的同一任务保留旧分段范围，新授权任务重新规划', () => {
+    const f = fixture(1);
+    expect(f.store.hasJobDocumentExtractionActivity(f.guard, f.documentId)).toBe(false);
+    const transmission = f.store.beginAiTransmission({ guard: f.guard, documentId: f.documentId, stage: 'extract' });
+    f.store.finishAiTransmission(transmission, 'unknown');
+    f.store.finishJob(f.job.id, 'failed');
+    f.store.finishJobAttempt({ attemptId: f.guard.attemptId, status: 'failed', errorCode: 'CODEX_TURN_TIMEOUT' });
+    f.store.retryFailedJob(f.job.id);
+    const resumed = f.store.claimNextQueuedJob('synthetic-layout-resume', f.guard.accountFingerprint)!;
+    const attemptId = f.store.startJobAttempt(resumed.id, 'synthetic-runtime', 'gpt-6.1-sol', 'medium');
+    expect(f.store.hasJobDocumentExtractionActivity({ ...f.guard, attemptId }, f.documentId)).toBe(true);
+    f.store.finishJob(resumed.id, 'completed_with_issues');
+    f.store.finishJobAttempt({ attemptId, status: 'completed_with_issues' });
+
+    const consentId = f.store.createManualProcessingConsent({ documentIds: [f.documentId], personIds: [f.person.id],
+      accountFingerprint: f.guard.accountFingerprint, version: 1 });
+    f.store.createWaitingAuthBatch({ cutoff: '2026-01-04T00:00:00Z', initialStatus: 'queued', consentId,
+      groups: [{ personId: f.person.id, documentIds: [f.documentId], inputSignature: 'synthetic-layout-new-job' }] });
+    const next = f.store.claimNextQueuedJob('synthetic-layout-new', f.guard.accountFingerprint)!;
+    expect(next.id).not.toBe(resumed.id);
+    const nextAttempt = f.store.startJobAttempt(next.id, 'synthetic-runtime', 'gpt-6.1-sol', 'medium');
+    const guard = { ...f.guard, jobId: next.id, attemptId: nextAttempt, consentId };
+    expect(f.store.hasJobDocumentExtractionActivity(guard, f.documentId)).toBe(false);
+    f.store.saveExtractionChunkCheckpoint({ guard, documentId: f.documentId, signature: 'synthetic-scope-checkpoint', chunkIndex: 0,
+      output: { status: 'ready' }, threadId: '', turnId: '', extractionTurnId: '' });
+    expect(f.store.hasJobDocumentExtractionActivity(guard, f.documentId)).toBe(true);
+  });
+
+  it('直连短报告也按页复核，复用同一次多页初读', async () => {
+    const f = fixture(2);
+    const reading = reportForPages(f, [0, 1]);
+    const scopes: number[][] = [];
+    const runtime = { runStructuredTurn: vi.fn(async (input: { prompt: string; imagePaths?: string[] }) => {
+      const indexes = (input.imagePaths ?? []).map(path => f.prepared.imagePaths.indexOf(path));
+      scopes.push(indexes.map(index => index + 1));
+      if (input.prompt.startsWith('# DIRECT_ORIGINAL_P01')) return receipt(reading, scopes.length);
+      const targetPages = indexes.map(index => f.manifest.spans[index]!.id);
+      const partial = sliceImageGroupReading(reading, targetPages)!;
+      expect(repairRequest(input).targets.filter(target => target.nodeType === 'page').map(target => target.targetId)).toEqual(targetPages);
+      return receipt(targetRepair(f, partial, input), scopes.length);
+    }) };
+    const result = await new DirectOriginalExtractionPipeline(f.store, runtime, f.guard,
+      { prepareOriginal: f.prepareOriginal, semanticReviewPolicy: 'model', repartitionTimedOutApiGroups: true }).process(f.documentId);
+    expect(result).toMatchObject({ candidateCount: 1 });
+    expect(scopes).toEqual([[1, 2], [1], [2]]);
+  });
+
+  it('整页扫描表只定点补一次完整表格出处后接纳已独立复核的数值和原字段', async () => {
+    const f = fixture(2);
+    const report = reportForPages(f, [0, 1]);
+    const page = f.manifest.spans[1]!.id;
+    const result = '<0.25';
+    const unit = 'mg/L';
+    const reference = '0.0-1.0';
+    const method = '合成检测法';
+    const name = '合成试验';
+    const row = ['SY', name, result, '', unit, reference, method].join('\t');
+    const header = ['英文简称', '项目', '结果', '提示', '单位', '参考区间', '检测方法'].join('\t');
+    const source = report.sourceExcerpts[0]!;
+    source.quote = row;
+    const finding = { sourceSpanId: source.localKey, quote: null };
+    const col = { sourceSpanId: 'e_header', quote: '结果' };
+    report.sourceExcerpts.push({ localKey: 'e_header', pageSourceSpanId: page, quote: header, role: 'heading', clarity: 'clear' });
+    const item = report.extraction.candidates[0]!;
+    Object.assign(item, { originalName: name, value: { kind: 'numeric', rawText: result, decimal: '0.25', comparator: 'lt' },
+      evidence: [finding], unitRaw: unit, referenceRangeRaw: reference, reportedAbnormalFlag: null, method,
+      sourceBinding: { headingEvidence: [], findingEvidence: [finding], structuredSlot: {
+        version: 1, kind: 'table_cell', contextEvidence: [finding], rowEvidence: [{ ...finding, quote: name }],
+        columnEvidence: [col], axes: [], component: { kind: 'quantitative', evidence: [{ ...finding, quote: result }] }
+      } } });
+    const calls: string[] = [];
+    const runtime = { runStructuredTurn: vi.fn(async (input: { prompt: string; imagePaths?: string[] }) => {
+      if (input.prompt.startsWith('# DIRECT_ORIGINAL_P01')) {
+        calls.push('P01');
+        return receipt(report, calls.length);
+      }
+      if (input.prompt.includes('TABLE_REPAIR_REQUEST=')) {
+        calls.push('table');
+        expect(input.imagePaths).toEqual([f.prepared.imagePaths[1]]);
+        return { threadId: 'synthetic-table-proof', turnId: 'synthetic-table-proof-return',
+          output: { tables: [{ id: 't_1', text: [header, row].join('\n') }], bindings: [] } };
+      }
+      calls.push('P03');
+      const scope = (input.imagePaths ?? []).map(path =>
+        f.manifest.spans[f.prepared.imagePaths.indexOf(path)]!.id);
+      return receipt(targetRepair(f, sliceImageGroupReading(report, scope)!, input), calls.length);
+    }) };
+    const outcome = await new DirectOriginalExtractionPipeline(f.store, runtime, f.guard,
+      { prepareOriginal: f.prepareOriginal, semanticReviewPolicy: 'model', repartitionTimedOutApiGroups: true }).process(f.documentId);
+    expect(calls).toEqual(['P01', 'P03', 'P03', 'table']);
+    expect(outcome).toMatchObject({ candidateCount: 1 });
+    expect(f.store.listAcceptedObservations(f.person.id)).toEqual([expect.objectContaining({
+      originalName: name, rawText: result, decimalValue: '0.25', qualifier: 'lt',
+      unit, referenceRange: reference, method, abnormalFlag: 'unknown'
+    })]);
+  });
+
+  it.each(['只补安全的未回包行段', '没有安全切点', '已有完整初读'] as const)('密集扫描表整页超时后%s', async scenario => {
+    const f = fixture(1);
+    const { image, width, height } = denseScanFixture(f, scenario === '没有安全切点');
+    const sent: Array<{ stage: string; top: number; bottom: number }> = [];
+    const runtime = { runStructuredTurn: vi.fn(async (input: { prompt: string; imagePaths?: string[] }) => {
+      const imagePath = input.imagePaths?.[0];
+      if (!imagePath) throw new Error('SYNTHETIC_SCAN_IMAGE_REQUIRED');
+      const part = /page-1-rows-(\d+)-(\d+)\.png$/u.exec(imagePath);
+      const top = part ? Number(part[1]) : 0;
+      const bottom = part ? Number(part[2]) : height;
+      const extract = input.prompt.startsWith('# DIRECT_ORIGINAL_P01');
+      sent.push({ stage: extract ? 'P01' : 'P03', top, bottom });
+      if (!part && (scenario !== '已有完整初读' || !extract) || part && top > 0) throw new Error('CODEX_TURN_TIMEOUT');
+      const complete = reportForPages(f, [0]);
+      const initial = structuredClone(complete);
+      delete initial.pageReadings[0]!.resultInventory;
+      if (extract) {
+        expect(input.prompt).toContain('省略 resultInventory');
+        if (part) {
+          const first = await loadImage(readFileSync(imagePath));
+          const pixels = createCanvas(width, first.height).getContext('2d');
+          pixels.drawImage(first, 0, 0);
+          expect(pixels.getImageData(42, 45, 1, 1).data[0]).toBe(0);
+        }
+        return receipt(initial, sent.length);
+      }
+      return receipt(targetRepair(f, initial, input, { [image.sourceSpanId]: { nodeType: 'page',
+        value: complete.pageReadings[0]! } }), sent.length);
+    }) };
+    const outcome = await new DirectOriginalExtractionPipeline(f.store, runtime, f.guard,
+      { prepareOriginal: f.prepareOriginal, semanticReviewPolicy: 'model', repartitionTimedOutApiGroups: true }).process(f.documentId);
+    expect(sent[0]).toEqual({ stage: 'P01', top: 0, bottom: height });
+    if (scenario === '只补安全的未回包行段') {
+      const cut = sent[1]!.bottom;
+      expect(cut).toBeGreaterThan(0);
+      expect(cut).toBeLessThan(height);
+      expect(sent.slice(1)).toEqual([
+        { stage: 'P01', top: 0, bottom: cut },
+        { stage: 'P03', top: 0, bottom: cut },
+        { stage: 'P01', top: cut, bottom: height }
+      ]);
+      expect(outcome).toMatchObject({ status: 'partial', candidateCount: 1 });
+      expect(f.store.getLatestReportReadingAudit(f.documentId)?.audit.ledger?.gapPageSourceSpanIds)
+        .toEqual([image.sourceSpanId]);
+    } else {
+      expect(sent.slice(1)).toEqual(scenario === '已有完整初读' ? [{ stage: 'P03', top: 0, bottom: height }] : []);
+      expect(f.store.listAcceptedObservations(f.person.id)).toHaveLength(0);
+    }
+  });
+
+  it('同页扫描行段先复用现有表格回执，剩余行只看一次原页共同列头并逐项读回', async () => {
+    const f = fixture(1);
+    const { image, path } = denseScanFixture(f);
+    const page = image.sourceSpanId;
+    const header = ['英文简称', '项目', '结果', '提示', '单位', '参考区间', '检测方法'].join('\t');
+    const tableRows = [
+      ['AA', '合成第一项', '<0.25', '', 'mg/L', '0.0-1.0', '合成检测法'],
+      ['AB', '合成第二项', '<0.45', '', '', '0.0-1.0', '合成检测法']
+    ];
+    const frame = (rows: string[][]) => [header, ...rows.map(row => row.join('\t'))].join('\n');
+    const sent: string[] = [];
+    const runtime = { runStructuredTurn: vi.fn(async (input: { prompt: string; imagePaths?: string[] }) => {
+      if (input.prompt.includes('TABLE_REPAIR_REQUEST=')) {
+        sent.push('表格补证');
+        expect(input.imagePaths).toEqual([path]);
+        const request = JSON.parse(input.prompt.split('TABLE_REPAIR_REQUEST=')[1]!);
+        expect(request.targets.map((target: { name: string }) => target.name)).toEqual(['合成第二项']);
+        return { threadId: 'synthetic-full-table', turnId: 'synthetic-full-table-turn',
+          output: { tables: [{ id: 't_1', text: frame(tableRows) }], bindings: [] } };
+      }
+      const extract = input.prompt.startsWith('# DIRECT_ORIGINAL_P01');
+      const imagePath = input.imagePaths?.[0];
+      if (imagePath === path) {
+        sent.push('P01整页');
+        if (!extract) throw new Error('UNEXPECTED_REPEAT_WHOLE_PAGE');
+        throw new Error('CODEX_OUTPUT_LIMIT_EXCEEDED');
+      }
+      const upper = imagePath?.includes('page-1-rows-0-');
+      const cells = tableRows[upper ? 0 : 1]!;
+      const [, name, value, , unit, range, method] = cells;
+      const full = reportForPages(f, [0]);
+      const finding = { sourceSpanId: full.sourceExcerpts[0]!.localKey, quote: null };
+      full.sourceExcerpts[0]!.quote = cells.join('\t');
+      const item = full.extraction.candidates[0]!;
+      Object.assign(item, { originalName: name, value: { kind: 'numeric', rawText: value, decimal: value!.slice(1), comparator: 'lt' },
+        method, unitRaw: unit || null, referenceRangeRaw: range, evidence: [finding],
+        sourceBinding: { headingEvidence: [], findingEvidence: [finding], structuredSlot: { version: 1, kind: 'table_cell',
+          contextEvidence: [finding], rowEvidence: [{ ...finding, quote: name }], columnEvidence: [],
+          axes: [], component: { kind: 'quantitative', evidence: [{ ...finding, quote: value }] } } } });
+      const first = structuredClone(full);
+      delete first.pageReadings[0]!.resultInventory;
+      sent.push(`${extract ? 'P01' : 'P03'}${upper ? '上部' : '下部'}`);
+      if (extract) return receipt(first, sent.length);
+      return receipt(targetRepair(f, first, input, { [page]: { nodeType: 'page', value: {
+        ...full.pageReadings[0]!, ...(upper ? { newExcerpts: [{ localKey: 'e_reviewed_table', pageSourceSpanId: page,
+          quote: frame([cells]), role: 'context' as const, clarity: 'clear' as const }] } : {})
+      } } }), sent.length);
+    }) };
+    const outcome = await new DirectOriginalExtractionPipeline(f.store, runtime, f.guard,
+      { prepareOriginal: f.prepareOriginal, semanticReviewPolicy: 'model', repartitionTimedOutApiGroups: true }).process(f.documentId);
+    expect(sent).toEqual(['P01整页', 'P01上部', 'P03上部', 'P01下部', 'P03下部', '表格补证']);
+    expect(outcome).toMatchObject({ candidateCount: 2 });
+    const stored = f.store.listAcceptedObservations(f.person.id);
+    expect(stored).toHaveLength(2);
+    for (const [, originalName, rawText, , unit, referenceRange, method] of tableRows) {
+      expect(stored.find(item => item.originalName === originalName)).toMatchObject({ rawText, qualifier: 'lt',
+        unit: unit || null, referenceRange, method, abnormalFlag: 'unknown' });
+    }
+  });
+
+  it.each(['部分后补全', '续核无进展', '续核只给独立片段', '首轮无进展', '续接旧签名'] as const)('同页表格补证%s', async scenario => {
+    const f = fixture(1);
+    const { image, path } = denseScanFixture(f);
+    const pageId = image.sourceSpanId;
+    const header = ['英文简称', '项目', '结果', '提示', '单位', '参考区间', '检测方法'].join('\t');
+    const rows = [
+      ['AA', '合成上项', '<0.25', '', 'mg/L', '0.0-1.0', '合成检测法'],
+      ['AB', '合成下项', '<0.45', '↑', '', '0.0-1.0', '合成检测法']
+    ];
+    const names = rows.map(row => row[1]!);
+    const tableCalls: string[][] = [];
+    let imageCalls = 0;
+    const runtime = { runStructuredTurn: vi.fn(async (input: { prompt: string; imagePaths?: string[] }) => {
+      if (input.prompt.includes('TABLE_REPAIR_REQUEST=')) {
+        expect(input.imagePaths).toEqual([path]);
+        const request = JSON.parse(input.prompt.split('TABLE_REPAIR_REQUEST=')[1]!);
+        expect(request.pageId).toBe(pageId);
+        tableCalls.push(request.targets.map((target: { name: string }) => target.name));
+        const first = tableCalls.length === 1;
+        if (!first) expect(input.prompt).toContain('已核行只作对齐上下文');
+        const lines = first || scenario === '续核无进展' ? rows.slice(0, 1)
+          : scenario === '续核只给独立片段' ? rows.slice(1) : rows;
+        const tables = scenario === '首轮无进展' ? [] : [
+          { id: 'same-physical-table', text: [header, ...lines.map(line => line.join('\t'))].join('\n') }
+        ];
+        return { threadId: 'synthetic-scan-proof', turnId: `synthetic-scan-proof-${tableCalls.length}`, output: { tables, bindings: [] } };
+      }
+      imageCalls++;
+      const extract = input.prompt.startsWith('# DIRECT_ORIGINAL_P01');
+      if (input.imagePaths?.[0] === path) {
+        expect(extract).toBe(true);
+        throw new Error('CODEX_OUTPUT_LIMIT_EXCEEDED');
+      }
+      const upper = input.imagePaths?.[0]?.includes('page-1-rows-0-');
+      const cells = rows[upper ? 0 : 1]!;
+      const [, name, value, flag, unit, referenceRangeRaw, method] = cells;
+      const complete = reportForPages(f, [0]);
+      const findingKey = complete.sourceExcerpts[0]!.localKey;
+      const row = cells.join('\t');
+      complete.sourceExcerpts[0]!.quote = row;
+      const whole = { sourceSpanId: findingKey, quote: null };
+      const exact = { sourceSpanId: findingKey, quote: value! };
+      Object.assign(complete.extraction.candidates[0]!, { originalName: name,
+        value: { kind: 'numeric', rawText: value, decimal: value!.slice(1), comparator: 'lt' },
+        unitRaw: unit || null, referenceRangeRaw, method, reportedAbnormalFlag: flag ? 'high' : null,
+        evidence: [whole], sourceBinding: upper ? { headingEvidence: [], findingEvidence: [whole], structuredSlot: {
+          version: 1, kind: 'table_cell', contextEvidence: [whole], rowEvidence: [{ ...whole, quote: name }],
+          columnEvidence: [], axes: [], component: { kind: 'quantitative', evidence: [whole] }
+        } } : { headingEvidence: [{ ...whole, quote: row }], findingEvidence: [exact] } });
+      const initial = structuredClone(complete);
+      delete initial.pageReadings[0]!.resultInventory;
+      if (extract) return receipt(initial, imageCalls);
+      return receipt(targetRepair(f, initial, input, { [pageId]: { nodeType: 'page', value: complete.pageReadings[0]! } }), imageCalls);
+    }) };
+    const pipeline = () => new DirectOriginalExtractionPipeline(f.store, runtime, f.guard,
+      { prepareOriginal: f.prepareOriginal, semanticReviewPolicy: 'model', repartitionTimedOutApiGroups: true });
+    if (scenario === '续接旧签名') {
+      const prepare = reviewedTables.prepareReviewedTableRepair;
+      const legacy = vi.spyOn(reviewedTables, 'prepareReviewedTableRepair')
+        .mockImplementation((reading, page, candidates) => prepare(reading, page, candidates, false));
+      const save = f.store.saveExtractionChunkCheckpoint.bind(f.store);
+      const interruption = vi.spyOn(f.store, 'saveExtractionChunkCheckpoint').mockImplementation(input => {
+        const saved = save(input);
+        if (input.turnId === 'synthetic-scan-proof-1') throw new Error('SYNTHETIC_PAUSE_AFTER_DURABLE_REPLY');
+        return saved;
+      });
+      try {
+        await expect(pipeline().process(f.documentId)).rejects.toThrow('SYNTHETIC_PAUSE_AFTER_DURABLE_REPLY');
+        expect(tableCalls).toEqual([[names[0]]]);
+      } finally {
+        legacy.mockRestore();
+        interruption.mockRestore();
+      }
+    }
+    const outcome = await pipeline().process(f.documentId);
+    const expected = ({ '部分后补全': 2, '续核无进展': 1, '续核只给独立片段': 1, '首轮无进展': 0, '续接旧签名': 2 })[scenario];
+    expect(imageCalls).toBe(5);
+    expect(tableCalls).toEqual([scenario === '续接旧签名' ? [names[0]] : names,
+      ...(scenario === '首轮无进展' ? [] : [[names[1]]])]);
+    const saved = f.store.listAcceptedObservations(f.person.id);
+    const audit = f.store.getLatestReportReadingAudit(f.documentId)?.audit;
+    expect(saved).toHaveLength(expected);
+    expect(audit?.ledger?.candidates.filter(item => item.disposition === 'pending')).toHaveLength(rows.length - expected);
+    if (expected < rows.length) expect(outcome.status).toBe('partial');
+    if (expected > 0) expect(outcome).toMatchObject({ candidateCount: expected });
+    if (expected === 2) expect(saved.find(item => item.originalName === names[1])).toMatchObject({
+      rawText: '<0.45', qualifier: 'lt', unit: null, abnormalFlag: 'high', method: '合成检测法', referenceRange: '0.0-1.0'
+    });
+  });
+
+  it('密集页保存已复核行段，唤醒只补剩余范围，失败行段再缩小且保留原页缺口', async () => {
+    const f = fixture(1);
+    const page = f.prepared.imageMappings[0]!;
+    const path = join(f.rootDirectory, 'synthetic-dense-page.png');
+    const canvas = createCanvas(120, 800);
+    const ctx = canvas.getContext('2d');
+    ctx.fillRect(0, 0, 120, 200);
+    ctx.fillRect(0, 500, 80, 40);
+    const bytes = canvas.toBuffer('image/png');
+    writeFileSync(path, bytes);
+    Object.assign(page, { path, width: 120, height: 800, sha256: createHash('sha256').update(bytes).digest('hex') });
+    f.prepared.tempRoot = f.rootDirectory;
+    f.prepared.imagePaths = [path];
+    f.prepared.pdfPageTexts = [{ page: 1, nativeText: '合成全文', layout: { pageHeight: 800,
+      rows: Array.from({ length: 40 }, (_, i) => ({ baseline: 20 + i * 19,
+        cells: [{ text: `合成行${i + 1}`, left: 10, right: 40 }, { text: 'U/L', left: 60, right: 80 }],
+        ink: { top: 10 + i * 19, bottom: 22 + i * 19 } })) } }];
+    const sent: string[] = [];
+    let goingToSleep = true;
+    const runtime = { runStructuredTurn: vi.fn(async (input: { prompt: string; imagePaths?: string[] }) => {
+      const range = /page-1-rows-(\d+-\d+)\.png$/u.exec(input.imagePaths?.[0] ?? '')?.[1];
+      if (!range) throw new Error('SYNTHETIC_ROW_BAND_REQUIRED');
+      const isRead = input.prompt.startsWith('# DIRECT_ORIGINAL_P01');
+      sent.push(`${isRead ? 'P01' : 'P03'}:${range}`);
+      if (range === '20-40' && goingToSleep) throw new Error('JOB_DEVICE_SLEEP_DIRECT_API_ABORTED');
+      if (range === '20-40' || range === '30-40') throw new Error('CODEX_TURN_TIMEOUT');
+      const original = reportForPages(f, [0]);
+      const value = range === '0-20' ? '7' : '8';
+      const name = `合成第${value}项`;
+      const quote = `${name} ${value} U/L`;
+      original.extraction.candidates = [{ ...candidate('c_a', 'e_a', value), originalName: name,
+        evidence: [{ sourceSpanId: 'e_a', quote }], sourceBinding: { headingEvidence: [], findingEvidence: [{ sourceSpanId: 'e_a', quote }] } }];
+      original.sourceExcerpts[0]!.quote = quote;
+      if (isRead) {
+        expect(input.prompt).not.toContain('合成全文');
+        if (range === '0-20') expect(input.prompt).not.toContain('合成行21');
+      }
+      return receipt(isRead ? original : targetRepair(f, original, input), sent.length);
+    }) };
+    const options = { prepareOriginal: f.prepareOriginal, semanticReviewPolicy: 'model' as const, repartitionTimedOutApiGroups: true };
+    await expect(new DirectOriginalExtractionPipeline(f.store, runtime, f.guard, options).process(f.documentId))
+      .rejects.toThrow('JOB_DEVICE_SLEEP_DIRECT_API_ABORTED');
+    goingToSleep = false;
+    f.store.requeueJobAfterDeviceSleep({ guard: f.guard, analysisAiPreferences: { modelId: 'gpt-6.1-sol', reasoningEffort: 'medium' } });
+    const job = f.store.claimNextQueuedJob('synthetic-row-band-wake', f.guard.accountFingerprint)!;
+    const guard = { ...f.guard, attemptId: f.store.startJobAttempt(job.id, 'synthetic-runtime', 'gpt-6.1-sol', 'medium') };
+    expect(await new DirectOriginalExtractionPipeline(f.store, runtime, guard, options).process(f.documentId))
+      .toMatchObject({ status: 'partial', candidateCount: 2 });
+    expect(sent).toEqual(['P01:0-20', 'P03:0-20', 'P01:20-40', 'P01:20-40', 'P01:20-30', 'P03:20-30', 'P01:30-40']);
+    expect(f.store.listAcceptedObservations(f.person.id).map(entry => entry.decimalValue).sort()).toEqual(['7', '8']);
+    const audit = f.store.getLatestReportReadingAudit(f.documentId)?.audit;
+    expect(audit?.ledger?.pages).toHaveLength(1);
+    expect(audit?.ledger?.gapPageSourceSpanIds).toEqual([page.sourceSpanId]);
+  });
+
+  it.each([
+    { mode: '旧请求终态未知', code: 'JOB_DEVICE_SLEEP_INTERRUPTED', pageCount: 7, factValues: ['3', '5', '6', '7'], pendingSends: [false, true] },
+    { mode: '已中止的直连单页', code: 'JOB_DEVICE_SLEEP_DIRECT_API_ABORTED', pageCount: 4, factValues: ['3', '4'], pendingSends: [false, false] }
+  ])('$mode 唤醒后只续跑未完成原页，跳过已落库的核对结果', async ({ code, pageCount, factValues, pendingSends }) => {
+    const f = fixture(pageCount);
+    const requests: Array<{ stage: string; pages: number[]; resumeOnly: boolean }> = [];
+    let draining = true;
+    const runtime = { runStructuredTurn: vi.fn(async (input: { prompt: string; imagePaths?: string[]; resumeOnly?: boolean }) => {
+      const indexes = (input.imagePaths ?? []).map(path => f.prepared.imagePaths.indexOf(path));
+      const stage = input.prompt.startsWith('# DIRECT_ORIGINAL_P01') ? 'P01' : 'P03';
+      requests.push({ stage, pages: indexes.map(index => index + 1), resumeOnly: input.resumeOnly === true });
+      if (draining && indexes[0] === 3) throw new Error(code);
+      if (input.resumeOnly) throw new Error('CODEX_REVIEW_REPARTITION_REQUIRED');
+      const original = reportForPages(f, indexes);
+      return receipt(stage === 'P01' ? original : targetRepair(f, original, input), requests.length);
+    }) };
+    const config = { prepareOriginal: f.prepareOriginal, semanticReviewPolicy: 'model' as const };
+    await expect(new DirectOriginalExtractionPipeline(f.store, runtime, f.guard, config).process(f.documentId))
+      .rejects.toThrow(code);
+    const db = new Database(f.store.databasePath, { readonly: true });
+    try {
+      const row = db.prepare('SELECT checkpoint_json FROM jobs WHERE id=?').get(f.guard.jobId) as { checkpoint_json: string };
+      const chunks = Object.values(JSON.parse(row.checkpoint_json).extractionChunks[f.documentId]) as Array<{ output: { value?: unknown } }>;
+      expect(chunks.find(chunk => chunk.output.value)?.output.value).toMatchObject({ pages: [
+        { sourceSpanId: f.manifest.spans[0]!.id, candidateKeys: [] },
+        { sourceSpanId: f.manifest.spans[1]!.id, candidateKeys: [] },
+        { sourceSpanId: f.manifest.spans[2]!.id, candidateKeys: ['c_a'] }
+      ] });
+    } finally { db.close(); }
+    f.store.requeueJobAfterDeviceSleep({ guard: f.guard, analysisAiPreferences: { modelId: 'gpt-6.1-sol', reasoningEffort: 'medium' } });
+    const job = f.store.claimNextQueuedJob('synthetic-wake', f.guard.accountFingerprint)!;
+    const attemptId = f.store.startJobAttempt(job.id, 'synthetic-runtime', 'gpt-6.1-sol', 'medium');
+    const resumed = { ...f.guard, attemptId };
+    draining = false;
+    expect(await new DirectOriginalExtractionPipeline(f.store, runtime, resumed, config).process(f.documentId))
+      .toMatchObject({ status: 'published', candidateCount: factValues.length });
+    expect(requests.filter(request => request.pages[0] === 1).map(request => request.stage)).toEqual(['P01', 'P03']);
+    expect(requests.filter(request => request.stage === 'P01' && request.pages.length === Math.min(pageCount - 3, 3)
+      && request.pages[0] === 4).map(request => request.resumeOnly)).toEqual(pendingSends);
+    expect(f.store.listAcceptedObservations(f.person.id).map(item => item.decimalValue).sort()).toEqual(factValues);
+  });
+
+  it('直连初读按组，复核复用初读逐页发送，超时仅缩小本组并保留已核页', async () => {
+    const f = fixture(6);
+    const requests: Array<{ stage: string; pages: number[] }> = [];
+    const reads: DirectOriginalReadingResult[] = [];
+    const runtime = { runStructuredTurn: vi.fn(async (input: { prompt: string; imagePaths?: string[] }) => {
+      const indexes = (input.imagePaths ?? []).map(path => f.prepared.imagePaths.indexOf(path));
+      const stage = input.prompt.startsWith('# DIRECT_ORIGINAL_P01') ? 'P01' : 'P03';
+      requests.push({ stage, pages: indexes.map(index => index + 1) });
+      if (stage === 'P01' && (indexes[0] === 3 && indexes.length === 3 || indexes[0] === 5)) {
+        throw new Error('CODEX_TURN_TIMEOUT');
+      }
+      if (stage === 'P01') {
+        const original = reportForPages(f, indexes);
+        reads.push(original);
+        return receipt(original, requests.length);
+      }
+      const pageIds = indexes.map(index => f.manifest.spans[index]!.id);
+      const scoped = reads.map(reading => sliceImageGroupReading(reading, pageIds)).find(reading => reading !== null)!;
+      expect(repairRequest(input).targets.filter(target => target.nodeType === 'page').map(target => target.targetId)).toEqual(pageIds);
+      return receipt(targetRepair(f, scoped, input), requests.length);
+    }) };
+    const result = await new DirectOriginalExtractionPipeline(f.store, runtime, f.guard,
+      { prepareOriginal: f.prepareOriginal, semanticReviewPolicy: 'model', repartitionTimedOutApiGroups: true }).process(f.documentId);
+    expect(result).toMatchObject({ status: 'partial', candidateCount: 2 });
+    expect(requests).toEqual([
+      { stage: 'P01', pages: [1, 2, 3] }, { stage: 'P03', pages: [1] }, { stage: 'P03', pages: [2] }, { stage: 'P03', pages: [3] },
+      { stage: 'P01', pages: [4, 5, 6] }, { stage: 'P01', pages: [4, 5] },
+      { stage: 'P03', pages: [4] }, { stage: 'P03', pages: [5] }, { stage: 'P01', pages: [6] }
+    ]);
+    expect(f.store.listAcceptedObservations(f.person.id).map(item => item.decimalValue).sort()).toEqual(['3', '5']);
+    expect(f.store.listOpenExtractionReviewIssues()[0]?.reasonCodes).toContain('direct_original_image_group_unknown');
+    const db = new Database(f.store.databasePath, { readonly: true });
+    try { expect(db.prepare("SELECT count(*) AS count FROM ai_transmissions WHERE status = 'unknown'").get()).toEqual({ count: 2 }); }
+    finally { db.close(); }
+  });
+
+  it('已有直连 P03 回执按压缩前的 Schema 签名恢复，接续时只发送后续页', async () => {
+    const f = fixture(2);
+    const first = reportForPages(f, [0, 1]);
+    const sent: string[] = [];
+    let oldSignature: string | undefined;
+    let savedOld = false;
+    const runtime = { runStructuredTurn: vi.fn(async (input: {
+      prompt: string; outputSchema: Record<string, unknown>; imagePaths?: string[];
+    }) => {
+      if (input.prompt.startsWith('# DIRECT_ORIGINAL_P01')) {
+        sent.push('P01');
+        return receipt(first);
+      }
+      const index = f.prepared.imagePaths.indexOf(input.imagePaths?.[0] ?? '');
+      expect(index).toBeGreaterThanOrEqual(0);
+      sent.push(`P03:${index + 1}`);
+      const page = f.manifest.spans[index]!.id;
+      const scoped = sliceImageGroupReading(first, [page])!;
+      const patch = targetRepair(f, scoped, input);
+      if (index === 0 && !savedOld) {
+        const legacy = directOriginalFixedReviewWire({ documentId: f.documentId,
+          originalReadingHash: patch.originalReadingHash, targets: repairRequest(input).targets,
+          allowedPageSourceSpanIds: [page] });
+        expect(JSON.stringify(legacy)).not.toContain('directOriginalReviewItem');
+        expect(JSON.stringify(input.outputSchema)).toContain('directOriginalReviewItem');
+        const { path: _path, ...image } = f.prepared.imageMappings[index]!;
+        oldSignature = stableHash({ kind: 'direct_original_image_group_v1', signature: canonicalCheckpointSignature(f),
+          stage: 'repair_extraction', prompt: input.prompt, outputSchema: legacy, images: [image] });
+      }
+      return receipt(encodeDirectOriginalRepair(patch), sent.length);
+    }) };
+    const save = f.store.saveExtractionChunkCheckpoint.bind(f.store);
+    vi.spyOn(f.store, 'saveExtractionChunkCheckpoint').mockImplementation(input => {
+      const output = input.output as { status?: string; response: { inputSignature: string } };
+      if (oldSignature && !savedOld && output.status === 'returned') {
+        const response = { ...output.response, inputSignature: oldSignature };
+        save({ ...input, signature: oldSignature, output: { ...output, response, responseHash: stableHash(response) } });
+        savedOld = true;
+        throw new Error('SYNTHETIC_LEGACY_P03_RESPONSE_SAVED');
+      }
+      return save(input);
+    });
+    const run = () => new DirectOriginalExtractionPipeline(f.store, runtime, f.guard,
+      { prepareOriginal: f.prepareOriginal, semanticReviewPolicy: 'model', repartitionTimedOutApiGroups: true }).process(f.documentId);
+    await expect(run()).rejects.toThrow('SYNTHETIC_LEGACY_P03_RESPONSE_SAVED');
+    expect(await run()).toMatchObject({ status: 'published' });
+    expect(sent).toEqual(['P01', 'P03:1', 'P03:2']);
+    expect(f.store.getLatestReportReadingAudit(f.documentId)?.audit.ledger?.modelReviews?.map(review => review.inputHash))
+      .toContain(oldSignature);
+  });
+
+  it.each([
+    { previousTimeout: false, fallbackResponds: true },
+    { previousTimeout: true, fallbackResponds: true },
+    { previousTimeout: false, fallbackResponds: false }
+  ])('单页初读超时只补该页，仍超时则把缺口交给后续报告继续处理 %j', async ({ previousTimeout, fallbackResponds }) => {
+    const f = fixture(1);
+    let guard = f.guard;
+    if (previousTimeout) {
+      const transmission = f.store.beginAiTransmission({ guard, documentId: f.documentId, stage: 'extract' });
+      f.store.finishAiTransmission(transmission, 'unknown');
+      f.store.finishJob(guard.jobId, 'failed');
+      f.store.finishJobAttempt({ attemptId: guard.attemptId, status: 'failed', errorCode: 'CODEX_TURN_TIMEOUT' });
+      f.store.retryFailedJob(guard.jobId);
+      f.store.claimNextQueuedJob('synthetic-timeout-resume', guard.accountFingerprint);
+      guard = { ...guard, attemptId: f.store.startJobAttempt(guard.jobId, 'synthetic-runtime', 'gpt-6.1-sol', 'medium') };
+    }
+    const original = reportForPages(f, [0]);
+    const sent: string[] = [];
+    const runtime = { runStructuredTurn: vi.fn(async (input: { prompt: string; imagePaths?: string[] }) => {
+      expect(input.imagePaths).toEqual(f.prepared.imagePaths);
+      const extract = input.prompt.startsWith('# DIRECT_ORIGINAL_P01');
+      sent.push(extract ? 'P01' : 'P03');
+      if (extract && (!previousTimeout && sent.length === 1 || !fallbackResponds)) throw new Error('CODEX_TURN_TIMEOUT');
+      return receipt(extract ? original : targetRepair(f, original, input), sent.length);
+    }) };
+    const outcome = await new DirectOriginalExtractionPipeline(f.store, runtime, guard,
+      { prepareOriginal: f.prepareOriginal, semanticReviewPolicy: 'model', repartitionTimedOutApiGroups: true }).process(f.documentId);
+    expect(outcome).toMatchObject({ status: fallbackResponds ? 'published' : 'partial', candidateCount: fallbackResponds ? 1 : 0 });
+    if (!fallbackResponds) expect(f.store.listImportedDocuments()[0]?.status).toBe('needs_review');
+    expect(sent).toEqual(previousTimeout ? ['P01', 'P03'] : fallbackResponds ? ['P01', 'P01', 'P03'] : ['P01', 'P01']);
+  });
+
+  it('单页清单截断只补读该页的候选，独立 P03 补齐盘点后才接纳', async () => {
+    const f = fixture(4);
+    const scope = [f.manifest.spans[3]!.id];
+    const sent: Array<{ pages: number[]; stage: string; compact: boolean }> = [];
+    const runtime = { runStructuredTurn: vi.fn(async (input: { prompt: string; imagePaths?: string[] }) => {
+      const pages = (input.imagePaths ?? []).map(path => f.prepared.imagePaths.indexOf(path));
+      const stage = input.prompt.startsWith('# DIRECT_ORIGINAL_P01') ? 'P01' : 'P03';
+      const compact = input.prompt.includes('省略 resultInventory');
+      sent.push({ pages: pages.map(page => page + 1), stage, compact });
+      const complete = reportForPages(f, pages);
+      if (stage === 'P01') {
+        if (pages[0] === 3 && !compact) throw new Error('CODEX_OUTPUT_LIMIT_EXCEEDED');
+        if (compact) delete complete.pageReadings[0]!.resultInventory;
+        return receipt(complete, sent.length);
+      }
+      if (pages[0] !== 3) return receipt(targetRepair(f, complete, input), sent.length);
+      const original = structuredClone(complete);
+      delete original.pageReadings[0]!.resultInventory;
+      const patch = targetRepair(f, original, input);
+      expect(repairRequest(input).issues).toContain('direct_original_result_inventory_missing');
+      const target = patch.results.find(result => result.targetId === scope[0])!;
+      target.action = 'replace';
+      target.replacement = { nodeType: 'page', value: complete.pageReadings[0]! };
+      return receipt(patch, sent.length);
+    }) };
+    const result = await new DirectOriginalExtractionPipeline(f.store, runtime, f.guard,
+      { prepareOriginal: f.prepareOriginal, semanticReviewPolicy: 'model' }).process(f.documentId);
+    expect(result).toMatchObject({ status: 'published', candidateCount: 2 });
+    expect(sent).toEqual([
+      { pages: [1, 2, 3], stage: 'P01', compact: false }, { pages: [1, 2, 3], stage: 'P03', compact: false },
+      { pages: [4], stage: 'P01', compact: false }, { pages: [4], stage: 'P01', compact: true },
+      { pages: [4], stage: 'P03', compact: false }
+    ]);
+    expect(f.store.listOpenExtractionReviewIssues()).toEqual([]);
+    expect(f.store.listAcceptedObservations(f.person.id).map(item => item.decimalValue).sort()).toEqual(['3', '4']);
+  });
+
+  it('按页复核把候选和摘录编号写反时只恢复本页已有依据的绑定', async () => {
+    const f = fixture(4);
+    const reports = [reportForPages(f, [0, 1, 2]), reportForPages(f, [3])];
+    const second = reports[1]!;
+    const candidate = second.extraction.candidates[0]!;
+    const source = second.sourceExcerpts[0]!;
+    candidate.sourceBinding = { headingEvidence: [], findingEvidence: [{ sourceSpanId: source.localKey, quote: null }] };
+    const seen: number[] = [];
+    const runtime = { runStructuredTurn: vi.fn(async (input: { prompt: string; imagePaths?: string[] }) => {
+      const number = (input.imagePaths ?? []).length;
+      seen.push(number);
+      const initial = reports[number === 3 ? 0 : 1]!;
+      if (input.prompt.startsWith('# DIRECT_ORIGINAL_P01')) return receipt(initial, seen.length);
+      const patch = targetRepair(f, initial, input);
+      if (number === 1) {
+        const page = second.pageReadings[0]!;
+        const correction = patch.results.find(result => result.targetId === page.sourceSpanId)!;
+        correction.action = 'replace';
+        correction.replacement = { nodeType: 'page', value: { ...page,
+          resultInventory: [{ sourceSpanId: candidate.localKey, candidateKeys: [source.localKey] }] } };
+      }
+      return receipt(patch, seen.length);
+    }) };
+    const result = await new DirectOriginalExtractionPipeline(f.store, runtime, f.guard,
+      { prepareOriginal: f.prepareOriginal, semanticReviewPolicy: 'model' }).process(f.documentId);
+    expect(result).toMatchObject({ status: 'published', candidateCount: 2 });
+    expect(seen).toEqual([3, 3, 1, 1]);
+    expect(f.store.listAcceptedObservations(f.person.id).map(item => item.decimalValue).sort()).toEqual(['3', '4']);
+  });
+
+  it('超限只拆分问题组并接纳其余组，最终单页失败保留缺口和各组真实签名', async () => {
+    const f = fixture(6);
+    f.prepared.pdfPageTexts = f.manifest.spans.map((_, index) => {
+      const nativeText = `合成原页文字${index + 1}`;
+      return { page: index + 1, nativeText, layout: { reviewTextCoverage: 'native_glyphs', rows: [
+        { baseline: 20, cells: [{ text: nativeText, left: 20, right: 120 }] }
+      ] } };
+    });
+    const second = reportForPages(f, [3, 4, 5]);
+    const pageFive = f.manifest.spans[4]!.id;
+    second.sourceExcerpts.push({ localKey: 'e_b', pageSourceSpanId: pageFive, quote: '合成指标 5 U/L',
+      role: 'finding', clarity: 'clear' });
+    second.extraction.candidates.push(candidate('c_b', 'e_b', '5'));
+    second.pageReadings[1] = { sourceSpanId: pageFive, status: 'read', resultInventory: [{ sourceSpanId: 'e_b', candidateKeys: ['c_b'] }] };
+    const crossPage = structuredClone(second);
+    crossPage.extraction.candidates[1]!.evidence.push({ sourceSpanId: 'e_a', quote: null });
+    expect(sliceImageGroupReading(crossPage, [pageFive])).toBeNull();
+    const sent: Array<{ stage: string; pages: number[] }> = [];
+    const runtime = { runStructuredTurn: vi.fn(async (input: { prompt: string; imagePaths?: string[] }) => {
+      const indexes = (input.imagePaths ?? []).map(path => f.prepared.imagePaths.indexOf(path));
+      const stage = input.prompt.startsWith('# DIRECT_ORIGINAL_P03') ? 'P03' : 'P01';
+      if (stage === 'P01') {
+        const line = input.prompt.split('\n').find((text) => text.startsWith('PDF_PAGE_TEXT='));
+        expect(JSON.parse(line!.slice('PDF_PAGE_TEXT='.length))).toEqual(indexes.map(index => ({
+          sourceSpanId: f.manifest.spans[index]!.id, nativeText: `合成原页文字${index + 1}`
+        })));
+      }
+      sent.push({ stage, pages: indexes.map(index => index + 1) });
+      const original = indexes[0]! < 3 ? reportForPages(f, indexes)
+        : indexes.length === 3 ? second : sliceImageGroupReading(second, indexes.map(index => f.manifest.spans[index]!.id))!;
+      if (stage === 'P03' && indexes[0] === 3 && indexes.length === 3) throw new Error('CODEX_CONTEXT_WINDOW_EXCEEDED');
+      if (indexes[0] === 5) throw new Error('CODEX_OUTPUT_LIMIT_EXCEEDED');
+      return receipt(stage === 'P03' ? targetRepair(f, original, input) : original, sent.length);
+    }) };
+    const result = await new DirectOriginalExtractionPipeline(f.store, runtime, f.guard,
+      { prepareOriginal: f.prepareOriginal, semanticReviewPolicy: 'model' }).process(f.documentId);
+    expect(result).toMatchObject({ status: 'partial', candidateCount: 2 });
+    expect(sent).toEqual([
+      { stage: 'P01', pages: [1, 2, 3] }, { stage: 'P03', pages: [1, 2, 3] },
+      { stage: 'P01', pages: [4, 5, 6] }, { stage: 'P03', pages: [4, 5, 6] },
+      { stage: 'P03', pages: [4, 5] }, { stage: 'P03', pages: [6] }
+    ]);
+    expect(f.store.listAcceptedObservations(f.person.id).map(item => item.decimalValue).sort()).toEqual(['3', '5']);
+    const review = f.store.listOpenExtractionReviewIssues().find(item => item.documentId === f.documentId);
+    expect(review?.reasonCodes).toContain('direct_original_image_group_capacity');
+    expect(review?.evidenceRefs).toContain(f.manifest.spans[5]!.id);
+    expect(review?.readingAudit?.ledger?.modelReviews?.map(proof => ({
+      pages: proof.pageSourceSpanIds, candidates: proof.candidateKeys?.length, signature: proof.inputHash.length
+    }))).toEqual([[0, 1, 2], [3, 4]].map(indexes => ({
+      pages: indexes.map(index => f.manifest.spans[index]!.id), candidates: 1, signature: 64
+    })));
+  });
+
+  it('已保存的原页组继续有效，P03回包引用范围不符时只补该组', async () => {
+    const f = fixture(4);
+    const sent: Array<{ stage: string; pages: number[]; retry: boolean }> = [];
+    const runtime = { runStructuredTurn: vi.fn(async (input: { prompt: string; imagePaths?: string[] }) => {
+      const indexes = (input.imagePaths ?? []).map(path => f.prepared.imagePaths.indexOf(path));
+      const stage = input.prompt.startsWith('# DIRECT_ORIGINAL_P03') ? 'P03' : 'P01';
+      const retry = input.prompt.includes('## P03 局部重试');
+      sent.push({ stage, pages: indexes.map(index => index + 1), retry });
+      const original = reportForPages(f, indexes);
+      if (indexes[0] === 3 && stage === 'P03' && !retry) {
+        const patch = targetRepair(f, original, input);
+        patch.originalReadingHash = 'f'.repeat(64);
+        return receipt(patch, sent.length);
+      }
+      return { ...receipt(stage === 'P03' ? targetRepair(f, original, input) : original, sent.length),
+        metrics: { durationMs: 3, inputTokens: 100, outputTokens: 25, cachedInputTokens: 0 } };
+    }) };
+    const save = f.store.saveExtractionChunkCheckpoint.bind(f.store);
+    let interrupted = false;
+    vi.spyOn(f.store, 'saveExtractionChunkCheckpoint').mockImplementation(input => {
+      const result = save(input);
+      if (!interrupted && sent.length === 2 && (input.output as { status: string }).status === 'returned') {
+        interrupted = true;
+        throw new Error('SYNTHETIC_GROUP_RESPONSE_SAVED');
+      }
+      return result;
+    });
+    const process = () => new DirectOriginalExtractionPipeline(f.store, runtime, f.guard,
+      { prepareOriginal: f.prepareOriginal, semanticReviewPolicy: 'model' }).process(f.documentId);
+    await expect(process()).rejects.toThrow('SYNTHETIC_GROUP_RESPONSE_SAVED');
+    expect(await process()).toMatchObject({ status: 'published', candidateCount: 2 });
+    expect(sent).toEqual([
+      { stage: 'P01', pages: [1, 2, 3], retry: false }, { stage: 'P03', pages: [1, 2, 3], retry: false },
+      { stage: 'P01', pages: [4], retry: false }, { stage: 'P03', pages: [4], retry: false },
+      { stage: 'P03', pages: [4], retry: true }
+    ]);
+  });
+
+  it('程序只还原同一原页上唯一逐字匹配的槽位引用', () => {
+    const f = fixture();
+    const original = reading(f);
+    const page = f.manifest.spans[0]!.id;
+    original.sourceExcerpts.push({ localKey: 'e_table', pageSourceSpanId: page,
+      quote: '本次结果\n合成指标 7 U/L', role: 'context', clarity: 'clear' },
+    { localKey: 'e_heading', pageSourceSpanId: page, quote: '本次结果', role: 'heading', clarity: 'clear' });
+    const item = original.extraction.candidates[0]!;
+    item.sourceBinding!.structuredSlot = { version: 1, kind: 'table_cell',
+      contextEvidence: [{ sourceSpanId: page, quote: '本次结果\n合成指标 7 U/L' }],
+      rowEvidence: [{ sourceSpanId: 'e_a', quote: '合成指标' }],
+      columnEvidence: [{ sourceSpanId: page, quote: '本次结果' }], axes: [], component: null };
+    const after = bindDirectOriginalSlotPageReferences(original).extraction.candidates[0]!;
+    expect(after.value).toEqual(item.value);
+    expect(after.sourceBinding!.structuredSlot!.contextEvidence[0]!.sourceSpanId).toBe('e_table');
+    // 两个来源同时包含列名，程序不能代选列锚点。
+    expect(after.sourceBinding!.structuredSlot!.columnEvidence[0]!.sourceSpanId).toBe(page);
+    expect(item.sourceBinding!.structuredSlot!.contextEvidence[0]!.sourceSpanId).toBe(page);
   });
 });
 
@@ -805,6 +1822,48 @@ function saveCanonicalCheckpoint(f: Fixture, output: DirectOriginalReadingResult
     extractionTurnId: originalReceipt.turnId });
   return state;
 }
+
+describe('升级后的任务续跑', () => {
+  it.each([true, false])('清除旧本机派生摘录后，已复核的模型原文仍可接纳（原回包可重建=%s）', async canReassemble => {
+    const f = fixture();
+    const initial = directOriginalReadingResultSchema.parse(reading(f));
+    const old = structuredClone(initial);
+    const legacyKey = 'raster_source_deadbeef';
+    const oldCandidate = candidate('c_synthetic_legacy', legacyKey, '13');
+    old.extraction.candidates.push(oldCandidate);
+    old.sourceExcerpts.push({ localKey: legacyKey, pageSourceSpanId: old.pageReadings[0]!.sourceSpanId,
+      role: 'finding', clarity: 'clear', quote: '合成指标 13 U/L' });
+    old.pageReadings[0]!.resultInventory!.push({ sourceSpanId: legacyKey, candidateKeys: [oldCandidate.localKey] });
+    const saved = saveCanonicalCheckpoint(f, old, true);
+    const response = { ...saved.receipt,
+      output: encodeDirectOriginalRepair(repair(f, initial, ['subject', 'metadata',
+        ...initial.pageReadings.map(page => page.sourceSpanId), 'c_a', 'e_a'].map(targetId =>
+        ({ targetId, action: 'unchanged', replacement: null })))),
+      transmissionId: 'synthetic-repair-transmission', inputSignature: stableHash('synthetic-repair-input') };
+    const output = { ...saved, modelReviewHash: stableHash(saved.reading), ...(canReassemble ? {
+      fixedReviewWire: true,
+      firstReading: initial,
+      repairRecovery: { version: 1, phase: 'validated', scopeHistory: [], transportAttempts: 1,
+        requestSignature: stableHash('synthetic-completed-repair'), originalReadingHash: stableHash(initial),
+        response, responseHash: stableHash(response)
+      }
+    } : {}) };
+    f.store.saveExtractionChunkCheckpoint({ guard: f.guard, documentId: f.documentId, signature: canonicalCheckpointSignature(f),
+      chunkIndex: 0, output, ...saved.receipt, extractionTurnId: saved.receipt.turnId });
+    const runtime = { runStructuredTurn: vi.fn() };
+    const pipe = new DirectOriginalExtractionPipeline(f.store, runtime, f.guard,
+      { prepareOriginal: f.prepareOriginal, semanticReviewPolicy: 'model' });
+    const result = await pipe.process(f.documentId);
+    expect(result).toMatchObject({ status: canReassemble ? 'published' : 'partial', candidateCount: 1 });
+    expect(runtime.runStructuredTurn).not.toHaveBeenCalled();
+    expect(f.store.listAcceptedObservations(f.person.id)).toMatchObject([{ rawText: '7' }]);
+    expect(f.store.getDocumentExtractionBundle(f.documentId).manifest.spans.map(span => span.quote)).not.toContain('合成指标 13 U/L');
+    if (!canReassemble) expect(f.store.listOpenExtractionReviewIssues().flatMap(issue => issue.candidateOptions)).toContainEqual(
+      expect.objectContaining({ localKey: oldCandidate.localKey, issues: expect.arrayContaining([
+        expect.objectContaining({ code: 'blocking_original_raster_model_review_required' })
+      ]) }));
+  });
+});
 
 /** 只模拟 RPC 回执；真实 runStructuredTurn 的 schema 适配、JSON 解析与可选字段恢复仍完整执行。 */
 function structuredRuntime(f: Fixture, outputs: unknown[]) {
@@ -1095,6 +2154,27 @@ describe('整份原件直接提取与有限定点修复', () => {
     expect(runtime.runStructuredTurn).toHaveBeenCalledTimes(2); expect(f.store.listAcceptedObservations(f.person.id)).toEqual([]);
   });
 
+  it('直连单页的两次格式失败自动改用精简范围，仍未读出时保留可续核页码', async () => {
+    const f = fixture();
+    const runtime = { runStructuredTurn: vi.fn(async (_input: { prompt: string }) => {
+      throw new Error('CODEX_STRUCTURED_OUTPUT_INVALID');
+    }) };
+    const direct = new DirectOriginalExtractionPipeline(f.store, runtime, f.guard, {
+      prepareOriginal: f.prepareOriginal, semanticReviewPolicy: 'model', repartitionTimedOutApiGroups: true
+    });
+    expect(await direct.process(f.documentId)).toMatchObject({ status: 'partial', candidateCount: 0 });
+    const prompts = runtime.runStructuredTurn.mock.calls.map(([input]) => input.prompt);
+    expect(prompts).toHaveLength(3);
+    expect(new Set(prompts).size).toBe(3);
+    const pageId = f.manifest.spans[0]!.id;
+    expect(f.store.getLatestReportReadingAudit(f.documentId)?.audit).toMatchObject({
+      totalCandidates: 0, savedCandidates: 0, pageGapCount: 1,
+      ledger: { pages: [{ sourceSpanId: pageId, status: 'unreadable' }], gapPageSourceSpanIds: [pageId] }
+    });
+    expect(f.store.getReportSupplementScope(f.documentId).pageSourceSpanIds).toEqual([pageId]);
+    expect(f.store.isDocumentCommitted(f.documentId)).toBe(false);
+  });
+
   it('首次格式失败自动重读同一完整原件，成功后仍可使用唯一内容修复', async () => {
     const f = fixture(9); const output = reading(f);
     output.extraction.candidates[0]!.value = { kind: 'numeric', rawText: '7', decimal: '8', comparator: 'eq' };
@@ -1112,7 +2192,8 @@ describe('整份原件直接提取与有限定点修复', () => {
     expect(f.store.listOpenExtractionReviewIssues()).toEqual([]);
   });
 
-  it.each(['CODEX_STRUCTURED_OUTPUT_INVALID', 'CODEX_STRUCTURED_OUTPUT_MISSING'])('固定输出错误%s自动恢复，不要求用户点击', async (code) => {
+  it.each(['CODEX_STRUCTURED_OUTPUT_INVALID', 'CODEX_STRUCTURED_OUTPUT_MISSING',
+    'CODEX_OUTPUT_LIMIT_EXCEEDED'])('固定输出错误%s自动恢复，不要求用户点击', async (code) => {
     const f = fixture();
     const runtime = { runStructuredTurn: vi.fn().mockRejectedValueOnce(new Error(code))
       .mockResolvedValueOnce(receipt(reading(f), 2)) };
@@ -2498,6 +3579,22 @@ describe('整份原件直接提取与有限定点修复', () => {
         { targetId: 'metadata', action: 'unchanged', replacement: null }
       ]), 2)) };
     expect(await pipeline(f, runtime).process(f.documentId)).toMatchObject({ status: 'published', candidateCount: 1 });
+  });
+
+  it('结果引用误填整页编号时只授权真实原页及候选，复核后用摘录接纳', async () => {
+    const f = fixture();
+    const output = reading(f);
+    const pageId = f.manifest.spans[0]!.id;
+    output.extraction.candidates[0] = candidate('c_a', pageId);
+    const runtime = { runStructuredTurn: vi.fn().mockResolvedValueOnce(receipt(output))
+      .mockImplementationOnce(async input => {
+        const targets = repairRequest(input).targets;
+        expect(targets.filter(target => target.targetId === pageId)).toEqual([{ targetId: pageId, nodeType: 'page' }]);
+        expect(targets).toContainEqual({ targetId: 'c_a', nodeType: 'candidate' });
+        return receipt(targetRepair(f, output, input, { c_a: { nodeType: 'candidate', value: candidate() } }), 2);
+      }) };
+    expect(await pipeline(f, runtime).process(f.documentId)).toMatchObject({ status: 'published', candidateCount: 1 });
+    expect(f.store.listAcceptedObservations(f.person.id)[0]?.rawText).toBe('7');
   });
 
   it('partial页个别可靠结果可保存，未读部分仍保留缺口而非整份阻断', async () => {

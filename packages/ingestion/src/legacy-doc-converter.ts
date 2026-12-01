@@ -13,7 +13,7 @@ export interface LegacyDocConversionResult {
   bytes: Uint8Array;
   mediaType: 'application/pdf';
   sha256: string;
-  converterId: 'libreoffice-headless';
+  converterId: 'libreoffice-headless' | 'builtin-html-pdf';
   converterVersion: string;
   executableSha256: string;
 }

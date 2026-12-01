@@ -951,6 +951,20 @@ describe('补齐真实栏目仅在全部事实语义相等时判重', () => {
 });
 
 describe('可信原件模型字段的通用对账，不沿用OCR区间互斥', () => {
+  it('同页项目只有括号与空格差异且出处带脚注时，未证明两个位置就暂缓新增', () => {
+    const f = directFixture('MG²\n合成平均值\n7 U/L');
+    const originalHeading = f.excerpt('heading-original', 'MG²\n合成平均值', 'heading');
+    const nextHeading = f.excerpt('heading-next', 'MG 合成平均值', 'heading');
+    const nextFinding = f.excerpt('finding-next', 'MG 合成平均值 7 U/L');
+    const original = f.directBound(f.make('MG（合成平均值）', '7', null, originalHeading), 'saved-value');
+    const reference = { sourceSpanId: nextFinding.id, quote: null };
+    const next = f.directBound({ ...f.make('MG 合成平均值', '7', null, nextHeading), evidence: [reference],
+      sourceBinding: { headingEvidence: [{ sourceSpanId: nextHeading.id, quote: nextHeading.quote }], findingEvidence: [reference] } });
+    expect(sameDirectOriginalField(next.binding!, original.binding!)).toBe(false);
+    expect(directOriginalFieldsProvenDistinct(next.binding!, original.binding!)).toBe(false);
+    expect(reconcileReportFact(next, [original])).toMatchObject({ decision: 'unresolved', existingRecordIds: ['saved-value'] });
+  });
+
   it('同一完整摘录的不同模型字段可并存，合理组合展示名无需逐字出现在原文', () => {
     const f = directFixture();
     const first = f.directBound(f.make('合成检查—甲项结果', '文字甲'), 'saved-a');

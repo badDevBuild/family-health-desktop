@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -62,6 +62,49 @@ describe('本机自动恢复点', () => {
     await ensureLocalRecoveryPoints({ store, now: new Date('2026-09-18T12:00:00Z') });
     const afterCleanup = readdirSync(recoveryDir);
     expect(afterCleanup.some((name) => name.startsWith('orphan.'))).toBe(false);
+    store.close();
+  });
+
+  it('恢复点轮转淘汰后自动触发 vault 孤儿原件物理回收，仍被保留恢复点或主库引用的原件不受影响', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'family-health-recovery-vault-gc-'));
+    directories.push(root);
+    const store = new WorkspaceStore({ rootDirectory: root, now: () => new Date('2026-01-01T00:00:00Z') });
+    const person = store.createPerson({ displayName: '合成成员' });
+    const deletedSource = store.putSourceObject({
+      bytes: Buffer.from('将在恢复点轮转后回收的原件'),
+      displayName: '旧报告.pdf',
+      mediaType: 'application/pdf'
+    });
+    const keptSource = store.putSourceObject({
+      bytes: Buffer.from('始终保留在主库的原件'),
+      displayName: '现行报告.pdf',
+      mediaType: 'application/pdf'
+    });
+    const deletedDoc = store.registerImportedDocument({ sourceObjectId: deletedSource.id, personId: person.id });
+    store.registerImportedDocument({ sourceObjectId: keptSource.id, personId: person.id });
+
+    // 第 1 周生成包含 deletedDoc 的日恢复点与周恢复点
+    await ensureLocalRecoveryPoints({ store, now: new Date(2026, 0, 1, 12, 0, 0) });
+
+    // 主库删除 deletedDoc（此时第 1 周恢复点仍在引用）
+    const deletedVaultFile = join(store.vaultDirectory, deletedSource.vaultRelativePath);
+    const keptVaultFile = join(store.vaultDirectory, keptSource.vaultRelativePath);
+    const receipt = store.deleteDocument({ documentId: deletedDoc.documentId, retainedByRecoveryPoint: true });
+    expect(receipt.rawObjectDeleted).toBe(false);
+    expect(existsSync(deletedVaultFile)).toBe(true);
+
+    // 推进 8 周（每日各跑一次），使第 1 周的 daily (keep 7) 与 weekly (keep 4) 均轮转淘汰
+    let totalPruned = 0;
+    for (let week = 1; week <= 8; week += 1) {
+      const status = await ensureLocalRecoveryPoints({
+        store,
+        now: new Date(2026, 0, 1 + week * 7, 12, 0, 0)
+      });
+      totalPruned += status.prunedOrphanVaultFiles ?? 0;
+    }
+    expect(totalPruned).toBe(1);
+    expect(existsSync(deletedVaultFile)).toBe(false);
+    expect(existsSync(keptVaultFile)).toBe(true);
     store.close();
   });
 });

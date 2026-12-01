@@ -1,6 +1,8 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createCanvas } from '@napi-rs/canvas';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { directOriginalReadingResultSchema, type DirectOriginalReadingResult,
   type DirectOriginalReadingRepair, type DirectOriginalRepairTarget, type SourceManifest } from '@contracts';
@@ -9,9 +11,10 @@ import type { PreparedOriginalModelInput } from '@ingestion';
 import { WorkspaceStore } from '@storage';
 import { DirectOriginalExtractionPipeline, type WithSerializedDirectOriginalFinalization } from './direct-original-extraction.js';
 import { decodeDirectOriginalInput } from './direct-original-input.js';
+import * as pdfEvidence from './direct-original-pdf-evidence.js';
 import { encodeDirectOriginalReading, encodeDirectOriginalRepair } from './direct-original-wire.js';
 import { ACCEPTANCE_RULES_VERSION, EXTRACTION_PROMPT_VERSION } from './prompts/shared.js';
-import { createReportFinalizationGate } from './report-read-scheduler.js';
+import { createReportFinalizationGate, runBoundedReportTasks } from './report-read-scheduler.js';
 
 const fixtures: { store: WorkspaceStore; rootDirectory: string }[] = [];
 afterEach(() => {
@@ -126,6 +129,76 @@ function pipeline(f: Fixture, doc: Document, runtime: { runStructuredTurn: Retur
 }
 
 describe('并行原件读取与有序接纳', () => {
+  it('丢弃行段的重复原生摘录，保留已复核候选并继续接纳后续报告', async () => {
+    const f = fixture();
+    const [a, b] = f.documents as [Document, Document];
+    const image = a.prepared.imageMappings[0]!;
+    const path = join(f.store.rootDirectory, 'synthetic-pdf-band.png');
+    const png = createCanvas(120, 160).toBuffer('image/png');
+    const sha256 = createHash('sha256').update(png).digest('hex');
+    writeFileSync(path, png);
+    Object.assign(image, { path, sha256, width: 120, height: 160,
+      rowBand: { top: 0, bottom: 160, firstRow: 0, endRow: 1, pageImageHeight: 160, pageImageSha256: sha256 } });
+    a.prepared.imagePaths = [path];
+    a.prepared.tempRoot = f.store.rootDirectory;
+    a.prepared.pdfPageTexts = [{ page: 1, nativeText: '合成原行', layout: { pageHeight: 160,
+      rows: [{ baseline: 40, cells: [{ text: '合成原行', left: 5, right: 60 }] }] } }];
+
+    const original = reading(a, true);
+    const pending = original.extraction.candidates[1]!;
+    pending.value = { kind: 'numeric', rawText: '9', decimal: '9', comparator: 'eq' };
+    const page = image.sourceSpanId;
+    const location = { version: 1 as const, top: 40, bottom: 40 };
+    const quote = '项目 | Result\n合成甲项 7 U/L\n合成乙项 9 U/L';
+    const localKey = pdfEvidence.pdfTableExcerptKey(page, 'context', quote, location);
+    const tableContext = { localKey, pageSourceSpanId: page, quote, role: 'context' as const, clarity: 'clear' as const };
+    original.sourceExcerpts.push(tableContext);
+    pending.sourceBinding!.structuredSlot = { version: 1, kind: 'table_cell',
+      contextEvidence: [{ sourceSpanId: localKey, quote }], rowEvidence: [{ sourceSpanId: localKey, quote: '合成乙项' }],
+      columnEvidence: [], axes: [], component: null };
+    const column = { sourceSpanId: localKey, quote: 'Result' };
+    original.extraction.candidates[0]!.sourceBinding!.structuredSlot = { ...pending.sourceBinding!.structuredSlot,
+      rowEvidence: [{ sourceSpanId: localKey, quote: '合成甲项' }], columnEvidence: [column] };
+    // 模拟旧增强返回已存在的原表上下文，触发实际冷批里的重复键校验。
+    const augment = vi.spyOn(pdfEvidence, 'bindReviewedPdfBandEvidence').mockImplementationOnce((scoped, _layouts, targets) => {
+      expect(targets).toEqual(new Set(['c_unproven']));
+      const corrected = structuredClone(scoped);
+      corrected.sourceExcerpts.push(tableContext);
+      corrected.extraction.candidates[1]!.sourceBinding!.structuredSlot!.columnEvidence = [column];
+      return { reading: corrected, locations: new Map([[localKey, location]]) };
+    });
+    const save = vi.spyOn(f.store, 'saveExtractionChunkCheckpoint');
+    const runtimeA = { runStructuredTurn: vi.fn(async ({ prompt }: { prompt: string }) => prompt.startsWith('# DIRECT_ORIGINAL_P01')
+      ? receipt(a, encodeDirectOriginalReading(original), 'band-p01')
+      : receipt(a, encodeDirectOriginalRepair(unchangedRepair(original, prompt)), 'band-p03'))
+      .mockRejectedValueOnce(new Error('CODEX_STRUCTURED_OUTPUT_LIMIT_EXCEEDED')) };
+    const runtimeB = { runStructuredTurn: vi.fn(async () => receipt(b, encodeDirectOriginalReading(reading(b)), 'peer-p01')) };
+    const gate = createReportFinalizationGate({ stopAfterFailure: true });
+    const first = new DirectOriginalExtractionPipeline(f.store, runtimeA, f.guard,
+      { verifyOriginalPages: false, semanticReviewPolicy: 'model', repartitionTimedOutApiGroups: true,
+        prepareOriginal: a.prepareOriginal, withSerializedFinalization: gate });
+    await runBoundedReportTasks([
+      { documentId: a.documentId, worker: first, status: 'partial' },
+      { documentId: b.documentId, worker: pipeline(f, b, runtimeB, gate), status: 'published' }
+    ], 1, async ({ documentId, worker, status }) => {
+      expect(await worker.process(documentId)).toMatchObject({ status, candidateCount: 1 });
+    });
+
+    expect(augment).toHaveBeenCalledOnce();
+    expect(runtimeA.runStructuredTurn).toHaveBeenCalledTimes(3);
+    expect(runtimeB.runStructuredTurn).toHaveBeenCalledOnce();
+    const groups = save.mock.calls.flatMap(([{ output, documentId }]) => documentId === a.documentId && output
+      && typeof output === 'object' && 'value' in output ? [output.value] : []);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]).toMatchObject({ group: { reading: original, review: { turnId: receipt(a, null, 'band-p03').turnId },
+      excerptReceipts: { [localKey]: { turnId: receipt(a, null, 'band-p01').turnId } } } });
+    expect(f.store.getLatestReportReadingAudit(a.documentId)?.audit).toMatchObject({ totalCandidates: 2, savedCandidates: 1 });
+    expect(f.store.listOpenExtractionReviewIssues()).toEqual([expect.objectContaining({ documentId: a.documentId,
+      reasonCodes: expect.arrayContaining(['direct_original_structured_slot_invalid']) })]);
+    expect(f.store.listAcceptedObservations(f.person.id).map(item => item.documentId).sort())
+      .toEqual([a.documentId, b.documentId].sort());
+  });
+
   it('P01可同时运行且先存回执，P03至发布保持串行并在前份发布后重新预检', async () => {
     const f = fixture(); const [a, b] = f.documents as [Document, Document];
     const gate = serialGate(); const aRead = deferred<void>(); const bRead = deferred<void>();

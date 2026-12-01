@@ -6,14 +6,24 @@ export { reviewedSourceInstructionEvidence } from './reviewed-source-instruction
 export * from './source-instruction-coverage.js';
 import { actionStatusSchema } from './action-status.js';
 import { clinicalContextSchema } from './clinical-context.js';
-import { memberEvidenceRefSchema } from './member-v2.js';
+import { memberEvidenceRefSchema, referenceRangeStatusSchema } from './member-v2.js';
 import { sourceModelEvidenceSchema } from './direct-original-reading.js';
 import { processingRebuildSourceIdentitySchema } from './processing-rebuild.js';
+import {
+  extendedAiDataRecipientSchema,
+  extendedAiPreferencesSchema,
+  isSupportedMultimodalExtractionModel,
+  resolveAiDataRecipient,
+  type ExtendedAiPreferences
+} from './ai-connection.js';
+import { personGenderContextSchema } from './member-note-ops.js';
 
 export * from './member-v2.js';
 export * from './member-assessment-v3.js';
 export * from './action-status.js';
 export * from './clinical-context.js';
+export * from './ai-connection.js';
+export * from './member-note-ops.js';
 
 export const idSchema = z.string().min(1).max(120);
 export const utcTimestampSchema = z.string().datetime({ offset: true });
@@ -133,6 +143,13 @@ export const observationCandidateSchema = z.object({
 }).strict();
 
 export type ObservationCandidate = z.infer<typeof observationCandidateSchema>;
+
+export const observationReferenceDetailsSchema = z.object({
+  referenceRangeStatus: referenceRangeStatusSchema.optional(),
+  referenceRangeEvidence: z.array(evidenceRefSchema).min(1).optional(),
+  detectionLimitRaw: z.string().min(1).refine((value) => value.trim().length > 0).optional(),
+  detectionLimitEvidence: z.array(evidenceRefSchema).min(1).optional()
+}).strict();
 
 /** 来源闭包共用此目录，避免新行列引用在修复、保留义务或保存时遗漏。 */
 export function observationStructuredSlotEvidence(candidate: ObservationCandidate): ObservationCandidate['evidence'] {
@@ -329,6 +346,12 @@ export const sourceManifestSchema = z.object({
 }).strict();
 
 export type SourceManifest = z.infer<typeof sourceManifestSchema>;
+
+/** 旧版有些整页转写只有版本标记。追加的局部视图单独过滤。 */
+export function hasLegacyVisualTranscription(manifest: SourceManifest): boolean {
+  return manifest.normalizerVersion.includes('local-visual-evidence-')
+    || manifest.spans.some(span => !span.blockId?.startsWith('local-vision-region:') && !!span.visualEvidence);
+}
 
 export const personSchema = z.object({
   id: idSchema,
@@ -582,7 +605,10 @@ export const reportReadingLedgerSchema = z.object({
     policy: z.literal('model_semantics_v1'), readingHash: z.string().regex(/^[a-f0-9]{64}$/u),
     inputHash: z.string().regex(/^[a-f0-9]{64}$/u), outputHash: z.string().regex(/^[a-f0-9]{64}$/u),
     threadId: idSchema, turnId: idSchema, transmissionId: idSchema,
-    targetIds: z.array(idSchema).min(1)
+    targetIds: z.array(idSchema).min(1),
+    // 分页复核的原页范围及合并后的候选编号。旧整份回执仍按原结构读取。
+    pageSourceSpanIds: z.array(idSchema).min(1).optional(),
+    candidateKeys: z.array(idSchema).optional()
   }).strict()).optional(),
   blindPolarityReviews: z.array(z.object({ pageSourceSpanId: idSchema,
     inputHash: z.string().regex(/^[a-f0-9]{64}$/u), outputHash: z.string().regex(/^[a-f0-9]{64}$/u),
@@ -656,6 +682,8 @@ export const reviewIssueSchema = z.object({
 export type ReviewIssue = z.infer<typeof reviewIssueSchema>;
 
 export const accountStateSchema = z.object({
+  // 旧快照未标服务方时按 Codex 读取；外部 CLI 或直连 API 显式标注。
+  provider: z.enum(['codex', 'antigravity', 'claude_code', 'gemini_cli', 'direct_api']).optional(),
   status: z.enum(['disconnected', 'connecting', 'connected', 'expired', 'error']),
   displayLabel: z.string().nullable(),
   quota: z.object({
@@ -675,6 +703,8 @@ export const personSummarySchema = z.object({
   displayName: z.string(),
   relation: z.string(),
   birthYear: z.number().int().min(1900).max(2200).nullable(),
+  genderContext: personGenderContextSchema.nullable().optional(),
+  reportedNameAliases: z.array(z.string()).optional(),
   avatarInitial: z.string().min(1).max(2),
   lastDocumentDate: localDateSchema.nullable(),
   documentCount: z.number().int().nonnegative(),
@@ -831,6 +861,7 @@ export const jobSummarySchema = z.object({
   updatedAt: utcTimestampSchema,
   canCancel: z.boolean(),
   canRetry: z.boolean(),
+  recipientMismatch: z.boolean().optional(),
   recoveryConfirmation: z.object({ attemptId: idSchema, requestCount: z.number().int().positive() }).strict().nullable().optional()
 }).strict();
 
@@ -843,7 +874,9 @@ export const jobActionInputSchema = z.object({
 export type JobActionInput = z.infer<typeof jobActionInputSchema>;
 
 export const jobRetryInputSchema = jobActionInputSchema.extend({
-  unknownRequestRecovery: z.object({ attemptId: idSchema }).strict().optional()
+  unknownRequestRecovery: z.object({ attemptId: idSchema }).strict().optional(),
+  confirmedDataRecipient: extendedAiDataRecipientSchema.optional(),
+  consentVersion: z.literal(1).optional()
 }).strict();
 export type JobRetryInput = z.infer<typeof jobRetryInputSchema>;
 
@@ -870,12 +903,7 @@ export const updateDisplayPreferencesInputSchema = displayPreferencesSchema;
 export const aiReasoningEffortSchema = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
 export type AiReasoningEffort = z.infer<typeof aiReasoningEffortSchema>;
 
-export const aiPreferencesSchema = z.object({
-  modelId: z.string().min(1),
-  reasoningEffort: aiReasoningEffortSchema,
-  // 成员综合是否允许模型使用内置 Web Search。搜索词无法在发送前由应用拦截，因此只有显式 true 才开启。
-  webSearchEnabled: z.boolean().optional()
-}).strict();
+export const aiPreferencesSchema = extendedAiPreferencesSchema;
 export type AiPreferences = z.infer<typeof aiPreferencesSchema>;
 export const DEFAULT_AI_PREFERENCES: AiPreferences = {
   modelId: 'gpt-6.1-sol',
@@ -970,11 +998,13 @@ export function isAntigravityModelId(modelId: string | null | undefined): boolea
 
 /** 健康资料的实际接收方。授权记录必须与执行时所用模型的服务方一致。 */
 export const AI_DATA_RECIPIENTS = ['OpenAI/Codex', 'Google/Antigravity'] as const;
-export const aiDataRecipientSchema = z.enum(AI_DATA_RECIPIENTS);
+export const aiDataRecipientSchema = extendedAiDataRecipientSchema;
 export type AiDataRecipient = z.infer<typeof aiDataRecipientSchema>;
 
-export function aiDataRecipientForModel(modelId: string | null | undefined): AiDataRecipient {
-  return isAntigravityModelId(modelId) ? 'Google/Antigravity' : 'OpenAI/Codex';
+export function aiDataRecipientForModel(
+  input: Partial<ExtendedAiPreferences> | string | null | undefined
+): string {
+  return resolveAiDataRecipient(input);
 }
 
 export function resolveAntigravityCliModel(modelId: string, reasoningEffort: AiReasoningEffort): {
@@ -993,19 +1023,23 @@ export function resolveAntigravityCliModel(modelId: string, reasoningEffort: AiR
   };
 }
 
-/** 原件直读支持锁定的 Codex 提取模型（gpt-6.1-sol/medium）及受信任的 Antigravity 多模态模型。 */
+/** 原件直读支持锁定的 Codex 提取模型（gpt-6.1-sol/medium）、Antigravity 模型及用户配置的多模态模型。 */
 export function isSupportedDirectOriginalExtractionModel(
   modelId: string | null | undefined,
   reasoningEffort?: string | null
 ): boolean {
   if (typeof modelId !== 'string' || !modelId.trim()) return false;
-  if (modelId === 'gpt-6.1-sol') {
-    return reasoningEffort === undefined || reasoningEffort === 'medium';
+  const trimmed = modelId.trim();
+  if (trimmed === 'gpt-6.1-sol') {
+    return reasoningEffort === undefined || reasoningEffort === null || reasoningEffort === 'medium';
   }
-  if (isAntigravityModelId(modelId)) {
-    return reasoningEffort === undefined || aiReasoningEffortSchema.safeParse(reasoningEffort).success;
+  if (trimmed === 'unknown-model') {
+    return false;
   }
-  return false;
+  if (isAntigravityModelId(trimmed)) {
+    return reasoningEffort === undefined || reasoningEffort === null || aiReasoningEffortSchema.safeParse(reasoningEffort).success;
+  }
+  return isSupportedMultimodalExtractionModel(trimmed, reasoningEffort);
 }
 
 export const aiSettingsSchema = z.object({
@@ -1075,7 +1109,9 @@ export type CreateActionItemInput = z.infer<typeof createActionItemInputSchema>;
 export const createWorkspaceInputSchema = z.object({
   workspaceName: z.string().trim().min(1).max(80),
   primaryMemberName: z.string().trim().min(1).max(80),
-  relation: z.string().trim().min(1).max(40).default('本人')
+  relation: z.string().trim().min(1).max(40).default('本人'),
+  genderContext: personGenderContextSchema.nullable().optional(),
+  acceptedLegalNotices: z.boolean().optional()
 }).strict();
 
 export type CreateWorkspaceInput = z.infer<typeof createWorkspaceInputSchema>;
@@ -1083,7 +1119,10 @@ export type CreateWorkspaceInput = z.infer<typeof createWorkspaceInputSchema>;
 export const createPersonInputSchema = z.object({
   displayName: z.string().trim().min(1).max(80),
   relation: z.string().trim().min(1).max(40),
-  birthYear: z.number().int().min(1900).max(2200).nullable()
+  birthYear: z.number().int().min(1900).max(2200).nullable(),
+  genderContext: personGenderContextSchema.nullable().optional(),
+  reportedNameAliases: z.array(z.string().trim().min(1).max(80)).max(20).optional(),
+  confirmedMemberConsent: z.boolean().optional()
 }).strict();
 
 export type CreatePersonInput = z.infer<typeof createPersonInputSchema>;
@@ -1093,6 +1132,8 @@ export const updatePersonDisplayInputSchema = z.object({
   displayName: z.string().trim().min(1).max(80),
   relation: z.string().trim().min(1).max(40),
   birthYear: z.number().int().min(1900).max(2200).nullable(),
+  genderContext: personGenderContextSchema.nullable().optional(),
+  reportedNameAliases: z.array(z.string().trim().min(1).max(80)).max(20).optional(),
   expectedDisplayRevision: z.number().int().nonnegative()
 }).strict();
 
@@ -1276,7 +1317,8 @@ export const restoreBackupInputSchema = z.object({
 
 export const evidencePreviewRequestSchema = z.object({
   sourceSpanId: idSchema.optional(),
-  documentId: idSchema.optional()
+  documentId: idSchema.optional(),
+  pageNumber: z.number().int().min(1).max(2_000).optional()
 }).strict().refine((value) => Boolean(value.sourceSpanId) !== Boolean(value.documentId), {
   message: 'Provide exactly one evidence selector'
 });
@@ -1292,10 +1334,19 @@ export const evidencePreviewSchema = z.object({
   quote: z.string().nullable(),
   readability: z.enum(['clear', 'partial', 'unreadable']),
   conversionView: z.boolean(),
-  previewImageDataUrl: z.string().startsWith('data:image/').nullable()
+  previewImageDataUrl: z.string().startsWith('data:image/').nullable(),
+  pageNumber: z.number().int().min(1).nullable().optional(),
+  totalPages: z.number().int().min(1).nullable().optional()
 }).strict();
 
 export type EvidencePreview = z.infer<typeof evidencePreviewSchema>;
+
+export const legalNoticesBundleSchema = z.object({
+  legalNoticesMarkdown: z.string(),
+  thirdPartyNoticesMarkdown: z.string()
+}).strict();
+
+export type LegalNoticesBundle = z.infer<typeof legalNoticesBundleSchema>;
 
 export const resolveReviewInputSchema = z.discriminatedUnion('action', [
   z.object({

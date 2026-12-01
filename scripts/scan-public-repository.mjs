@@ -14,7 +14,7 @@ function nulList(buffer) {
   return buffer.toString('utf8').split('\0').filter(Boolean);
 }
 
-const files = nulList(git('ls-files', '-z'));
+const files = [...new Set(nulList(git('ls-files', '-z', '--cached', '--others', '--exclude-standard')))];
 if (files.length === 0) throw new Error('PUBLIC_SCAN_EMPTY_GIT_INDEX');
 
 const forbiddenPathRules = [
@@ -31,15 +31,19 @@ const contentRules = [
   { pattern: /\bAKIA[0-9A-Z]{16}\b/, reason: '云访问密钥' },
   { pattern: /Authorization:\s*Bearer\s+[A-Za-z0-9._~-]{20,}/i, reason: 'Bearer 凭据' },
   { pattern: /\/Users\/(?!example\/|username\/|your-name\/)[A-Za-z0-9._-]+\//, reason: 'macOS 用户绝对路径' },
-  { pattern: /[A-Za-z]:\\Users\\(?!example\\|username\\)[^\\\r\n]+\\/i, reason: 'Windows 用户绝对路径' }
+  { pattern: /[A-Za-z]:\\Users\\(?!example\\|username\\)[^\\\r\n]+\\/i, reason: 'Windows 用户绝对路径' },
+  { pattern: /\u4e66\u4e66/u, reason: '个人昵称残留' }
 ];
 
 const failures = [];
+let scannedCount = 0;
 for (const path of files) {
+  const metadata = lstatSync(path, { throwIfNoEntry: false });
+  if (!metadata) continue;
+  scannedCount += 1;
   for (const rule of forbiddenPathRules) {
     if (rule.test(path)) failures.push(`${path}: ${rule.reason}`);
   }
-  const metadata = lstatSync(path);
   if (metadata.isSymbolicLink()) {
     failures.push(`${path}: 不允许符号链接`);
     continue;
@@ -63,5 +67,5 @@ if (failures.length > 0) {
   for (const failure of [...new Set(failures)]) console.error(`- ${failure}`);
   process.exitCode = 1;
 } else {
-  console.log(`公开仓库扫描通过：${files.length} 个已跟踪文件，未发现受禁内容。`);
+  console.log(`公开仓库扫描通过：${scannedCount} 个源码文件（含未暂存新增文件），未发现受禁内容。`);
 }

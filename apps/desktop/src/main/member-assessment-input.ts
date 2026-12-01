@@ -8,7 +8,7 @@ import { HEALTH_PIPELINE_VERSION, MEMBER_ASSESSMENT_PROMPT_VERSION, MEMBER_ASSES
 import { ASSESSMENT_VALIDATION_RULES_VERSION } from './assessment-validation.js';
 import { CLINICAL_ROUTER_VERSION } from './clinical-review-router.js';
 import { attachClinicalContextEvidence, hydrateCachedClinicalRecords, CLINICAL_RECORD_VERSION } from './clinical-record-preparation.js';
-import { materializeWholeExcerptMemberCatalog } from './member-whole-excerpt-evidence.js';
+import { materializeWholeExcerptMemberCatalog, scopedObservationQuote } from './member-whole-excerpt-evidence.js';
 import { bindAssessmentSourceInstructions } from './assessment-source-instructions.js';
 import { EVENT_DATE_PROJECTION_VERSION, projectEventDate, readEventDateSources } from './event-date-projection.js';
 import { withDocumentTimes, OBSERVATION_DATE_POLICY_VERSION } from './observation-date-presentation.js';
@@ -112,7 +112,7 @@ export function buildAssessmentSourceInstructionReviewContext(
 export function buildMemberAssessmentInput(
   store: WorkspaceStore,
   personId: string,
-  options: { modelId: string; reasoningEffort: string; analysisReferenceDate: string; webSearchAllowed: boolean }
+  options: { modelId: string; reasoningEffort: string; analysisReferenceDate: string; webSearchAllowed: boolean; refreshRequestId?: string }
 ): BuiltMemberAssessmentInput {
   const person = store.listPersons().find((item) => item.id === personId && item.archivedAt === null);
   if (!person) throw new Error('PERSON_NOT_FOUND');
@@ -180,13 +180,13 @@ export function buildMemberAssessmentInput(
       id: `evidence-${observation.id}-${item.sourceSpanId}-${index}`,
       kind: 'observation', observationId: observation.id, eventId: observation.eventId,
       documentId: observation.documentId, sourceSpanId: item.sourceSpanId, knowledgeId: null,
-      label: observation.sourceLabel, locator: null, quote: item.quote
+      label: observation.sourceLabel, locator: null, quote: scopedObservationQuote(observation, item.quote)
     }));
     if (refs.length === 0) refs.push({
       id: `evidence-${observation.id}-${observation.sourceSpanId}-primary`,
       kind: 'observation', observationId: observation.id, eventId: observation.eventId,
       documentId: observation.documentId, sourceSpanId: observation.sourceSpanId, knowledgeId: null,
-      label: observation.sourceLabel, locator: null, quote: observation.sourceQuote
+      label: observation.sourceLabel, locator: null, quote: scopedObservationQuote(observation, observation.sourceQuote)
     });
     // 未映射到身体系统的事实也须把记录时间的真实出处带入复核目录。
     for (const ref of observation.effectiveTimeEvidence ?? []) {
@@ -208,6 +208,8 @@ export function buildMemberAssessmentInput(
       qualifier: observation.qualifier,
       unit: observation.unit,
       referenceRange: observation.referenceRange,
+      ...(observation.referenceRangeStatus ? { referenceRangeStatus: observation.referenceRangeStatus } : {}),
+      ...(observation.detectionLimitRaw !== undefined ? { detectionLimitRaw: observation.detectionLimitRaw } : {}),
       clinicalDate: observation.clinicalDate,
       ...(observation.effectiveTime && observation.effectiveTimeEvidence?.length ? {
         effectiveTime: { ...observation.effectiveTime, evidence: observation.effectiveTimeEvidence }
@@ -242,17 +244,24 @@ export function buildMemberAssessmentInput(
       evidenceId, sourceKind: 'user_reported' as const
     };
   });
-  const unresolvedScope: MemberEvidencePackageV3['unresolvedScope'] = openIssues.map((issue) => ({
+  const unresolvedScope: MemberEvidencePackageV3['unresolvedScope'] = openIssues.map((issue) => {
+    const rangePending = issue.reasonCodes.includes('direct_original_reference_range_unverified');
+    const affectedRanges = (issue.fieldReviews ?? []).flatMap((review) => review.kind === 'candidate'
+      && review.fields.some((field) => field.fieldPath === 'referenceRangeRaw') ? [review.original.originalName] : []);
+    return {
       documentId: issue.documentId,
       reasonCodes: issue.reasonCodes.length ? issue.reasonCodes : [issue.kind],
       // 身份冲突资料可能属于另一成员，综合只需要知道有缺口，不发送其项目名称。
       affectedItemNames: issue.kind === 'person_conflict' ? []
-        : [...new Set(issue.candidateOptions.map((candidate) => candidate.originalName.trim())
+        : [...new Set([...issue.candidateOptions.map((candidate) => candidate.originalName), ...affectedRanges].map((name) => name.trim())
           .filter(Boolean))],
       potentialImpact: issue.kind === 'person_conflict'
         ? '成员归属未确认；这部分资料不能归入当前成员。'
+        : rangePending && issue.reasonCodes.length === 1 && issue.candidateOptions.length === 0
+          ? '相关检查结果已保留，参考范围待核，尚不能据此判断是否在参考范围内。'
         : '相关检查结果未确认；不能把未解析的项目当成正常、阴性或不存在。'
-    }));
+    };
+  });
   for (const observation of skippedObservations) {
     const existing = unresolvedScope.find((scope) => scope.documentId === observation.documentId);
     if (existing) {
@@ -299,7 +308,8 @@ export function buildMemberAssessmentInput(
   });
   const background = buildMemberReportBackground(reportSources, usableObservations.flatMap(observation => [
     ...observation.evidence, ...(observation.clinicalContext?.conditions ?? [])
-  ].map(ref => ({ documentId: observation.documentId, sourceSpanId: ref.sourceSpanId, quote: ref.quote }))));
+  ].map(ref => ({ documentId: observation.documentId, sourceSpanId: ref.sourceSpanId,
+    quote: scopedObservationQuote(observation, ref.quote) }))));
   const comparisonRequests = buildComparisonRequests(personId, facts, store.listMemberAssessmentSnapshots(personId, false, 2));
   evidenceCatalog.push(...background.evidenceCatalog);
   const evidencePackage = memberEvidencePackageV3Schema.parse({
@@ -332,6 +342,7 @@ export function buildMemberAssessmentInput(
     validationRulesVersion: ASSESSMENT_VALIDATION_RULES_VERSION, clinicalRouterVersion: CLINICAL_ROUTER_VERSION,
     modelId: options.modelId, reasoningEffort: options.reasoningEffort,
     analysisReferenceDate: options.analysisReferenceDate, webSearchAllowed: options.webSearchAllowed,
+    ...(options.refreshRequestId ? { refreshRequestId: options.refreshRequestId } : {}),
     factRevision, contextRevision, reviewScopeSignature, evidencePackage, analysisEvidenceCatalog
   });
   const request = assessmentRequestV3Schema.parse({

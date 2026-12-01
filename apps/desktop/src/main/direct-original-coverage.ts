@@ -17,7 +17,11 @@ export function inspectDirectOriginalCoverage(reading: DirectOriginalReadingResu
   };
   const claimedResults = new Set(reading.extraction.candidates.flatMap(candidate =>
     (candidate.sourceBinding?.findingEvidence ?? candidate.evidence).map(ref => ref.sourceSpanId)));
+  const unreadResultPages = new Set(reading.sourceExcerpts.flatMap(excerpt =>
+    excerpt.clarity === 'uncertain' && ['finding', 'instruction'].includes(excerpt.role) ? [excerpt.pageSourceSpanId] : []));
   for (const page of reading.pageReadings) {
+    // 遮挡的结果段即使没有挂候选，或没在复核清单中重列，也仍是原页缺口。
+    if (unreadResultPages.has(page.sourceSpanId)) fail(page.sourceSpanId, 'direct_original_result_inventory_unaccounted');
     if (page.resultInventory === undefined) {
       if (page.status === 'read' || page.status === 'partial') fail(page.sourceSpanId, 'direct_original_result_inventory_missing');
       continue;

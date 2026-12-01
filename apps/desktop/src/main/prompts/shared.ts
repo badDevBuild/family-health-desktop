@@ -27,9 +27,9 @@ export const DERIVED_SAFETY_RULES_VERSION = 'derived-safety-v2';
 /** 成员档案 v2 的系统级综合与独立复核版本。 */
 export const SYSTEM_ANALYSIS_PROMPT_VERSION = 'system-analysis-v2';
 export const SYSTEM_ANALYSIS_RULES_VERSION = 'system-analysis-safety-v2';
-export const MEMBER_ASSESSMENT_PROMPT_VERSION = 'member-assessment-v66';
+export const MEMBER_ASSESSMENT_PROMPT_VERSION = 'member-assessment-v67';
 /** 本地校验变化使生成缓存失效；已登记的旧结果仍可只读查看，不冒充新版产物。 */
-export const MEMBER_ASSESSMENT_RULES_VERSION = `lean-health-v3.76+${ASSESSMENT_VALIDATION_RULES_VERSION}`;
+export const MEMBER_ASSESSMENT_RULES_VERSION = `lean-health-v3.77+${ASSESSMENT_VALIDATION_RULES_VERSION}`;
 export const HEALTH_PIPELINE_VERSION = 'lean-health-v3';
 export const RUNTIME_PROMPT_VERSION = 'health-runtime-v4';
 

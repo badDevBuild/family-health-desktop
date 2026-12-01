@@ -160,6 +160,8 @@ describe('完整事实优先的成员分析输入', () => {
     const transport = createMemberAnalysisTransport(source);
     const sent = expandMemberEvidence<ReturnType<typeof buildMemberAnalysisPackage>>(transport.packet);
     const factId = sent.facts[0]!.observationId;
+    expect(transport.modelEvidenceIds).toEqual([...new Set([...sent.facts.map(fact => fact.observationId),
+      ...sent.evidenceCatalog.map(ref => ref.id), ...sent.personalContext.map(record => record.evidenceId)])]);
     const output = { id: factId, text: factId, claims: [{ evidenceIds: [factId, factId], counterEvidenceIds: [factId],
       criteriaBasis: { requirements: [{ evidenceIds: [factId] }] } }],
       actions: [{ evidenceIds: [factId] }], questions: [{ evidenceIds: ['unknown-id'] }] };

@@ -856,6 +856,12 @@ describe('App 单报告自动日期纠错入口', () => {
   });
 });
 
+async function confirmUploadConsent(): Promise<void> {
+  const consentDialog = await screen.findByRole('dialog', { name: '自动整理与外部发送单独同意确认' });
+  fireEvent.click(within(consentDialog).getByRole('checkbox'));
+  fireEvent.click(within(consentDialog).getByRole('button', { name: '同意并自动整理' }));
+}
+
 describe('App 上传后自动整理', () => {
   it('切换到新成员后直接上传到该成员，手动补充保持独立', async () => {
     const snapshot = createPersonalSnapshot();
@@ -870,6 +876,7 @@ describe('App 上传后自动整理', () => {
     fireEvent.click(await screen.findByRole('button', { name: '成员档案' }));
     fireEvent.change(screen.getByRole('combobox', { name: '切换成员' }), { target: { value: person.id } });
     fireEvent.click(screen.getByRole('button', { name: '上传报告' }));
+    await confirmUploadConsent();
     await waitFor(() => expect(selectFiles).toHaveBeenCalledExactlyOnceWith(person.id, true));
     expect(screen.queryByRole('dialog')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: '手动补充' }));
@@ -913,6 +920,7 @@ describe('App 上传后自动整理', () => {
     const disclosure = screen.getByText('将使用本次原件、该成员必要的既有记录和本人补充信息；不会自动修改本人计划。');
     expect(disclosure.compareDocumentPosition(screen.getByRole('button', { name: '上传并整理' })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '上传并整理' }));
+    await confirmUploadConsent();
     await waitFor(() => expect(selectFiles).toHaveBeenCalledExactlyOnceWith('personal-person-1', true));
     expect(await screen.findByText(/正在自动整理报告，完成后会更新健康看板/)).toBeTruthy();
     expect(screen.queryByRole('dialog', { name: '确认发送范围' })).toBeNull();
@@ -937,6 +945,7 @@ describe('App 上传后自动整理', () => {
     fireEvent.change(screen.getByRole('combobox', { name: '归属成员' }), { target: { value: target } });
     expect(screen.getByText(target ? '本次选择的文件都会放入另一位成员的档案，以你选择的成员为准。' : '可以先保存文件，选择成员后再自动整理。')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: target ? '上传并整理' : '选择文件并保存' }));
+    if (target) await confirmUploadConsent();
     await waitFor(() => expect(selectFiles).toHaveBeenCalledExactlyOnceWith(target || null, true));
     expect(screen.queryByRole('dialog')).toBeNull();
   });
@@ -953,6 +962,7 @@ describe('App 上传后自动整理', () => {
     fireEvent.click(await screen.findByRole('button', { name: '报告收件箱' }));
     const file = new File(['synthetic report'], 'synthetic.pdf', { type: 'application/pdf' });
     fireEvent.drop(screen.getByText('拖入 PDF、图片、DOCX 或 TXT').closest('section')!, { dataTransfer: { files: [file] } });
+    await confirmUploadConsent();
     await waitFor(() => expect(importDroppedFiles).toHaveBeenCalledExactlyOnceWith('personal-person-1', [file], true));
     expect(await screen.findByText(/正在自动整理报告/)).toBeTruthy();
     expect(processNow).not.toHaveBeenCalled();
@@ -970,6 +980,7 @@ describe('App 上传后自动整理', () => {
     render(<App />);
     fireEvent.click(await screen.findByRole('button', { name: '报告收件箱' }));
     fireEvent.click(screen.getByRole('button', { name: '上传并整理' }));
+    await confirmUploadConsent();
     expect(await screen.findByText(/连接 Codex 后会自动继续/)).toBeTruthy();
     expect(processNow).not.toHaveBeenCalled();
     expect(screen.queryByRole('dialog', { name: '确认发送范围' })).toBeNull();
@@ -984,6 +995,7 @@ describe('App 上传后自动整理', () => {
     render(<App />);
     fireEvent.click(await screen.findByRole('button', { name: '报告收件箱' }));
     fireEvent.click(screen.getByRole('button', { name: '上传并整理' }));
+    await confirmUploadConsent();
     await waitFor(() => expect(selectFiles).toHaveBeenCalledTimes(1));
     expect(screen.getByRole('heading', { name: '上传报告，查看健康看板' })).toBeTruthy();
     expect(processNow).not.toHaveBeenCalled();
@@ -2417,6 +2429,7 @@ describe('App member display editing', () => {
     const dropZone = await screen.findByText('拖入 PDF、图片、DOCX 或 TXT');
     const file = new File(['synthetic health fixture'], 'fixture.txt', { type: 'text/plain' });
     fireEvent.drop(dropZone.closest('section')!, { dataTransfer: { files: [file] } });
+    await confirmUploadConsent();
 
     await waitFor(() => expect(importDroppedFiles).toHaveBeenCalledWith('personal-person-1', [file], true));
     expect(await screen.findByText('已保存 1 份资料到本机。')).toBeTruthy();
@@ -2440,6 +2453,7 @@ describe('App member display editing', () => {
     const dropZone = await screen.findByText('拖入 PDF、图片、DOCX 或 TXT');
     const file = new File(['synthetic legacy word fixture'], '旧版虚构报告.doc', { type: 'application/msword' });
     fireEvent.drop(dropZone.closest('section')!, { dataTransfer: { files: [file] } });
+    await confirmUploadConsent();
 
     await waitFor(() => expect(importDroppedFiles).toHaveBeenCalledWith('personal-person-1', [file], true));
     expect(await screen.findByText(/暂时无法读取旧版 \.doc，原文件已保留/)).toBeTruthy();
@@ -3053,15 +3067,19 @@ describe('App member display editing', () => {
     expect(screen.getByRole('dialog', { name: '保护本机家庭健康档案' })).toBeTruthy();
   });
 
-  it('当所选模型属于 Google/Antigravity 时，顶栏与账户连接弹窗显示 Antigravity 已连接', async () => {
+  it('Antigravity 界面如实显示 CLI 可用与未知额度，并把暂停限定在本应用', async () => {
     const snapshot = createPersonalSnapshot();
     snapshot.account = {
       ...snapshot.account,
+      provider: 'antigravity',
       status: 'connected',
       displayLabel: 'Antigravity CLI（Google/Antigravity）',
       quota: { ...snapshot.account.quota, status: 'unknown', primaryUsedPercent: null }
     };
+    const logoutAccount = vi.fn(async () => ({ ok: true as const, data: { ...snapshot.account, status: 'disconnected' as const } }));
+    const startLogin = vi.fn();
     installBridge(snapshot, {
+      logoutAccount, startLogin,
       getBootstrap: async () => ({
         platform: 'darwin',
         versions: { app: '0.1.0', electron: '38', chrome: '140', node: '22' },
@@ -3074,11 +3092,77 @@ describe('App member display editing', () => {
     });
     render(<App />);
 
-    const topbarBtn = await screen.findByRole('button', { name: 'Antigravity 已连接' });
+    const topbarBtn = await screen.findByRole('button', { name: 'Antigravity CLI 可用' });
     expect(topbarBtn).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '设置' }));
     fireEvent.click(await screen.findByRole('button', { name: /账户与 AI/ }));
     expect(await screen.findByRole('dialog', { name: 'Antigravity 连接' })).toBeTruthy();
-    expect(screen.getByText(/当前连接：Antigravity CLI（Google\/Antigravity）/)).toBeTruthy();
+    expect(screen.getByText('未知，请在 Antigravity CLI 查看')).toBeTruthy();
+    expect(screen.getByText(/本应用无法核实账户身份与剩余额度/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '使用 ChatGPT 登录' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '退出 Antigravity' })).toBeNull();
+    const pause = screen.getByRole('button', { name: '暂停本应用的 Antigravity' });
+    expect(pause.hasAttribute('disabled')).toBe(true);
+    fireEvent.click(screen.getByRole('checkbox', { name: /我确认暂停本应用的 Antigravity/ }));
+    fireEvent.click(pause);
+    await waitFor(() => expect(logoutAccount).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/已暂停本应用的 Antigravity 并撤回 AI 授权/)).toBeTruthy();
+    expect(startLogin).not.toHaveBeenCalled();
+  });
+});
+
+
+describe('Antigravity 的本应用启用流程', () => {
+  it('已暂停时要求在 CLI 确认，再启用本应用；不宣称已打开 ChatGPT 登录', async () => {
+    const snapshot = createPersonalSnapshot();
+    snapshot.account = { ...snapshot.account, provider: 'antigravity', status: 'disconnected', displayLabel: 'Antigravity CLI',
+      quota: { status: 'unknown', primaryUsedPercent: null, secondaryUsedPercent: null, resetsAt: null } };
+    const startLogin = vi.fn(async () => ({ ok: true as const, data: { loginStarted: false } }));
+    const bridge = installBridge(snapshot, { startLogin });
+    const bootstrap = await bridge.getBootstrap();
+    bridge.getBootstrap = async () => ({ ...bootstrap, aiPreferences: { modelId: 'gemini-3.8-flash', reasoningEffort: 'high' } });
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Antigravity 已暂停' }));
+    expect(await screen.findByRole('dialog', { name: 'Antigravity 连接' })).toBeTruthy();
+    expect(startLogin).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: '使用 ChatGPT 登录' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '已在 CLI 确认，启用本应用' }));
+    await waitFor(() => expect(startLogin).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText('已启用本应用的 Antigravity；下一次实际调用将检查登录是否有效。')).toBeTruthy();
+    expect(screen.queryByText(/已在浏览器打开/)).toBeNull();
+  });
+});
+
+describe('桌面端发版闭环（FTUE、单独知情同意分流、新机恢复备份与原件灯箱）', () => {
+  it('演示模式下展示 FTUE 欢迎卡，添加成员引导建档，且支持新机直接从备份恢复', async () => {
+    installBridge(createDemoSnapshot());
+    render(<App />);
+
+    expect(await screen.findByRole('heading', { name: '开启本机优先的家庭健康管理' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /添加家庭成员/ }));
+    expect(await screen.findByRole('dialog', { name: '选择要查看的档案' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '关闭工作区选择' }));
+
+    fireEvent.click(screen.getByRole('button', { name: /从加密备份恢复/ }));
+    const backupDialog = await screen.findByRole('dialog', { name: '保护本机家庭健康档案' });
+    expect(within(backupDialog).getByRole('button', { name: '选择加密备份' })).toBeTruthy();
+  });
+
+  it('首次上传触发单独同意确认，支持不勾选直接分流为“仅保存到本机原件库（暂不发送 AI）”', async () => {
+    const selectFiles = vi.fn<HealthDesktopBridge['selectFiles']>().mockResolvedValue({
+      ok: true,
+      data: { selectedCount: 1, importedCount: 1, duplicateCount: 0, suppressedCount: 0, rejected: [] }
+    });
+    installBridge(createPersonalSnapshot(), { selectFiles });
+    render(<App />);
+
+    fireEvent.click(await screen.findByRole('button', { name: '报告收件箱' }));
+    fireEvent.click(screen.getByRole('button', { name: '上传并整理' }));
+
+    const consentDialog = await screen.findByRole('dialog', { name: '自动整理与外部发送单独同意确认' });
+    expect(within(consentDialog).getByRole('button', { name: '同意并自动整理' }).hasAttribute('disabled')).toBe(true);
+    fireEvent.click(within(consentDialog).getByRole('button', { name: '仅保存到本机原件库（暂不发送 AI）' }));
+
+    await waitFor(() => expect(selectFiles).toHaveBeenCalledExactlyOnceWith('personal-person-1'));
   });
 });

@@ -18,7 +18,7 @@ export function createDemoSnapshot(now = new Date('2026-09-17T10:30:00+08:00')):
         secondaryUsedPercent: null,
         resetsAt: null
       },
-      runtimeVersion: '0.145.0 (开发机探测)',
+      runtimeVersion: null,
       lastCheckedAt: null
     },
     nextScheduledRun: nextRun.toISOString(),
@@ -156,7 +156,7 @@ export function createDemoSnapshot(now = new Date('2026-09-17T10:30:00+08:00')):
     notes: [
       { id: 'note-1', personId: 'person-lin-ming', kind: 'medication', immutableText: '本人记录：目前在使用医生此前开具的降压药，具体剂量以药盒为准。', effectiveDate: '2026-08-20', sourceKind: 'user_reported', structuredFields: { medicationName: '降压药（名称待核实）' }, revision: 1, recordedAt: '2026-08-20T09:00:00+00:00' }
     ],
-    privacyNotice: '这是纯虚构演示档案。真实资料只保存在本机工作区；获得明确授权后，必要内容才通过你的 Codex 账户发送给 OpenAI。',
+    privacyNotice: '这是纯虚构演示档案。真实资料只保存在本机工作区；获得你的单独明确授权后，必要内容才会发送给当前选定的 AI 服务方进行辅助整理。',
     generatedAt: now.toISOString()
   };
 }

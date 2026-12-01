@@ -1,13 +1,25 @@
 import { useState } from 'react';
-import { FileText, Upload } from 'lucide-react';
+import { FileText, Sparkles, Upload } from 'lucide-react';
 import type { DashboardSnapshot } from '@contracts';
 
-export function ReportUploadPanel({ persons, personId, onSelectPerson, onImport, onDropFiles }: {
+export function ReportUploadPanel({
+  persons,
+  personId,
+  aiConnected = true,
+  aiServiceLabel = 'AI 服务',
+  onSelectPerson,
+  onImport,
+  onDropFiles,
+  onConnectAi
+}: {
   persons: DashboardSnapshot['persons'];
   personId: string;
+  aiConnected?: boolean;
+  aiServiceLabel?: string;
   onSelectPerson(personId: string): void;
   onImport(personId: string | null): void;
   onDropFiles(files: File[], personId: string | null): void;
+  onConnectAi?: () => void;
 }) {
   const [dragActive, setDragActive] = useState(false);
   const person = persons.find((item) => item.id === personId);
@@ -39,9 +51,21 @@ export function ReportUploadPanel({ persons, personId, onSelectPerson, onImport,
     <p className="report-upload-panel__assignment">{person
       ? `本次选择的文件都会放入${person.displayName}的档案，以你选择的成员为准。`
       : '可以先保存文件，选择成员后再自动整理。'}</p>
+    {person && !aiConnected && onConnectAi && (
+      <div className="info-callout compact report-upload-panel__ai-guide" role="status">
+        <Sparkles size={20} aria-hidden="true" />
+        <div>
+          <strong>尚未连接 {aiServiceLabel}</strong>
+          <p>你可以现在先连接 AI 服务以自动整理报告，或先将原件保存到本机，稍后连接再继续。</p>
+        </div>
+        <button type="button" className="secondary-button" onClick={onConnectAi}>
+          立即连接 AI 服务
+        </button>
+      </div>
+    )}
     <div className="report-upload-panel__files">
       <div><FileText size={24} aria-hidden="true" /><span><strong>拖入 PDF、图片、DOCX 或 TXT</strong>
-        <small>{person ? '自动读取报告并更新这位成员的健康看板。' : '原件保存在本机，暂不进行 AI 处理。'}最多一次 100 份，每份不超过 100MB；旧版 .doc 原件会保留。</small></span></div>
+        <small>{person ? '支持在确认授权范围后自动读取报告并更新健康看板，也可仅保存到本机原件库。' : '原件保存在本机，暂不进行 AI 处理。'}最多一次 100 份，每份不超过 100MB。</small></span></div>
       <button className="primary-button" onClick={() => onImport(person?.id ?? null)}><Upload size={18} aria-hidden="true" />{person ? '上传并整理' : '选择文件并保存'}</button>
     </div>
   </section>;

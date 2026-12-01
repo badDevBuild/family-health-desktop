@@ -9,6 +9,8 @@ const codes = [
   'focused_review_capacity_incomplete', 'focused_review_partition_budget_exhausted',
   'focused_review_preflight_component_capacity', 'focused_review_preflight_group_budget',
   'focused_review_updated_dependency_capacity', 'focused_review_reference_outside_input',
+  'focused_review_comparison_sources_changed', 'focused_review_comparison_sources_incomplete',
+  'focused_review_output_limit', 'focused_review_dependency_outside_input',
   'model_review_result_incomplete', 'source_instruction_preservation', 'unknown_instruction',
   'unknown_comparison_evidence', 'system_outside_scope',
   'focused_review_partition_dependency_changed',

@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { SourceManifest, SourceVisualEvidence } from '@contracts';
-import { rereadLocalVisualRegion } from '@ingestion';
 import { WorkspaceStore, WORKSPACE_SCHEMA_VERSION } from './index.js';
 
 const stores = new Set<WorkspaceStore>();
@@ -40,14 +39,14 @@ function storeFixture() {
   return { store, source, documentId, person, manifest };
 }
 
-async function withRegion(f: ReturnType<typeof storeFixture>) {
-  const read = await rereadLocalVisualRegion({ span: f.manifest.spans[0]!, image: { path: 'synthetic-only', page: 1 },
-    lineStart: 1, lineEnd: 1, recognize: async () => ({ version: 1, engine: 'apple-vision-local-v1',
-      imageSize: { width: 1200, height: 1600 }, recognitionRevision: 3,
-      lines: f.manifest.spans[0]!.visualEvidence!.rows[0]!.boxes }) });
-  expect(read.span).not.toBeNull();
+function withRegion(f: ReturnType<typeof storeFixture>): SourceManifest {
+  const original = f.manifest.spans[0]!;
+  const region: SourceManifest['spans'][number] = { ...original, id: `local-region-${randomUUID()}`, blockId: `local-vision-region:${original.id}`,
+    visualEvidence: { ...original.visualEvidence!,
+      reading: { mode: 'region', fallbackUsed: false, regionBounds: [0.085, 0.685, 0.73, 0.06] }
+    } };
   return { ...f.manifest, normalizerVersion: `${f.manifest.normalizerVersion}+local-visual-region-v1`,
-    spans: [...f.manifest.spans, read.span!] };
+    spans: [...f.manifest.spans, region] };
 }
 
 describe('受控视觉来源持久化与历史保护', () => {
@@ -90,9 +89,9 @@ describe('受控视觉来源持久化与历史保护', () => {
     } finally { database.close(); }
   });
 
-  it('局部重读只追加同页辅助来源，不改变旧span、原件哈希和页覆盖', async () => {
+  it('历史局部来源保留同页辅助来源及旧引用、原件哈希和页覆盖', () => {
     const f = storeFixture();
-    const next = await withRegion(f);
+    const next = withRegion(f);
     f.store.appendLocalVisualEvidenceForReprocessing(next);
     const current = f.store.getDocumentExtractionBundle(f.documentId).manifest;
     expect(current.spans).toEqual(next.spans);
@@ -105,9 +104,9 @@ describe('受控视觉来源持久化与历史保护', () => {
     expect(f.store.getDocumentExtractionBundle(f.documentId).manifest.spans).toHaveLength(2);
   });
 
-  it('拒绝修改旧来源、串页、串hash与超范围区域，事务不留下半条来源', async () => {
+  it('拒绝修改旧来源、串页、串hash与超范围区域，事务不留下半条来源', () => {
     const f = storeFixture();
-    const next = await withRegion(f);
+    const next = withRegion(f);
     expect(() => f.store.appendLocalVisualEvidenceForReprocessing({ ...next,
       spans: [{ ...next.spans[0]!, quote: '被修改的旧转写' }, next.spans[1]!] })).toThrow('SOURCE_REGION_HISTORY_CHANGED');
     expect(() => f.store.appendLocalVisualEvidenceForReprocessing({ ...next,
@@ -121,9 +120,9 @@ describe('受控视觉来源持久化与历史保护', () => {
     expect(f.store.getDocumentExtractionBundle(f.documentId).manifest).toEqual(f.manifest);
   });
 
-  it('新规范化仅比较primary页定位，辅助region退出当前清单但历史引用仍保留', async () => {
+  it('新规范化仅比较primary页定位，辅助region退出当前清单但历史引用仍保留', () => {
     const f = storeFixture();
-    const next = await withRegion(f);
+    const next = withRegion(f);
     f.store.appendLocalVisualEvidenceForReprocessing(next);
     const regionId = next.spans[1]!.id;
     const quote = '合成项目甲 18.2 U/L\n合成新增位置';
@@ -140,9 +139,9 @@ describe('受控视觉来源持久化与历史保护', () => {
   });
 
   it.each(['full_page', 'quote_mismatch', 'row_outside', 'box_outside', 'omitted_outside', 'line_sequence'] as const)(
-    '局部写边界重新拒绝%s，不仅依赖上游helper作保证', async (kind) => {
+    '局部写边界拒绝%s', (kind) => {
       const f = storeFixture();
-      const next = await withRegion(f);
+      const next = withRegion(f);
       const region = next.spans[1]!;
       const original = region.visualEvidence!;
       const visual: SourceVisualEvidence = {

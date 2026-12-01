@@ -3,9 +3,9 @@ import { readFile } from 'node:fs/promises';
 import { basename } from 'node:path';
 import type { UpdateActionScheduleInput } from '@contracts';
 import { processNowInputSchema, type AiDataRecipient, type ProcessNowInput } from '@contracts';
-import type { AccountState, ActionItem, ActionStatus, AdoptMemberAssessmentActionInput, AdoptedActionReceipt, AdoptLifestyleProposalInput, ArchivePersonInput, BodySystemDetailV2, BodySystemId, BodySystemSummaryV2, ConceptMappingReceipt, ConceptReviewBundle, CreateActionItemInput, CreateManualNoteInput, CreatePersonInput, DashboardSnapshot, DeleteDocumentInput, HealthEventDetailV2, HealthEventRelationReceipt, HealthEventV2, ImportFilesReceipt, InboxBindingSummary, LifestylePlanV2, LifestyleProposalDecisionReceipt, MemberAssessmentSnapshotV3, MemberEvidenceBundle, MemberEvidenceRef, MemberOverviewV2, MergeHealthEventsInput, MetricSeriesDetailV2, MetricSeriesSummary, ObservationCandidate, ReportMetadataCorrectionReceipt, RestorePersonInput, SetConceptMappingInput, SetDocumentInclusionInput, SetLifestyleProposalDecisionInput, SplitHealthEventInput, SystemAnalysisSnapshot, SystemEvidenceBundle, UndoConceptMappingInput, UndoHealthEventRelationInput, UndoReportMetadataInput, UpdatePersonDisplayInput, UpdateReportMetadataInput, UpdateScheduleInput } from '@contracts';
+import type { AccountState, ActionItem, ActionStatus, AdoptMemberAssessmentActionInput, AdoptedActionReceipt, AdoptLifestyleProposalInput, ArchivePersonInput, BodySystemDetailV2, BodySystemId, BodySystemSummaryV2, ConceptMappingReceipt, ConceptReviewBundle, CreateActionItemInput, CreateManualNoteInput, CreatePersonInput, DashboardSnapshot, DeleteArchivedPersonInput, DeleteArchivedPersonReceipt, DeleteDocumentInput, DeleteManualNoteInput, DeleteManualNoteReceipt, HealthEventDetailV2, HealthEventRelationReceipt, HealthEventV2, ImportFilesReceipt, InboxBindingSummary, LifestylePlanV2, LifestyleProposalDecisionReceipt, ManualNote, MemberAssessmentSnapshotV3, MemberEvidenceBundle, MemberEvidenceRef, MemberOverviewV2, MergeHealthEventsInput, MetricSeriesDetailV2, MetricSeriesSummary, ObservationCandidate, PersonGenderContext, ReportMetadataCorrectionReceipt, RestorePersonInput, SetConceptMappingInput, SetDocumentInclusionInput, SetLifestyleProposalDecisionInput, SplitHealthEventInput, SystemAnalysisSnapshot, SystemEvidenceBundle, UndoConceptMappingInput, UndoHealthEventRelationInput, UndoReportMetadataInput, UpdateManualNoteInput, UpdatePersonDisplayInput, UpdateReportMetadataInput, UpdateScheduleInput } from '@contracts';
 import { bodySystemDetailV2Schema, bodySystemSummaryV2Schema, conceptMappingReceiptSchema, conceptReviewBundleSchema, containsProcessNarrative, dashboardSnapshotSchema, formatResult, healthEventDetailV2Schema, healthEventV2Schema, lifestylePlanV2Schema, memberAssessmentSnapshotV3Schema, memberEvidenceBundleSchema, memberOverviewV2Schema, metricSeriesDetailV2Schema, presentAssessmentText } from '@contracts';
-import { bodySystemRegistry, buildMetricSeries as buildMetricSeriesV2, classifyHealthEventType, conceptDictionary, evaluateObservationCandidate, linkConceptToSystems, linkLegacyCandidateToSystems, sameAdoptedActionScope, stableHash, type TrendObservationInput } from '@core';
+import { bodySystemRegistry, buildMetricSeries as buildMetricSeriesV2, classifyHealthEventType, conceptDictionary, evaluateObservationCandidate, linkConceptToSystems, linkLegacyCandidateToSystems, sameAdoptedActionScope, healthAccountFingerprint, stableHash, type TrendObservationInput } from '@core';
 import { detectInput, prepareDirectOriginalReport, type LegacyDocConverter } from '@ingestion';
 import { WorkspaceStore, type AcceptedObservationSummary, type OpenExtractionReviewIssue } from '@storage';
 import { determineEligibleSlot, jobInputSignature, nextScheduledRunUtc } from '@workflow';
@@ -13,11 +13,13 @@ import { recoveryPointsReferenceSourceHash } from './recovery-point-service.js';
 import { buildSourceUrgentNotices } from './source-urgent-notice.js';
 import { buildCurrentSymptomNotices } from './current-symptom-notice.js';
 import { ACCEPTANCE_RULES_VERSION, MEMBER_ASSESSMENT_PROMPT_VERSION, MEMBER_ASSESSMENT_RULES_VERSION, promptMetaForStage } from './prompts/index.js';
-import { buildSystemEvidenceBundle as buildSystemEvidenceBundleFromStore } from './system-evidence.js';
-import { familyAssessmentNarrative, presentMemberAssessment } from './assessment-presentation.js';
+import { buildSystemEvidenceBundle as buildSystemEvidenceBundleFromStore, unchangedAssessmentTrendIds } from './system-evidence.js';
+import { ASSESSMENT_PRESENTATION_VERSION, familyAssessmentNarrative, presentMemberAssessment } from './assessment-presentation.js';
+import { assessmentCatalogAfterSourceHolds, projectAssessmentSourceSupport } from './assessment-source-support.js';
 import { buildAssessmentPriorities } from './assessment-priorities.js';
 import { buildMemberSummaryData, type MemberSummaryData } from './export-service.js';
 import { normalizeStoredSource } from './source-normalization.js';
+import { reviewStoredObservationPageEvidence } from './workspace-observation-evidence.js';
 import { processingRebuildExpectedSourcesSchema, type ProcessingRebuildReceipt, type ProcessingRebuildSourceIdentity } from '@contracts';
 import { projectEventDate, readEventDateSources } from './event-date-projection.js';
 import { withDocumentTimes, observationDisplayTime, type ObservationWithDocumentTime } from './observation-date-presentation.js';
@@ -167,6 +169,9 @@ function isSourceOnlyExtractionIssue(issue: OpenExtractionReviewIssue): boolean 
 /** 原因只解释处理阶段，不把本机识别失败说成原件坏了，也不让用户猜结果。 */
 function sourceRepairExplanation(reasonCodes: string[], latestRepairOutcome: string | null): string {
   const codes = reasonCodes.map((code) => code.split(':')[0]!);
+  if (codes.length && codes.every((code) => code === 'direct_original_reference_range_unverified')) {
+    return '检查结果和原始依据已保存，参考范围待核，暂无法据此判断结果高低。';
+  }
   if (codes.length > 0 && codes.every((code) => [
     'direct_original_clinical_date_unverified', 'direct_original_clinical_date_binding_missing', 'direct_original_metadata_field_unverified',
     'direct_original_metadata_time_unverified'
@@ -288,6 +293,11 @@ function trendMapping(observation: AcceptedObservationSummary) {
   };
 }
 
+function observationReferenceDisplay({ referenceRangeStatus, detectionLimitRaw }: AcceptedObservationSummary) {
+  return { ...(referenceRangeStatus ? { referenceRangeStatus } : {}),
+    ...(detectionLimitRaw !== undefined ? { detectionLimitRaw } : {}) };
+}
+
 function asTrendObservation(observation: ObservationWithDocumentTime): TrendObservationInput {
   const range = parseReferenceRange(observation.referenceRange);
   const qualifier = ['eq', 'lt', 'lte', 'gt', 'gte'].includes(observation.qualifier ?? '')
@@ -308,6 +318,7 @@ function asTrendObservation(observation: ObservationWithDocumentTime): TrendObse
     unit: observation.unit,
     referenceLow: range.low,
     referenceHigh: range.high,
+    ...observationReferenceDisplay(observation),
     abnormalFlag: observation.abnormalFlag,
     clinicalDate: observation.clinicalDate,
     ...(observation.documentTime ? { documentTime: observation.documentTime } : {}),
@@ -349,6 +360,7 @@ export type ProcessNowOptions = Omit<ProcessNowInput, 'confirmedDataRecipient' |
 export class PersonalWorkspaceService {
   readonly store: WorkspaceStore;
   readonly automaticUploadRecovery: Promise<void>;
+  readonly observationEvidenceRecovery: Promise<void>;
   private closed = false;
 
   constructor(
@@ -365,7 +377,8 @@ export class PersonalWorkspaceService {
     this.store.upgradeDirectOriginalReportDateProjection();
     this.store.revokeUnreferencedManualProcessingConsents();
     // 启动恢复失败保持意图未完成，下次正常启动仍可恢复；不能产生未处理的 Promise 拒绝。
-    this.automaticUploadRecovery = this.resumeInterruptedUploads().catch(() => undefined);
+    this.observationEvidenceRecovery = reviewStoredObservationPageEvidence(this.store, () => !this.closed);
+    this.automaticUploadRecovery = this.observationEvidenceRecovery.then(() => this.resumeInterruptedUploads()).catch(() => undefined);
   }
 
   /** 只恢复持久上传意图已绑定的保险库原件，不重扫旧待处理资料或重新打开用户路径。 */
@@ -424,22 +437,57 @@ export class PersonalWorkspaceService {
 
   getMemberAssessment(personId: string): MemberAssessmentSnapshotV3 | null {
     this.requireActivePerson(personId);
-    const snapshot = this.store.listMemberAssessmentSnapshots(personId, true)[0];
+    const current = this.store.listMemberAssessmentSnapshots(personId, true, 1)[0];
+    const snapshot = current ?? this.store.listMemberAssessmentSnapshots(personId, false, 1)[0];
     if (!snapshot) return null;
     const latestRules = snapshot.promptVersion === MEMBER_ASSESSMENT_PROMPT_VERSION
       && snapshot.rulesVersion === MEMBER_ASSESSMENT_RULES_VERSION;
-    // 只读兼容登记过的已发布版本；事实、背景及核查范围仍必须匹配。
+    // 只读兼容登记过的已发布版本。旧事实版只允许有连续待核事务证明的部分读回。
     const readablePrevious = isReadableAssessmentVersion(snapshot.promptVersion, snapshot.rulesVersion);
-    if ((!latestRules && !readablePrevious)
-      || snapshot.factRevision !== this.store.getFactRevision(personId)
-      || snapshot.contextRevision !== this.store.getClinicalContextRevision(personId)
-      || snapshot.reviewScopeSignature !== this.store.getOpenReviewScopeSignature(personId)) return null;
+    if (!latestRules && !readablePrevious) return null;
     const parsed = memberAssessmentSnapshotV3Schema.safeParse(snapshot);
     if (!parsed.success) return null;
+    const focused = parsed.data.validationMode === 'local_and_focused_review';
+    const holdCoverage = !current && snapshot.status === 'stale' && focused
+      ? this.store.listAcceptedObservationsBeforeEvidenceHolds({ personId, factRevision: snapshot.factRevision,
+        contextRevision: snapshot.contextRevision, reviewScopeSignature: snapshot.reviewScopeSignature }) : null;
+    if (!current && !holdCoverage) return null;
     // 未发布正文只供本机核查，不进入普通健康页面、摘要导出或其他展示投影。
-    const visibleSnapshot = { ...parsed.data, status: latestRules ? 'current' as const : 'stale' as const };
+    const visibleSnapshot = { ...parsed.data, status: current && latestRules ? 'current' as const : 'stale' as const };
     delete visibleSnapshot.reviewAuditRecords;
-    return presentMemberAssessment(visibleSnapshot);
+    if (!focused) return presentMemberAssessment(visibleSnapshot);
+
+    const heldObservations = new Set(holdCoverage?.observationIds);
+    const active = holdCoverage ? this.memberObservations(personId, true) : [];
+    const liveObservations = holdCoverage ? new Map(active.map(observation => [observation.id, observation.documentId])) : null;
+    const catalog = liveObservations ? assessmentCatalogAfterSourceHolds(visibleSnapshot.evidenceCatalog, heldObservations,
+      source => Boolean(source.observationId && liveObservations.get(source.observationId) === source.documentId))
+      : visibleSnapshot.evidenceCatalog;
+    const referencedTrends = visibleSnapshot.claims.flatMap(claim => claim.trendIds);
+    let unavailableTrendIds: Set<string> | undefined;
+    if (holdCoverage && referencedTrends.length) {
+      const excluded = new Set(this.store.listOpenExtractionReviewIssues().filter(issue => issue.personId === personId
+        && (issue.kind === 'person_conflict' || issue.kind === 'overwrite_protected' && issue.severity === 'blocking'))
+        .map(issue => issue.documentId));
+      const former = withDocumentTimes(this.store, personId, holdCoverage.observations.filter(item => !excluded.has(item.documentId)));
+      const unchanged = unchangedAssessmentTrendIds(former, active.filter(item => !excluded.has(item.documentId)), snapshot.requestedSystemIds);
+      unavailableTrendIds = new Set(referencedTrends.filter(id => !unchanged.has(id)));
+    }
+    const projected = projectAssessmentSourceSupport(visibleSnapshot, catalog, holdCoverage ? {
+      rebuildAggregates: true, unavailableObservationIds: heldObservations,
+      reviewedTargetIds: new Set(visibleSnapshot.reviewedTargetIds),
+      ...(unavailableTrendIds ? { unavailableTrendIds } : {})
+    } : undefined);
+    if (!holdCoverage && projected.candidate === visibleSnapshot) return presentMemberAssessment(visibleSnapshot);
+    const affected = new Set([...projected.heldTargetIds, ...projected.rebuiltNodeIds]);
+    return presentMemberAssessment({ ...visibleSnapshot, ...projected.candidate, evidenceCatalog: catalog,
+      reviewedTargetIds: visibleSnapshot.reviewedTargetIds.filter(id => !affected.has(id)),
+      heldTargetIds: [...new Set([...visibleSnapshot.heldTargetIds, ...projected.heldTargetIds])],
+      presentation: { version: ASSESSMENT_PRESENTATION_VERSION,
+        rebuiltNodeIds: [...new Set([...visibleSnapshot.presentation?.rebuiltNodeIds ?? [], ...projected.rebuiltNodeIds])] },
+      // 旧范围的总局限也可能引用已撤下的来源。各存活主张的解释边界保存在主张中。
+      limitations: holdCoverage ? [] : visibleSnapshot.limitations
+    });
   }
 
   getConceptReview(personId: string): ConceptReviewBundle {
@@ -648,6 +696,9 @@ export class PersonalWorkspaceService {
 
   getMemberOverview(personId: string): MemberOverviewV2 {
     const observations = this.memberObservations(personId);
+    const unresolvedReports = new Set(this.store.listOpenExtractionReviewIssues()
+      .filter(issue => issue.personId === personId && !this.store.isDocumentExcluded(issue.documentId))
+      .map(issue => issue.documentId));
     const assessment = this.getMemberAssessment(personId);
     const assessmentNarrative = assessment ? familyAssessmentNarrative(assessment) : null;
     const systems = this.listBodySystems(personId);
@@ -699,7 +750,7 @@ export class PersonalWorkspaceService {
       personId,
       generatedAt: this.now().toISOString(),
       dataQuality: observations.length === 0 ? 'insufficient' : assessment?.processingPlan.aggregateSummarizedOnlyObservationIds?.length
-        || legacyObservationCount > 0 || unclassifiedFactCount > 0
+        || legacyObservationCount > 0 || unclassifiedFactCount > 0 || unresolvedReports.size > 0
         || observations.some((item) => !item.clinicalDate) ? 'partial' : 'complete',
       headline: assessmentNarrative?.headline ?? (observations.length === 0
         ? '还没有可解读的健康资料。'
@@ -717,6 +768,7 @@ export class PersonalWorkspaceService {
       sourceUrgentNotices: buildSourceUrgentNotices(observations, this.now()),
       currentSymptomNotices: buildCurrentSymptomNotices(this.store.listManualNotes(personId), this.now()),
       acceptedFactCount: observations.length,
+      unresolvedReportCount: unresolvedReports.size,
       unclassifiedFactCount,
       eventCount: events.length,
       attentionSystemIds: attentionSystems.map((system) => system.id),
@@ -745,7 +797,7 @@ export class PersonalWorkspaceService {
     const related = observations.filter((observation) => memberSystemLinks(observation).some((link) => link.systemId === systemId));
     const mappings = related.map((observation) => ({ observation, mapping: memberMapping(observation) }));
     const metrics = buildMemberMetricSeries(related)
-      .filter((series) => series.points.some((point) => point.numericValue !== null));
+      .filter((series) => series.points.some((point) => point.numericValue !== null || point.referenceRangeStatus));
     const latestByName = new Map<string, ObservationWithDocumentTime>();
     for (const observation of related) {
       const name = memberDisplayName(observation);
@@ -802,7 +854,7 @@ export class PersonalWorkspaceService {
       const eventKey = metadataByDocument.get(observation.documentId)?.eventId ?? `document-${observation.documentId}`;
       grouped.set(eventKey, [...(grouped.get(eventKey) ?? []), observation]);
     }
-    return [...grouped.values()].map((items): HealthEventV2 => {
+    const groupedEvents = [...grouped.values()].map((items): HealthEventV2 => {
       const first = items[0]!;
       const documentIds = [...new Set(items.map((item) => item.documentId))];
       const reports = documentIds.map((documentId) => metadataByDocument.get(documentId)).filter((item): item is NonNullable<typeof item> => Boolean(item));
@@ -882,7 +934,59 @@ export class PersonalWorkspaceService {
         factCount: items.length,
         metadataStatus: report?.metadataStatus ?? (eventDate ? 'inferred' : 'unknown')
       });
-    }).filter((event) => (!filters.systemId || event.systemIds.includes(filters.systemId)) && (!filters.type || event.type === filters.type))
+    });
+    const manualNoteKindTitles: Record<string, string> = {
+      history: '既往病史补充',
+      allergy: '过敏情况补充',
+      medication: '用药情况补充',
+      self_measurement: '居家自测记录',
+      goal: '健康目标补充',
+      constraint: '行动限制补充',
+      free_text: '本人症状与情况补充'
+    };
+    const manualNoteEvents = this.store.listManualNotes(personId).map((note): HealthEventV2 => {
+      const isSelfMeasurement = note.kind === 'self_measurement';
+      const dateValue = note.effectiveDate ?? note.recordedAt.slice(0, 10);
+      const hasValidDay = /^\d{4}-\d{2}-\d{2}$/.test(dateValue);
+      const measurementTitle = isSelfMeasurement && note.structuredFields?.measurementName?.trim()
+        ? `${note.structuredFields.measurementName.trim()}${note.structuredFields.value?.trim() ? `：${note.structuredFields.value.trim()}${note.structuredFields.unit?.trim() ? ` ${note.structuredFields.unit.trim()}` : ''}` : ''}`
+        : null;
+      return healthEventV2Schema.parse({
+        id: `event-manual-note-${note.id}`,
+        personId,
+        type: isSelfMeasurement ? 'self_measurement' : 'manual_note',
+        title: measurementTitle || note.structuredFields?.title?.trim() || manualNoteKindTitles[note.kind] || '本人补充记录',
+        time: hasValidDay ? {
+          value: dateValue,
+          endValue: null,
+          precision: 'day',
+          basis: 'clinical',
+          role: isSelfMeasurement ? 'measurement' : 'onset',
+          source: note.effectiveDate ? 'explicit' : 'inherited',
+          displayLabel: `${clinicalTimeLabel(dateValue, 'day')} · 本人记录`
+        } : {
+          value: null,
+          endValue: null,
+          precision: 'unknown',
+          basis: 'unknown',
+          role: 'unknown',
+          source: 'unknown',
+          displayLabel: '本人补充记录'
+        },
+        organization: null,
+        department: null,
+        reportNumber: null,
+        examItems: [],
+        reportIssuedTime: null,
+        summary: note.immutableText,
+        systemIds: [],
+        documentIds: [],
+        factCount: 1,
+        metadataStatus: 'inferred'
+      });
+    });
+    return [...groupedEvents, ...manualNoteEvents]
+      .filter((event) => (!filters.systemId || event.systemIds.includes(filters.systemId)) && (!filters.type || event.type === filters.type))
       .sort((left, right) => (right.time.endValue ?? right.time.value ?? '').localeCompare(left.time.endValue ?? left.time.value ?? ''));
   }
 
@@ -926,6 +1030,7 @@ export class PersonalWorkspaceService {
         id: observation.id,
         label: memberMapping(observation).canonicalName ?? observation.conceptKey,
         value: formatResult(observation.rawText, observation.unit),
+        ...observationReferenceDisplay(observation),
         time: observationDisplayTime(observation),
         abnormalFlag: observation.abnormalFlag
       })),
@@ -945,6 +1050,7 @@ export class PersonalWorkspaceService {
             id: observation.id,
             label: memberMapping(observation).canonicalName ?? observation.conceptKey,
             value: formatResult(observation.rawText, observation.unit),
+            ...observationReferenceDisplay(observation),
             evidence: memberEvidence(observation)
           }))
         })),
@@ -1199,6 +1305,7 @@ export class PersonalWorkspaceService {
     this.requireActivePerson(input.personId);
     const current = this.getMemberAssessment(input.personId);
     if (!current || current.status !== 'current' || current.id !== input.snapshotId) throw new Error('MEMBER_ASSESSMENT_ACTION_STALE');
+    if (!current.actions.some(action => action.id === input.actionId)) throw new Error('MEMBER_ASSESSMENT_ACTION_NOT_AVAILABLE');
     return this.store.adoptMemberAssessmentAction(input);
   }
 
@@ -1213,18 +1320,36 @@ export class PersonalWorkspaceService {
     this.store.close();
   }
 
-  ensurePrimaryMember(input: { displayName: string; relation: string }): string {
+  ensurePrimaryMember(input: { displayName: string; relation: string; genderContext?: PersonGenderContext | null }): string {
     const existing = this.store.listPersons().find((person) => person.archivedAt === null);
     if (existing) return existing.id;
-    return this.store.createPerson(input).id;
+    return this.store.createPerson({
+      displayName: input.displayName,
+      relation: input.relation,
+      ...(input.genderContext !== undefined ? { genderContext: input.genderContext } : {})
+    }).id;
   }
 
   createMember(input: CreatePersonInput): string {
-    return this.store.createPerson(input).id;
+    return this.store.createPerson({
+      displayName: input.displayName,
+      relation: input.relation,
+      birthYear: input.birthYear,
+      ...(input.genderContext !== undefined ? { genderContext: input.genderContext } : {}),
+      ...(input.reportedNameAliases !== undefined ? { reportedNameAliases: input.reportedNameAliases } : {})
+    }).id;
   }
 
   updateMemberDisplay(input: UpdatePersonDisplayInput) {
-    return this.store.updatePersonDisplay(input);
+    return this.store.updatePersonDisplay({
+      personId: input.personId,
+      displayName: input.displayName,
+      relation: input.relation,
+      birthYear: input.birthYear,
+      expectedDisplayRevision: input.expectedDisplayRevision,
+      ...(input.genderContext !== undefined ? { genderContext: input.genderContext } : {}),
+      ...(input.reportedNameAliases !== undefined ? { reportedNameAliases: input.reportedNameAliases } : {})
+    });
   }
 
   listArchivedMembers() {
@@ -1287,6 +1412,36 @@ export class PersonalWorkspaceService {
 
   createManualNote(input: CreateManualNoteInput) {
     return this.store.createManualNote(input);
+  }
+
+  updateManualNote(input: UpdateManualNoteInput): ManualNote {
+    const storeWithUpdate = this.store as WorkspaceStore & {
+      updateManualNote?: (payload: UpdateManualNoteInput) => ManualNote;
+    };
+    if (typeof storeWithUpdate.updateManualNote !== 'function') {
+      throw new Error('MANUAL_NOTE_UPDATE_UNAVAILABLE');
+    }
+    return storeWithUpdate.updateManualNote(input);
+  }
+
+  deleteManualNote(input: DeleteManualNoteInput): DeleteManualNoteReceipt {
+    const storeWithDelete = this.store as WorkspaceStore & {
+      deleteManualNote?: (payload: DeleteManualNoteInput) => DeleteManualNoteReceipt;
+    };
+    if (typeof storeWithDelete.deleteManualNote !== 'function') {
+      throw new Error('MANUAL_NOTE_DELETE_UNAVAILABLE');
+    }
+    return storeWithDelete.deleteManualNote(input);
+  }
+
+  deleteArchivedPerson(input: DeleteArchivedPersonInput): DeleteArchivedPersonReceipt {
+    const storeWithDelete = this.store as WorkspaceStore & {
+      deleteArchivedPerson?: (personIdOrInput: string | DeleteArchivedPersonInput) => DeleteArchivedPersonReceipt;
+    };
+    if (typeof storeWithDelete.deleteArchivedPerson !== 'function') {
+      throw new Error('ARCHIVED_PERSON_DELETE_UNAVAILABLE');
+    }
+    return storeWithDelete.deleteArchivedPerson(input);
   }
 
   acceptCorrectedFacts(input: { issueId: string; documentId: string; candidates: ObservationCandidate[] }) {
@@ -1384,7 +1539,7 @@ export class PersonalWorkspaceService {
     accountState: AccountState;
   }): InboxBindingSummary {
     const accountFingerprint = input.accountState.status === 'connected' && input.accountState.displayLabel
-      ? stableHash({ provider: 'codex-chatgpt', displayLabel: input.accountState.displayLabel })
+      ? healthAccountFingerprint(input.accountState)
       : null;
     return this.store.createInboxBinding({
       canonicalPath: input.canonicalPath,
@@ -1435,7 +1590,7 @@ export class PersonalWorkspaceService {
     const now = this.now();
     const schedule = this.getSchedule();
     const accountFingerprint = accountState.status === 'connected' && accountState.displayLabel
-      ? stableHash({ provider: 'codex-chatgpt', displayLabel: accountState.displayLabel })
+      ? healthAccountFingerprint(accountState)
       : null;
     const groups = this.store.listScheduledReadyGroups(null, now.toISOString());
     const slot = determineEligibleSlot({
@@ -1567,7 +1722,8 @@ export class PersonalWorkspaceService {
         if (!sourceDocumentId || activeDocumentIds.has(sourceDocumentId)) continue;
         // 已验证旧规则结果仍可只读，不因安装升级就隐式扩大发送范围。
         // 可选规则更新必须通过指定成员的独立综合确认入口发起。
-        if (this.getMemberAssessment(person.id)) continue;
+        const readable = this.getMemberAssessment(person.id);
+        if (readable?.factRevision === this.store.getFactRevision(person.id)) continue;
         byPerson.set(person.id, { documentIds: [sourceDocumentId], stage: 'analyze' });
       }
     }
@@ -1595,7 +1751,7 @@ export class PersonalWorkspaceService {
         documentIds: groups.flatMap((group) => group.documentIds),
         personIds: groups.map((group) => group.personId),
         historicalObservationIds: groups.flatMap((group) => this.store.listAcceptedObservations(group.personId).map((observation) => observation.id)),
-        accountFingerprint: stableHash({ provider: 'codex-chatgpt', displayLabel: options.accountState.displayLabel }),
+        accountFingerprint: healthAccountFingerprint(options.accountState),
         version: options.consentVersion,
         ...(supplementScopes.length ? { supplementScopes } : {})
       })
@@ -1628,7 +1784,7 @@ export class PersonalWorkspaceService {
     if (this.store.listActiveProcessingDocumentIds().has(documentId)) throw new Error('DOCUMENT_ALREADY_IN_PROCESSING');
     const consentId = this.store.createManualProcessingConsent({ documentIds: [documentId], personIds: [scope.personId],
       dateCorrectionDocumentId: documentId, historicalObservationIds: this.store.listAcceptedObservations(scope.personId).map((item) => item.id),
-      accountFingerprint: stableHash({ provider: 'codex-chatgpt', displayLabel: options.accountState.displayLabel }), version: options.consentVersion });
+      accountFingerprint: healthAccountFingerprint(options.accountState), version: options.consentVersion });
     try {
       const batch = this.store.createWaitingAuthBatch({ cutoff: this.now().toISOString(), initialStatus: 'queued', consentId,
         dateCorrectionDocumentId: documentId, groups: [{ personId: scope.personId, documentIds: [documentId], stage: 'extract',
@@ -1673,7 +1829,7 @@ export class PersonalWorkspaceService {
     const consentId = this.store.createManualProcessingConsent({
       assessmentOnly: true, documentIds, personIds: [personId],
       historicalObservationIds: observations.map((observation) => observation.id),
-      accountFingerprint: stableHash({ provider: 'codex-chatgpt', displayLabel: options.accountState.displayLabel }),
+      accountFingerprint: healthAccountFingerprint(options.accountState),
       version: options.consentVersion
     });
     try {
@@ -1765,7 +1921,7 @@ export class PersonalWorkspaceService {
     // 准备证据和备份是异步过程；最终授权检查与事务提交之间不再让出执行权。
     options.validateBeforeCommit?.();
     return this.store.rebuildProcessingResults({ backup, manifests,
-      accountFingerprint: stableHash({ provider: 'codex-chatgpt', displayLabel: options.accountState.displayLabel }),
+      accountFingerprint: healthAccountFingerprint(options.accountState),
       consentVersion: options.consentVersion, confirmedRebuildReportResults: true,
       ...(options.personIds ? { personIds: options.personIds } : {}),
       ...(options.clearPersonalData ? { clearPersonalData: true, confirmedClearPersonalData: true } : {}),
@@ -1787,7 +1943,7 @@ export class PersonalWorkspaceService {
     }
     const authorizationEpoch = this.store.getAutomaticUploadAuthorizationEpoch();
     const accountFingerprint = options.accountState.status === 'connected' && options.accountState.displayLabel
-      ? stableHash({ provider: 'codex-chatgpt', displayLabel: options.accountState.displayLabel }) : null;
+      ? healthAccountFingerprint(options.accountState) : null;
     const meta = promptMetaForStage('extract');
     const intentId = personId && files.length ? this.store.automaticUploadIntents.begin({ personId, accountFingerprint,
       authorizationEpoch, version: options.consentVersion, promptVersion: meta.promptVersion, rulesVersion: meta.rulesVersion,
@@ -1876,7 +2032,7 @@ export class PersonalWorkspaceService {
     return { receipt, documentIds };
   }
 
-  getSnapshot(accountState: AccountState | null = null): DashboardSnapshot {
+  getSnapshot(accountState: AccountState | null = null, dataRecipient = 'OpenAI/Codex'): DashboardSnapshot {
     const generatedAt = this.now();
     const schedule = this.getSchedule();
     const counts = this.store.listPersonDocumentCounts();
@@ -1923,11 +2079,17 @@ export class PersonalWorkspaceService {
       const systemAnalyses = this.store.listSystemAnalysisSnapshots(person.id, false);
       const proposals = this.store.listLifestyleProposals(person.id);
       const personActions = allActions.filter((action) => action.personId === person.id);
+      const extPerson = person as typeof person & {
+        genderContext?: PersonGenderContext | null;
+        reportedNameAliases?: string[];
+      };
       return {
         id: person.id,
         displayName: person.displayName,
         relation: person.relation ?? '家庭成员',
         birthYear: person.birthYear,
+        ...(extPerson.genderContext !== undefined ? { genderContext: extPerson.genderContext } : {}),
+        ...(extPerson.reportedNameAliases !== undefined ? { reportedNameAliases: extPerson.reportedNameAliases } : {}),
         avatarInitial: Array.from(person.displayName)[0] ?? '家',
         lastDocumentDate,
         documentCount,
@@ -1946,7 +2108,8 @@ export class PersonalWorkspaceService {
         derivedStatus: assessment?.status === 'current' ? 'current' as const : derived || v3HistoryPersonIds.has(person.id)
           ? 'stale' as const : 'unavailable' as const,
         assessmentRefreshStatus: stats.acceptedFactCount === 0 || assessment?.status === 'current'
-          ? 'none' as const : assessment ? 'optional_rules' as const : 'required' as const,
+          ? 'none' as const : assessment?.factRevision === this.store.getFactRevision(person.id)
+            ? 'optional_rules' as const : 'required' as const,
         assessmentSummary: familyNarrative?.summary ?? null,
         dataRevision: stableHash({
           factRevision: this.store.getFactRevision(person.id),
@@ -2040,6 +2203,9 @@ export class PersonalWorkspaceService {
           && issue.candidateOptions.length === 0 && issue.reasonCodes.length > 0
           && issue.reasonCodes.every((code) => ['direct_original_clinical_date_unverified', 'direct_original_clinical_date_binding_missing',
             'direct_original_metadata_field_unverified', 'direct_original_metadata_time_unverified'].includes(code.split(':')[0]!));
+        const referenceRangeOnly = issue.severity === 'warning' && differenceCount === 0
+          && issue.candidateOptions.length === 0 && issue.reasonCodes.length > 0
+          && issue.reasonCodes.every((code) => code === 'direct_original_reference_range_unverified');
         return {
           id: issue.id,
           personId: issue.personId,
@@ -2048,6 +2214,7 @@ export class PersonalWorkspaceService {
           severity: issue.severity,
           title: issue.kind === 'person_conflict'
             ? '确认报告姓名与成员归属'
+            : referenceRangeOnly ? '结果已保存，参考范围待核'
             : auxiliaryOnlyLimitation ? '结果已保存，部分日期或辅助信息待确认'
             : noAcceptedResults ? '已读完，尚无可纳入分析的检查结果'
             : partialPublishLimitation
@@ -2063,6 +2230,7 @@ export class PersonalWorkspaceService {
             : issue.kind === 'derived_safety' ? '这次健康解读暂不可用' : '请确认报告中未读清的内容',
           description: issue.kind === 'person_conflict'
             ? `应用把“${issue.reportedName ?? '未识别姓名'}”识别为受检者，当前准备归入已选成员。请对照原图：如果这是报告者、审核人等工作人员，可选择重新核对姓名。`
+            : referenceRangeOnly ? repairExplanation
             : auxiliaryOnlyLimitation
               ? `${repairExplanation}原始内容仍保留，不影响其他有独立依据的结果和建议；无需重复确认。`
             : noAcceptedResults
@@ -2245,10 +2413,12 @@ export class PersonalWorkspaceService {
           && (issue.kind === 'field_conflict' || issue.kind === 'coverage_gap') && issue.candidateDiffs.length === 0);
         const status = job.status === 'succeeded' && (noResultDocumentCount > 0 || hasHeldReports)
           ? 'completed_with_issues' as const : job.status;
+        const recipientMismatch = (job as typeof job & { recipientMismatch?: boolean }).recipientMismatch === true;
         const { documentIds: _documentIds, dispatchDeferred, ...summary } = job;
         return {
           ...summary,
           status,
+          ...(recipientMismatch ? { recipientMismatch: true } : {}),
           statusText: superseded ? '已有较新的处理任务，请使用上方任务继续'
             : unfinishedFailure ? `${job.status === 'failed' ? `${job.statusText}；` : ''}还有 ${unfinishedOwnedCount} 份资料未完成整理，可重试继续处理；已保存的检查结果仍可查看`
             : job.assessmentOutcome?.status === 'rejected'
@@ -2257,14 +2427,14 @@ export class PersonalWorkspaceService {
             : hasHeldReports ? '可靠检查结果已保存，部分项目未纳入；可按成员查看原因' : job.statusText,
           canCancel: !superseded && ['queued', 'running', 'waiting_auth', 'waiting_quota', 'waiting_user', 'retry_wait'].includes(job.status)
             && job.statusText !== '正在安全停止',
-          canRetry: !superseded && (['failed', 'completed_with_issues', 'waiting_quota'].includes(job.status) || dispatchDeferred === true
+          canRetry: !superseded && (['failed', 'completed_with_issues', 'waiting_quota'].includes(job.status) || dispatchDeferred === true || recipientMismatch
             || job.status === 'cancelled' && Boolean(job.recoveryConfirmation) && this.store.canRecoverStoppedAssessment(job.id))
         };
       }),
       reviews,
       actions: allActions.filter((action) => activePersonIds.has(action.personId)),
       notes: this.store.listManualNotes().filter((note) => activePersonIds.has(note.personId)),
-      privacyNotice: '资料已保存在本机个人工作区。只有在你连接 Codex 并明确授权范围后，必要内容才会发送给 OpenAI。',
+      privacyNotice: `资料已保存在本机个人工作区。只有在你连接 AI 服务并明确授权范围后，必要内容才会发送给 ${dataRecipient}。`,
       generatedAt: generatedAt.toISOString()
     });
   }

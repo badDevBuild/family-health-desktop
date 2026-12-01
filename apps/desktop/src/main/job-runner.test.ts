@@ -5,9 +5,9 @@ import { EventEmitter } from 'node:events';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AccountState, AssessmentRepairRequestV1, AssessmentRequestV3, ExtractionResult, MemberAssessmentCandidateV3, MemberEvidencePackageV3 } from '@contracts';
-import { stableHash } from '@core';
+import { healthAccountFingerprint, stableHash } from '@core';
 import type { CodexRuntimeManager } from './codex-runtime.js';
-import { EXTRACTION_AI_PREFERENCES, ProcessingJobRunner } from './job-runner.js';
+import { EXTRACTION_AI_PREFERENCES, ProcessingJobRunner, resolveExtractionAiPreferences } from './job-runner.js';
 import { LegacyTextFixtureWorkspaceService as PersonalWorkspaceService } from './legacy-text-source.fixture.js';
 import { DocumentExtractionPipeline } from './processing-pipeline.js';
 import { DirectOriginalExtractionPipeline } from './direct-original-extraction.js';
@@ -686,7 +686,7 @@ describe('ProcessingJobRunner 旧记录续跑兼容（显式旧提取替身）',
         const attempts = database.prepare('SELECT model,reasoning_effort,status,error_code,usage_json FROM job_attempts ORDER BY rowid')
           .all() as Array<{ model: string; reasoning_effort: string; status: string; error_code: string | null; usage_json: string }>;
         expect(attempts).toHaveLength(2);
-        expect(attempts[0]).toMatchObject({ model: 'gpt-6.1-sol', reasoning_effort: 'medium', error_code: code });
+        expect(attempts[0]).toMatchObject({ model: analysisPreferences.modelId, reasoning_effort: analysisPreferences.reasoningEffort, error_code: code });
         expect(attempts[1]).toMatchObject({ model: analysisPreferences.modelId, reasoning_effort: analysisPreferences.reasoningEffort,
           status: 'succeeded', error_code: null });
         expect(JSON.parse(attempts[1]!.usage_json).attemptedTurnRequests).toMatchObject({ P01: 0, P03: 0, P02: 1 });
@@ -1081,9 +1081,9 @@ describe('ProcessingJobRunner 旧记录续跑兼容（显式旧提取替身）',
     });
 
   it.each([
-    { code: 'CODEX_REQUEST_LIMITED_UNKNOWN', quota: 'available', expected: 'failed', text: '原因尚未明确' },
+    { code: 'CODEX_REQUEST_LIMITED_UNKNOWN', quota: 'available', expected: 'failed', text: '暂时限制了本次请求' },
     { code: 'CODEX_REQUEST_LIMITED_UNKNOWN', quota: 'exhausted', expected: 'waiting_quota', text: '等待额度恢复' },
-    { code: 'CODEX_REQUEST_LIMITED_UNKNOWN', quota: 'unknown', expected: 'failed', text: '原因尚未明确' },
+    { code: 'CODEX_REQUEST_LIMITED_UNKNOWN', quota: 'unknown', expected: 'failed', text: '暂时限制了本次请求' },
     { code: 'CODEX_QUOTA_EXHAUSTED', quota: 'available', expected: 'waiting_quota', text: '服务已返回用量上限' },
     { code: 'CODEX_RATE_LIMITED', quota: 'available', expected: 'retry_wait', text: '稍后自动重试' },
     { code: 'CODEX_RATE_LIMITED', quota: 'low', expected: 'retry_wait', text: '稍后自动重试' },
@@ -1159,7 +1159,7 @@ describe('ProcessingJobRunner 旧记录续跑兼容（显式旧提取替身）',
       expect(refreshAccount).toHaveBeenCalledTimes(1);
       expect(analysis).toHaveBeenCalledTimes(1);
       expect(service.store.listStoredJobs()[0]).toMatchObject({ status: 'failed', completedUnits: 1 });
-      expect(service.store.listStoredJobs()[0]!.statusText).toContain(code === 'CODEX_REQUEST_LIMITED_UNKNOWN' ? '原因尚未明确' : '限流');
+      expect(service.store.listStoredJobs()[0]!.statusText).toContain(code === 'CODEX_REQUEST_LIMITED_UNKNOWN' ? '暂时限制了本次请求' : '限流');
       expect(service.store.listAcceptedObservations(personId)).toHaveLength(1);
     } finally { service.close(); }
   });
@@ -1409,6 +1409,79 @@ describe('ProcessingJobRunner 旧记录续跑兼容（显式旧提取替身）',
     } finally { service.close(); }
   });
 
+  it('网关排队超时后逐份自动续读，直到本批待处理报告都已完成', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'family-health-runner-sequential-busy-recovery-'));
+    roots.push(root);
+    let now = new Date('2026-09-18T00:00:00Z').getTime();
+    const service = new PersonalWorkspaceService(root, '合成网关恢复工作区', () => new Date(now));
+    try {
+      const personId = service.ensurePrimaryMember({ displayName: '合成成员', relation: '本人' });
+      await service.importFiles([1, 2, 3].map(index => ({
+        path: `/tmp/合成网关恢复-${index}.txt`, bytes: Buffer.from(`2026-09-17 LDL-C ${4 + index} mmol/L`)
+      })), personId);
+      service.processNow({ accountState: connectedState, consentVersion: 1 });
+      const job = service.store.listStoredJobs()[0]!;
+      let busy = true, active = 0, peak = 0;
+      const resumed: string[] = [];
+      vi.spyOn(DocumentExtractionPipeline.prototype, 'process').mockImplementation(async documentId => {
+        if (busy) throw new CodexTurnFailure({ code: 'CODEX_MODEL_BUSY', httpStatus: 503, serviceCode: 'gateway_queue_timeout' });
+        resumed.push(documentId);
+        active++;
+        peak = Math.max(peak, active);
+        await Promise.resolve();
+        active--;
+        return { status: 'published', documentId, candidateCount: 0, revision: 0, threadId: 'synthetic', turnId: documentId };
+      });
+      const runtime = { getState: () => connectedState, enterRequestRecovery: vi.fn() } as unknown as CodexRuntimeManager;
+      const runner = new ProcessingJobRunner(runtime, undefined, { reportReads: 2 });
+      await runner.runAvailableJobs(service.store);
+      expect(service.store.listStoredJobs()[0]?.status).toBe('retry_wait');
+
+      busy = false;
+      now += 30_000;
+      await runner.runAvailableJobs(service.store);
+      expect(peak).toBe(1);
+      expect(resumed).toEqual(job.documentIds);
+      expect(service.store.listStoredJobs()[0]).toMatchObject({ status: 'succeeded', completedUnits: 3 });
+    } finally { service.close(); }
+  });
+
+  it.each(['server_overloaded', 'connection_unknown', 'native_provider'] as const)(
+    '并行报告的未确认发送 %s 不由另一个报告的排队拒绝触发自动重送', async variant => {
+      const root = mkdtempSync(join(tmpdir(), 'family-health-runner-queue-mixed-failure-'));
+      roots.push(root);
+      let now = Date.parse('2026-09-18T00:00:00Z');
+      const service = new PersonalWorkspaceService(root, '合成同时繁忙工作区', () => new Date(now));
+      try {
+        const personId = service.ensurePrimaryMember({ displayName: '合成成员', relation: '本人' });
+        await service.importFiles([1, 2].map(index => ({ path: `/tmp/合成同时繁忙-${index}.txt`,
+          bytes: Buffer.from(`LDL-C ${4 + index} mmol/L`) })), personId);
+        service.processNow({ accountState: connectedState, consentVersion: 1 });
+        const job = service.store.listStoredJobs()[0]!;
+        let release!: () => void;
+        const barrier = new Promise<void>(resolve => { release = resolve; });
+        const gatewayError = new CodexTurnFailure({ code: 'CODEX_MODEL_BUSY', httpStatus: 503, serviceCode: 'gateway_queue_timeout' });
+        const parallelError = variant === 'connection_unknown' ? new Error('CODEX_CONNECTION_FAILED')
+          : variant === 'server_overloaded' ? new CodexTurnFailure({ code: 'CODEX_MODEL_BUSY', httpStatus: 503,
+            serviceCode: 'server_overloaded' }) : gatewayError;
+        const extract = vi.spyOn(DocumentExtractionPipeline.prototype, 'process').mockImplementation(async id => {
+          if (id === job.documentIds[0]) { await barrier; throw gatewayError; }
+          release();
+          throw parallelError;
+        });
+        const runtime = { getState: () => connectedState } as unknown as CodexRuntimeManager;
+        const runner = new ProcessingJobRunner(runtime, () => ({ connectionMode: 'direct_api',
+          apiProvider: variant === 'native_provider' ? 'openai' : 'openai_compatible', modelId: 'synthetic-model',
+          reasoningEffort: 'medium' }), { reportReads: 2 });
+        await runner.runAvailableJobs(service.store);
+        expect(service.store.listStoredJobs()[0]?.status).toBe('failed');
+        expect(service.store.hasDueModelBusyRetry()).toBe(false);
+        now += 1_000_000;
+        await runner.runAvailableJobs(service.store);
+        expect(extract).toHaveBeenCalledTimes(2);
+      } finally { service.close(); }
+    });
+
   it.each(derivedRetryStages)('旧 %s 重试只补未提交资料，已提交且有提示的资料不重提取', async (stage) => {
     const root = mkdtempSync(join(tmpdir(), 'family-health-runner-legacy-retry-'));
     roots.push(root);
@@ -1437,7 +1510,7 @@ describe('ProcessingJobRunner 旧记录续跑兼容（显式旧提取替身）',
           const source = parsePromptValue<{ documentId: string }>(input.prompt, 'SOURCE_PACKAGE');
           turns.push('P01:' + source.documentId);
           expect(source.documentId).toBe(pendingId);
-          expect(input.aiPreferences).toEqual(EXTRACTION_AI_PREFERENCES);
+          expect(input.aiPreferences).toEqual({ modelId: 'gpt-6-sol', reasoningEffort: 'high' });
           expect(service.store.listStoredJobs()[0]).toMatchObject({ stage: 'extract', completedUnits: 1 });
           return { threadId: 'extract-retry', turnId: 'extract-retry', output: extractionForDocument(service, source.documentId) };
         }
@@ -1978,5 +2051,112 @@ describe('ProcessingJobRunner 旧记录续跑兼容（显式旧提取替身）',
     expect(service.store.listAcceptedObservations(personId)).toEqual([]);
     expect(service.store.getDocumentAiTransmissionStatus(documentId)).toBe('unknown');
     service.close();
+  });
+
+  it('取消硬锁 gpt-6.1-sol：提取阶段尊重用户所选模型或独立 extractionModel', () => {
+    expect(EXTRACTION_AI_PREFERENCES).toEqual({ modelId: 'gpt-6.1-sol', reasoningEffort: 'medium' });
+    expect(resolveExtractionAiPreferences({ modelId: 'gpt-4.1', reasoningEffort: 'high' })).toEqual({
+      modelId: 'gpt-4.1',
+      reasoningEffort: 'high'
+    });
+    expect(resolveExtractionAiPreferences({ connectionMode: 'direct_api', modelId: 'main-model',
+      reasoningEffort: 'high', apiContextWindowTokens: 128_000 }).apiContextWindowTokens).toBe(128_000);
+    expect(
+      resolveExtractionAiPreferences({
+        connectionMode: 'direct_api',
+        apiProvider: 'openai_compatible',
+        apiBaseUrl: 'https://api.siliconflow.cn/v1',
+        modelId: 'Qwen/Qwen2.5-VL-72B-Instruct',
+        extractionModel: 'Qwen/Qwen2.5-VL-32B-Instruct',
+        apiContextWindowTokens: 128_000,
+        reasoningEffort: 'high',
+        webSearchEnabled: true
+      })
+    ).toEqual({
+      connectionMode: 'direct_api',
+      apiProvider: 'openai_compatible',
+      apiBaseUrl: 'https://api.siliconflow.cn/v1',
+      modelId: 'Qwen/Qwen2.5-VL-32B-Instruct',
+      extractionModel: 'Qwen/Qwen2.5-VL-32B-Instruct',
+      reasoningEffort: 'high',
+      webSearchEnabled: false
+    });
+  });
+
+  it('切换 AI 服务导致 CONSENT_RECIPIENT_MISMATCH 停在 waiting_user 后，支持重授权新接收方并续跑完成', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'family-health-recipient-recover-'));
+    roots.push(root);
+    const service = new PersonalWorkspaceService(root, '接收方重授权续跑工作区', () => new Date('2026-10-15T00:00:00Z'));
+    try {
+      const personId = service.ensurePrimaryMember({ displayName: '合成成员', relation: '本人' });
+      await service.importFiles(
+        [{ path: '/tmp/合成重授权报告.txt', bytes: Buffer.from('2026-09-17 LDL-C 3.5 mmol/L') }],
+        personId
+      );
+      const apiAccount: AccountState = {
+        provider: 'direct_api' as AccountState['provider'],
+        status: 'connected',
+        displayLabel: 'API (api.siliconflow.cn) · 已配置密钥',
+        quota: { status: 'unknown', primaryUsedPercent: null, secondaryUsedPercent: null, resetsAt: null },
+        runtimeVersion: 'https-direct',
+        lastCheckedAt: '2026-10-15T00:00:00Z'
+      };
+      // 初始授权接收方是默认 OpenAI/Codex
+      service.processNow({ accountState: apiAccount, consentVersion: 1 });
+
+      const directPrefs = {
+        connectionMode: 'direct_api' as const,
+        apiProvider: 'openai_compatible' as const,
+        apiPresetId: 'siliconflow',
+        apiBaseUrl: 'https://api.siliconflow.cn/v1',
+        modelId: 'Qwen/Qwen2.5-VL-72B-Instruct',
+        reasoningEffort: 'high' as const
+      };
+      const runtime = {
+        getState: () => apiAccount,
+        runStructuredTurn: async (input: { prompt: string }) => {
+          if (input.prompt.includes('SOURCE_PACKAGE=')) {
+            const source = parsePromptValue<{ documentId: string }>(input.prompt, 'SOURCE_PACKAGE');
+            return {
+              threadId: 'sf-extract',
+              turnId: 'sf-turn-1',
+              output: extractionForDocument(service, source.documentId)
+            };
+          }
+          const request = parsePromptValue<AssessmentRequestV3>(
+            input.prompt,
+            'ASSESSMENT_REQUEST',
+            'MEMBER_EVIDENCE_PACKAGE'
+          );
+          const evidence = parsePromptValue<MemberEvidencePackageV3>(input.prompt, 'MEMBER_EVIDENCE_PACKAGE');
+          return {
+            threadId: 'sf-assess',
+            turnId: 'sf-turn-2',
+            output: assessmentFor(request, evidence)
+          };
+        }
+      } as unknown as CodexRuntimeManager;
+
+      const runner = new ProcessingJobRunner(runtime, () => directPrefs);
+      await runner.runAvailableJobs(service.store);
+
+      // 第一次因接收方不匹配停在 waiting_user
+      const stuckJob = service.store.listStoredJobs()[0]!;
+      expect(stuckJob.status).toBe('waiting_user');
+
+      // 用户确认新接收方 'API (api.siliconflow.cn)' 后通过 retryFailedJob 重授权续跑
+      const accountFp = healthAccountFingerprint(apiAccount);
+      service.store.retryFailedJob(stuckJob.id, undefined, accountFp, {
+        confirmedDataRecipient: 'API (api.siliconflow.cn)',
+        accountFingerprint: accountFp,
+        consentVersion: 1
+      });
+      await runner.runAvailableJobs(service.store);
+
+      expect(service.store.listStoredJobs()[0]).toMatchObject({ status: 'succeeded', stage: 'publish' });
+      expect(service.store.listAcceptedObservations(personId)).toHaveLength(1);
+    } finally {
+      service.close();
+    }
   });
 });

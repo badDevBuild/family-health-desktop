@@ -13,6 +13,7 @@ const resourcesRoot = isWindows ? join(appRoot, 'resources') : join(appRoot, 'Co
 const forbiddenNames = [
   /(^|\/)health\.db(?:-|$)/i,
   /\.(?:sqlite|sqlite3|fhbackup)$/i,
+  /(^|\/)runtime\/vision(?:\/|$)/i,
   /runtime-startup\.json$/i,
   /(^|\/)(?:sessions?|logs?|user-data|codex-home)(\/|$)/i,
   /(?:access|refresh|id)[_-]?token/i,

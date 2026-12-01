@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { lstatSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createCanvas } from '@napi-rs/canvas';
 import { fileTypeFromBuffer } from 'file-type';
@@ -9,18 +9,171 @@ import JSZip from 'jszip';
 import mammoth from 'mammoth';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import type { SourceManifest, SourceSpan } from '@contracts';
+import { attachNativeGlyphCoverage, buildPdfTextLayout, readCompletePdfPageTextOperators,
+  type PdfPageGridRule, type PdfTextLayout } from './pdf-text-layout.js';
+import { directOriginalPdfRenderOptions, proveRenderedPdfTextCells, type PdfRenderPixels } from './pdf-visible-text.js';
 
 export * from './legacy-doc-converter.js';
-export * from './local-visual-evidence.js';
+export { selectLocalVisualRegion, type LocalVisualReceipt } from './local-visual-evidence.js';
 export * from './direct-original-source.js';
+export * from './builtin-office-renderer.js';
+export type { PdfTextLayout, PdfTextCell, PdfTextRow } from './pdf-text-layout.js';
+export { nativeReviewGlyphsCover } from './pdf-text-layout.js';
+export type { PdfRenderPixels } from './pdf-visible-text.js';
 
 const require = createRequire(import.meta.url);
+
+export function resolvePdfJsAssetPaths(resourcesPathOverride?: string): {
+  cMapUrl: string;
+  standardFontDataUrl: string;
+} {
+  const toTrailingSlashUrl = (dirPath: string): string => `${dirPath.replaceAll('\\', '/')}/`;
+  const resolvedPkgRoot = dirname(require.resolve('pdfjs-dist/package.json'));
+  const unpackedCandidate = resolvedPkgRoot.includes('app.asar') && !resolvedPkgRoot.includes('app.asar.unpacked')
+    ? resolvedPkgRoot.replace('app.asar', 'app.asar.unpacked')
+    : null;
+  const resourcesRoot = resourcesPathOverride ?? (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const cMapCandidates = [
+    ...(resourcesRoot
+      ? [
+          join(resourcesRoot, 'pdfjs-cmaps'),
+          join(resourcesRoot, 'app.asar.unpacked', 'node_modules', 'pdfjs-dist', 'cmaps'),
+          join(resourcesRoot, 'pdfjs-dist', 'cmaps'),
+          join(resourcesRoot, 'node_modules', 'pdfjs-dist', 'cmaps')
+        ]
+      : []),
+    ...(unpackedCandidate ? [join(unpackedCandidate, 'cmaps')] : []),
+    join(resolvedPkgRoot, 'cmaps')
+  ];
+  const standardFontCandidates = [
+    ...(resourcesRoot
+      ? [
+          join(resourcesRoot, 'pdfjs-standard-fonts'),
+          join(resourcesRoot, 'app.asar.unpacked', 'node_modules', 'pdfjs-dist', 'standard_fonts'),
+          join(resourcesRoot, 'pdfjs-dist', 'standard_fonts'),
+          join(resourcesRoot, 'node_modules', 'pdfjs-dist', 'standard_fonts')
+        ]
+      : []),
+    ...(unpackedCandidate ? [join(unpackedCandidate, 'standard_fonts')] : []),
+    join(resolvedPkgRoot, 'standard_fonts')
+  ];
+  const hitCMap = cMapCandidates.find((candidate) => existsSync(candidate)) ?? join(resolvedPkgRoot, 'cmaps');
+  const hitStandardFont = standardFontCandidates.find((candidate) => existsSync(candidate)) ?? join(resolvedPkgRoot, 'standard_fonts');
+  return {
+    cMapUrl: toTrailingSlashUrl(hitCMap),
+    standardFontDataUrl: toTrailingSlashUrl(hitStandardFont)
+  };
+}
+
 // pdf.js 要求资源根路径以正斜杠结尾；Node 的本地文件读取在 Windows
 // 同样接受正斜杠路径，因此这里保留文件系统路径而不是转换成 file:// URL。
-const pdfStandardFontsPath = `${join(
-  dirname(require.resolve('pdfjs-dist/package.json')),
-  'standard_fonts'
-).replaceAll('\\', '/')}/`;
+const defaultPdfAssetPaths = resolvePdfJsAssetPaths();
+const pdfCMapsPath = defaultPdfAssetPaths.cMapUrl;
+const pdfStandardFontsPath = defaultPdfAssetPaths.standardFontDataUrl;
+
+function isPdfPasswordException(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as { name?: unknown; message?: unknown; code?: unknown };
+  if (candidate.name === 'PasswordException') return true;
+  if (typeof candidate.message === 'string' && /password/i.test(candidate.message) && (candidate.code === 1 || candidate.code === 2)) {
+    return true;
+  }
+  return false;
+}
+
+export async function openPdfDocument(bytes: Uint8Array) {
+  const loadingTask = getDocument({
+    data: Uint8Array.from(bytes),
+    useSystemFonts: false,
+    cMapUrl: pdfCMapsPath,
+    cMapPacked: true,
+    standardFontDataUrl: pdfStandardFontsPath
+  });
+  try {
+    const pdf = await loadingTask.promise;
+    return { pdf, loadingTask };
+  } catch (error) {
+    await loadingTask.destroy().catch(() => {});
+    if (isPdfPasswordException(error)) {
+      throw new Error('PDF_PASSWORD_REQUIRED', { cause: error });
+    }
+    throw error;
+  }
+}
+
+export async function proveDirectOriginalPdfTextCells(bytes: Uint8Array, pageNumber: number,
+  layout: PdfTextLayout, printed: PdfRenderPixels) {
+  const { pdf, loadingTask } = await openPdfDocument(bytes);
+  try {
+    const page = await pdf.getPage(pageNumber);
+    const base = page.getViewport({ scale: 1 });
+    const { maxScale, maxPixels } = directOriginalPdfRenderOptions;
+    const scale = Math.min(maxScale, Math.sqrt(maxPixels / (base.width * base.height)));
+    return await proveRenderedPdfTextCells(page, page.getViewport({ scale }), layout, printed);
+  } finally {
+    await loadingTask.destroy();
+  }
+}
+
+export type PdfPageTextProof = {
+  originalSha256: string;
+  page: number;
+  text: string;
+  layout: PdfTextLayout;
+  pageWidth?: number;
+  ruledGrid?: readonly PdfPageGridRule[];
+};
+
+export async function proveDirectOriginalPdfPageText(bytes: Uint8Array, page: number): Promise<PdfPageTextProof | undefined> {
+  return (await proveDirectOriginalPdfPageTexts(bytes, [page])).get(page);
+}
+
+/** 在同一物理页穷尽可见文字后才提供用于否证的原件见证。扫描、混排及复杂绘图没有这种见证。 */
+export async function proveDirectOriginalPdfPageTexts(bytes: Uint8Array,
+  pageNumbers: readonly number[]): Promise<ReadonlyMap<number, PdfPageTextProof>> {
+  const proofs = new Map<number, PdfPageTextProof>();
+  if (!pageNumbers.length) return proofs;
+  const originalSha256 = createHash('sha256').update(bytes).digest('hex');
+  const { pdf, loadingTask } = await openPdfDocument(bytes);
+  try {
+    for (const number of new Set(pageNumbers)) {
+      if (!Number.isInteger(number) || number < 1 || number > pdf.numPages) continue;
+      const page = await pdf.getPage(number);
+      try {
+        if ((await page.getAnnotations({ intent: 'display' })).length) continue;
+        const base = page.getViewport({ scale: 1 });
+        const { items } = await page.getTextContent();
+        const words = items.filter(item => 'str' in item);
+        const text = words.map(word => word.str + (word.hasEOL ? '\n' : ' ')).join('').trim();
+        if (Buffer.byteLength(text, 'utf8') > INGESTION_LIMITS.maxSpanQuoteBytes) continue;
+        const layout = buildPdfTextLayout(words, base);
+        if (!layout) continue;
+        const ruledGrid = readCompletePdfPageTextOperators(await page.getOperatorList(), base, words, layout);
+        if (!ruledGrid) continue;
+        const { maxScale, maxPixels } = directOriginalPdfRenderOptions;
+        const viewport = page.getViewport({ scale: Math.min(maxScale, Math.sqrt(maxPixels / (base.width * base.height))) });
+        const width = Math.floor(viewport.width), height = Math.floor(viewport.height);
+        if (width < 1 || height < 1 || width * height > maxPixels) continue;
+        const canvas = createCanvas(width, height);
+        const context = canvas.getContext('2d');
+        await page.render({ canvasContext: context, viewport, canvas } as never).promise;
+        const pixels = context.getImageData(0, 0, width, height);
+        const visible = await proveRenderedPdfTextCells(page, viewport, layout, pixels);
+        if (layout.rows.some(row => row.cells.some(cell => !visible.has(cell)))) continue;
+        layout.reviewTextCoverage = 'native_glyphs';
+        proofs.set(number, { originalSha256, page: number, text, layout, pageWidth: base.width,
+          ...(ruledGrid.some(rule => rule.visible) ? { ruledGrid } : {}) });
+      } catch {
+        // 渲染失败、字体或图层无法证明时沿用原图复核。
+      } finally {
+        page.cleanup();
+      }
+    }
+    return proofs;
+  } finally {
+    await loadingTask.destroy();
+  }
+}
 
 export const INGESTION_LIMITS = {
   maxFileBytes: 100 * 1024 * 1024,
@@ -30,6 +183,7 @@ export const INGESTION_LIMITS = {
   maxHeicImages: 20,
   maxHeicTotalPixels: 160_000_000,
   maxImagePixels: 80_000_000,
+  maxTallImagePixels: 240_000_000,
   maxDocxEntries: 2_000,
   maxDocxUncompressedBytes: 256 * 1024 * 1024,
   maxDocxImages: 50,
@@ -59,6 +213,8 @@ export interface RenderedPdfPage {
   path: string;
   width: number;
   height: number;
+  nativeText?: string;
+  textLayout?: PdfTextLayout;
 }
 
 export interface RenderedHeicImage {
@@ -127,7 +283,7 @@ export interface DetectedInput {
 }
 
 const extensionKinds: Record<string, SupportedKind | 'unsupported'> = {
-  '.pdf': 'pdf', '.jpg': 'jpeg', '.jpeg': 'jpeg', '.png': 'png',
+  '.pdf': 'pdf', '.jpg': 'jpeg', '.jpeg': 'jpeg', '.png': 'png', '.webp': 'png',
   '.heic': 'heic', '.heif': 'heic', '.docx': 'docx', '.doc': 'doc', '.txt': 'txt',
   '.docm': 'unsupported', '.dcm': 'unsupported', '.html': 'unsupported', '.htm': 'unsupported'
 };
@@ -136,11 +292,18 @@ const detectedKindByMime: Record<string, SupportedKind | undefined> = {
   'application/pdf': 'pdf',
   'image/jpeg': 'jpeg',
   'image/png': 'png',
+  'image/webp': 'png',
   'image/heic': 'heic',
   'image/heif': 'heic',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
   'application/msword': 'doc'
 };
+
+function isCompatibleRasterImageKind(expected: SupportedKind, detected: SupportedKind, detectedMime?: string): boolean {
+  const isExpectedRaster = expected === 'jpeg' || expected === 'png';
+  const isDetectedRaster = detected === 'jpeg' || detected === 'png' || detectedMime === 'image/webp';
+  return isExpectedRaster && isDetectedRaster;
+}
 
 export async function detectInput(displayName: string, bytes: Uint8Array): Promise<DetectedInput> {
   if (bytes.byteLength === 0) throw new Error('FILE_EMPTY');
@@ -153,13 +316,30 @@ export async function detectInput(displayName: string, bytes: Uint8Array): Promi
   let detectedKind = detected ? detectedKindByMime[detected.mime] : undefined;
   if (!detectedKind && expectedKind === 'txt' && looksLikeText(bytes)) detectedKind = 'txt';
   if (!detectedKind && expectedKind === 'doc' && hasCompoundFileBinarySignature(bytes)) detectedKind = 'doc';
+  if (!detectedKind && (expectedKind === 'jpeg' || expectedKind === 'png')) {
+    if (hasPngSignature(bytes)) detectedKind = 'png';
+    else if (hasJpegSignature(bytes)) detectedKind = 'jpeg';
+    else if (hasWebpSignature(bytes)) detectedKind = 'png';
+  }
   if (!detectedKind) throw new Error('FILE_TYPE_UNKNOWN');
-  if (detectedKind !== expectedKind) throw new Error('FILE_TYPE_MISMATCH');
+  if (detectedKind !== expectedKind && !isCompatibleRasterImageKind(expectedKind, detectedKind, detected?.mime)) {
+    throw new Error('FILE_TYPE_MISMATCH');
+  }
   if (detectedKind === 'jpeg' || detectedKind === 'png') assertImagePixelLimit(detectedKind, bytes);
+
+  const resolvedMediaType = detectedKind === 'doc'
+    ? 'application/msword'
+    : detected?.mime ?? (hasWebpSignature(bytes)
+      ? 'image/webp'
+      : detectedKind === 'png'
+        ? 'image/png'
+        : detectedKind === 'jpeg'
+          ? 'image/jpeg'
+          : 'text/plain');
 
   return {
     kind: detectedKind,
-    mediaType: detectedKind === 'doc' ? 'application/msword' : detected?.mime ?? 'text/plain',
+    mediaType: resolvedMediaType,
     extension,
     bytes,
     sha256: createHash('sha256').update(bytes).digest('hex')
@@ -243,9 +423,67 @@ export async function renderHeicImagesToPngs(input: {
   return rendered;
 }
 
+export function hasPngSignature(bytes: Uint8Array): boolean {
+  const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  return bytes.byteLength >= sig.length && sig.every((byte, idx) => bytes[idx] === byte);
+}
+
+export function hasJpegSignature(bytes: Uint8Array): boolean {
+  return bytes.byteLength >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+}
+
+export function hasWebpSignature(bytes: Uint8Array): boolean {
+  return bytes.byteLength >= 12
+    && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
+}
+
+function readWebpDimensions(bytes: Uint8Array): { width: number; height: number } {
+  if (!hasWebpSignature(bytes)) throw new Error('IMAGE_DIMENSIONS_UNAVAILABLE');
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 12;
+  while (offset + 8 <= bytes.byteLength) {
+    const fourCC = String.fromCharCode(bytes[offset]!, bytes[offset + 1]!, bytes[offset + 2]!, bytes[offset + 3]!);
+    const chunkSize = view.getUint32(offset + 4, true);
+    const payloadOffset = offset + 8;
+    if (payloadOffset + chunkSize > bytes.byteLength) break;
+    if (fourCC === 'VP8X' && chunkSize >= 10) {
+      const width = 1 + (bytes[payloadOffset + 4]! | (bytes[payloadOffset + 5]! << 8) | (bytes[payloadOffset + 6]! << 16));
+      const height = 1 + (bytes[payloadOffset + 7]! | (bytes[payloadOffset + 8]! << 8) | (bytes[payloadOffset + 9]! << 16));
+      if (width > 0 && height > 0) return { width, height };
+    } else if (fourCC === 'VP8L' && chunkSize >= 5 && bytes[payloadOffset] === 0x2f) {
+      const b1 = bytes[payloadOffset + 1]!;
+      const b2 = bytes[payloadOffset + 2]!;
+      const b3 = bytes[payloadOffset + 3]!;
+      const b4 = bytes[payloadOffset + 4]!;
+      const width = 1 + (b1 | ((b2 & 0x3f) << 8));
+      const height = 1 + (((b2 & 0xc0) >> 6) | (b3 << 2) | ((b4 & 0x0f) << 10));
+      if (width > 0 && height > 0) return { width, height };
+    } else if (fourCC === 'VP8 ' && chunkSize >= 10
+      && (bytes[payloadOffset]! & 1) === 0
+      && bytes[payloadOffset + 3] === 0x9d && bytes[payloadOffset + 4] === 0x01 && bytes[payloadOffset + 5] === 0x2a) {
+      const width = (bytes[payloadOffset + 6]! | (bytes[payloadOffset + 7]! << 8)) & 0x3fff;
+      const height = (bytes[payloadOffset + 8]! | (bytes[payloadOffset + 9]! << 8)) & 0x3fff;
+      if (width > 0 && height > 0) return { width, height };
+    }
+    offset = payloadOffset + chunkSize + (chunkSize % 2);
+  }
+  throw new Error('IMAGE_DIMENSIONS_UNAVAILABLE');
+}
+
+export function isTallScrollImageDimensions(dimensions: { width: number; height: number }): boolean {
+  return dimensions.width > 0
+    && dimensions.width <= 4_500
+    && dimensions.height > 2_800
+    && dimensions.height / dimensions.width > 2.4;
+}
+
 export function readRasterDimensions(kind: 'jpeg' | 'png', bytes: Uint8Array): { width: number; height: number } {
-  if (kind === 'png') {
-    if (bytes.byteLength < 24) throw new Error('IMAGE_DIMENSIONS_UNAVAILABLE');
+  if (hasWebpSignature(bytes)) return readWebpDimensions(bytes);
+  const actualKind: 'jpeg' | 'png' = hasPngSignature(bytes) ? 'png' : hasJpegSignature(bytes) ? 'jpeg' : kind;
+
+  if (actualKind === 'png') {
+    if (bytes.byteLength < 24 || !hasPngSignature(bytes)) throw new Error('IMAGE_DIMENSIONS_UNAVAILABLE');
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const width = view.getUint32(16, false);
     const height = view.getUint32(20, false);
@@ -280,7 +518,10 @@ export function readRasterDimensions(kind: 'jpeg' | 'png', bytes: Uint8Array): {
 
 export function assertImagePixelLimit(kind: 'jpeg' | 'png', bytes: Uint8Array): { width: number; height: number } {
   const dimensions = readRasterDimensions(kind, bytes);
-  if (dimensions.width * dimensions.height > INGESTION_LIMITS.maxImagePixels) {
+  const pixelBudget = isTallScrollImageDimensions(dimensions)
+    ? INGESTION_LIMITS.maxTallImagePixels
+    : INGESTION_LIMITS.maxImagePixels;
+  if (dimensions.width * dimensions.height > pixelBudget) {
     throw new Error('IMAGE_PIXEL_LIMIT_EXCEEDED');
   }
   return dimensions;
@@ -305,6 +546,14 @@ export function isStableFile(before: { size: number; mtimeMs: number }, after: {
   return elapsedMs >= INGESTION_LIMITS.stableForMs && before.size === after.size && before.mtimeMs === after.mtimeMs;
 }
 
+function isReadableDecodedText(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 0 || (code < 9 && code !== 0) || (code > 13 && code < 32)) return false;
+  }
+  return true;
+}
+
 export function decodeText(bytes: Uint8Array, encodingHint?: string): { text: string; encoding: string; warning: string | null } {
   if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
     return { text: iconv.decode(Buffer.from(bytes.slice(3)), 'utf8'), encoding: 'utf8-bom', warning: null };
@@ -316,9 +565,16 @@ export function decodeText(bytes: Uint8Array, encodingHint?: string): { text: st
     if (!iconv.encodingExists(encodingHint)) throw new Error('TEXT_ENCODING_UNSUPPORTED');
     return { text: iconv.decode(Buffer.from(bytes), encodingHint), encoding: encodingHint, warning: 'encoding_selected_by_user' };
   }
-  const utf8 = iconv.decode(Buffer.from(bytes), 'utf8');
-  if (utf8.includes('\uFFFD')) throw new Error('TEXT_ENCODING_CONFIRMATION_REQUIRED');
-  return { text: utf8, encoding: 'utf8', warning: null };
+  const buffer = Buffer.from(bytes);
+  const utf8 = iconv.decode(buffer, 'utf8');
+  if (!utf8.includes('\uFFFD')) {
+    return { text: utf8, encoding: 'utf8', warning: null };
+  }
+  const gb18030 = iconv.decode(buffer, 'gb18030');
+  if (!gb18030.includes('\uFFFD') && isReadableDecodedText(gb18030) && iconv.encode(gb18030, 'gb18030').equals(buffer)) {
+    return { text: gb18030, encoding: 'gb18030', warning: 'encoding_auto_detected_gb18030' };
+  }
+  throw new Error('TEXT_ENCODING_CONFIRMATION_REQUIRED');
 }
 
 export function buildTextManifest(input: {
@@ -493,12 +749,7 @@ export async function buildPdfManifest(input: {
   bytes: Uint8Array;
   createdAt: string;
 }): Promise<SourceManifest> {
-  const loadingTask = getDocument({
-    data: Uint8Array.from(input.bytes),
-    useSystemFonts: false,
-    standardFontDataUrl: pdfStandardFontsPath
-  });
-  const pdf = await loadingTask.promise;
+  const { pdf, loadingTask } = await openPdfDocument(input.bytes);
   if (pdf.numPages > INGESTION_LIMITS.maxPdfPages) {
     await loadingTask.destroy();
     throw new Error('PDF_PAGE_LIMIT_EXCEEDED');
@@ -553,17 +804,13 @@ export async function renderPdfPagesToPngs(input: {
   pageNumbers: number[];
   maxScale?: number;
   maxPixels?: number;
+  includeNativeText?: boolean;
 }): Promise<RenderedPdfPage[]> {
   const pageNumbers = [...new Set(input.pageNumbers)].sort((a, b) => a - b);
   if (pageNumbers.some((page) => !Number.isInteger(page) || page < 1)) throw new Error('PDF_PAGE_NUMBER_INVALID');
   if (pageNumbers.length === 0) return [];
   mkdirSync(input.outputDirectory, { recursive: true, mode: 0o700 });
-  const loadingTask = getDocument({
-    data: Uint8Array.from(input.bytes),
-    useSystemFonts: false,
-    standardFontDataUrl: pdfStandardFontsPath
-  });
-  const pdf = await loadingTask.promise;
+  const { pdf, loadingTask } = await openPdfDocument(input.bytes);
   const maxScale = input.maxScale ?? 2;
   const maxPixels = input.maxPixels ?? INGESTION_LIMITS.maxRenderedPdfPagePixels;
   const rendered: RenderedPdfPage[] = [];
@@ -585,7 +832,22 @@ export async function renderPdfPagesToPngs(input: {
       await page.render({ canvasContext: context, viewport, canvas } as never).promise;
       const path = join(input.outputDirectory, `page-${String(pageNumber).padStart(3, '0')}.png`);
       writeFileSync(path, canvas.toBuffer('image/png'), { mode: 0o600 });
-      rendered.push({ page: pageNumber, path, width, height });
+      let nativeText: string | undefined;
+      let textLayout: PdfTextLayout | undefined;
+      if (input.includeNativeText) {
+        try {
+          const { items } = await page.getTextContent();
+          const textItems = items.filter(item => 'str' in item);
+          const text = textItems.map(item => item.str + (item.hasEOL ? '\n' : ' ')).join('').trim();
+          // 原生文字仅为辅助阅读，空白、乱码或超出页面限制时继续使用完整原图。
+          if (text && !text.includes('\uFFFD') && Buffer.byteLength(text, 'utf8') <= INGESTION_LIMITS.maxSpanQuoteBytes) {
+            nativeText = text;
+            textLayout = buildPdfTextLayout(textItems, baseViewport);
+            if (textLayout) attachNativeGlyphCoverage(textLayout, await page.getOperatorList(), baseViewport);
+          }
+        } catch { /* 可用的原图仍可独立读取。 */ }
+      }
+      rendered.push({ page: pageNumber, path, width, height, ...(nativeText ? { nativeText } : {}), ...(textLayout ? { textLayout } : {}) });
       page.cleanup();
     }
   } finally {

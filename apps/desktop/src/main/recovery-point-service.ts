@@ -1,12 +1,13 @@
 import { copyFile, chmod, mkdir, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import type { WorkspaceStore } from '@storage';
+import { pruneOrphanVaultFiles, recoveryPointDatabasesReferenceSource, type WorkspaceStore } from '@storage';
 
 export interface RecoveryPointStatus {
   pointCount: number;
   totalBytes: number;
   latestAt: string | null;
+  prunedOrphanVaultFiles?: number;
 }
 
 function localDateKey(date: Date): string {
@@ -122,7 +123,12 @@ export async function ensureLocalRecoveryPoints(input: {
   await rotateByMtime(root, 'schema-upgrade', 3);
   await rotateByMtime(root, 'processing-rebuild', 3);
   await cleanupOrphanSidecars(root);
-  return getLocalRecoveryPointStatus(input.store.rootDirectory);
+  const gc = await pruneOrphanVaultFiles(input.store.rootDirectory, root);
+  const status = await getLocalRecoveryPointStatus(input.store.rootDirectory);
+  return {
+    ...status,
+    prunedOrphanVaultFiles: gc.removedCount
+  };
 }
 
 export async function getLocalRecoveryPointStatus(workspaceRoot: string): Promise<RecoveryPointStatus> {
@@ -141,17 +147,5 @@ export async function getLocalRecoveryPointStatus(workspaceRoot: string): Promis
 
 export async function recoveryPointsReferenceSourceHash(workspaceRoot: string, sourceHash: string): Promise<boolean> {
   const root = join(workspaceRoot, 'recovery-points');
-  const files = await readdir(root).catch(() => [] as string[]);
-  for (const name of files.filter((file) => /^(daily|weekly|schema-upgrade|processing-rebuild)-.+\.db$/.test(file))) {
-    const database = new Database(join(root, name), { readonly: true, fileMustExist: true });
-    try {
-      const hasSourceObjects = database.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'source_objects'`).get();
-      if (!hasSourceObjects) continue;
-      const row = database.prepare(`SELECT 1 FROM source_objects WHERE sha256 = ? LIMIT 1`).get(sourceHash);
-      if (row) return true;
-    } finally {
-      database.close();
-    }
-  }
-  return false;
+  return recoveryPointDatabasesReferenceSource(root, sourceHash);
 }

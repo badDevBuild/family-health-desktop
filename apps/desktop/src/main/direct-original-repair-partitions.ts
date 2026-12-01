@@ -1,4 +1,4 @@
-import { observationStructuredSlotEvidence, type DirectOriginalReadingResult, type DirectOriginalRepairTarget,
+import { observationStructuredSlotEvidence, type DirectOriginalReadingRepair, type DirectOriginalReadingResult, type DirectOriginalRepairTarget,
   type ObservationCandidate } from '@contracts';
 import type { DirectOriginalCandidateDiagnostic } from '@core';
 import type { DirectOriginalRepairComparisonContext } from './direct-original-comparison.js';
@@ -21,17 +21,75 @@ export interface DirectOriginalRepairPartition {
   context: DirectOriginalRepairReadOnlyContext;
 }
 
+/** 模型只接收待核条目。已对回原件的行仍在本地参与完整清单校验。 */
+export function projectNativeVerifiedRows(reading: DirectOriginalReadingResult, proven: readonly string[]) {
+  const verified = new Set(proven);
+  const frozen = new Map(reading.pageReadings.map(page => [page.sourceSpanId, (page.resultInventory ?? [])
+    .filter(row => !row.classification && row.candidateKeys.length > 0 && row.candidateKeys.every(key => verified.has(key)))]));
+  const projected: DirectOriginalReadingResult = { ...reading,
+    pageReadings: reading.pageReadings.map(page => page.resultInventory === undefined ? page : { ...page,
+      resultInventory: page.resultInventory.filter(row => !frozen.get(page.sourceSpanId)?.includes(row)) }),
+    extraction: { ...reading.extraction, candidates: reading.extraction.candidates.filter(candidate => !verified.has(candidate.localKey)) } };
+  const restore = (repair: DirectOriginalReadingRepair): DirectOriginalReadingRepair => ({ ...repair, results: repair.results.map(result => {
+    const replacement = result.replacement;
+    const rows = frozen.get(result.targetId);
+    if (replacement?.nodeType !== 'page' || !rows?.length) return result;
+    const { resultInventory, status } = replacement.value;
+    if (status === 'no_medical_content' || status === 'unreadable'
+      || resultInventory?.some(row => row.candidateKeys.some(key => verified.has(key))
+        || rows.some(fixed => fixed.sourceSpanId === row.sourceSpanId))) throw new Error('DIRECT_ORIGINAL_REPAIR_NATIVE_ROW_OUTSIDE_TARGET');
+    if (resultInventory === undefined) return result;
+    return { ...result, replacement: { ...replacement, value: { ...replacement.value, resultInventory: [...rows, ...resultInventory] } } };
+  }) });
+  return { reading: projected, restore };
+}
+
 const references = (candidate: ObservationCandidate) => [...candidate.evidence,
   ...(candidate.sourceBinding?.headingEvidence ?? []), ...(candidate.sourceBinding?.findingEvidence ?? []),
   ...observationStructuredSlotEvidence(candidate), ...(candidate.clinicalContext?.conditions ?? [])].map((ref) => ref.sourceSpanId);
-function sourceKeys(value: unknown): string[] {
-  if (Array.isArray(value)) return value.flatMap(sourceKeys);
+function sourceKeys(value: unknown, unprovableDuplicatePages?: ReadonlySet<string>): string[] {
+  if (Array.isArray(value)) return value.flatMap(item => sourceKeys(item, unprovableDuplicatePages));
   if (!value || typeof value !== 'object') return [];
-  return Object.entries(value).flatMap(([key, child]) => key === 'sourceSpanId' && typeof child === 'string'
-    ? [child] : sourceKeys(child));
+  return Object.entries(value).flatMap(([key, child]) => {
+    if (typeof child === 'string' && key === 'duplicateSourceSpanId' && unprovableDuplicatePages?.has(child)) return [];
+    return (key === 'sourceSpanId' || key === 'duplicateSourceSpanId') && typeof child === 'string'
+      ? [child] : sourceKeys(child, unprovableDuplicatePages);
+  });
 }
 
-/** 分包只缩小本次可改目标；完整原件仍随每包发送，原文和跨页引用不切片。 */
+/** 有已知原页的复核包携带所有实际引用页。身份、日期全局核查另走完整原件。 */
+export function directOriginalRepairInputPages(reading: DirectOriginalReadingResult, packet: DirectOriginalRepairPartition): string[] | null {
+  if (packet.targets.some(target => target.nodeType === 'subject' || target.nodeType === 'metadata')) return null;
+  const permitted = new Set(packet.request.allowedPageSourceSpanIds);
+  const excerpts = new Map(reading.sourceExcerpts.map(excerpt => [excerpt.localKey, excerpt.pageSourceSpanId]));
+  const references = [...sourceKeys(packet.targetItems), ...sourceKeys(packet.context.targetPages),
+    ...packet.context.targetPages.map(page => page.pageSourceSpanId),
+    ...packet.context.referencedExcerpts.map(excerpt => excerpt.localKey),
+    ...packet.targets.filter(target => target.nodeType === 'page' || target.nodeType === 'excerpt').map(target => target.targetId)];
+  const pages = new Set(references.map(key => excerpts.get(key) ?? key));
+  if (!pages.size || [...pages].some(page => !permitted.has(page))) return null;
+  return packet.request.allowedPageSourceSpanIds.filter(page => pages.has(page));
+}
+
+/** 按页发出的补丁只能使用本包给过的原页、只读摘录及本包从原页新增的摘录。 */
+export function assertDirectOriginalRepairPageReferences(reading: DirectOriginalReadingResult, repair: DirectOriginalReadingRepair,
+  packet: DirectOriginalRepairPartition, pages: readonly string[]): void {
+  const readable = new Set([...pages, ...packet.context.referencedExcerpts.map(excerpt => excerpt.localKey)]);
+  const excerptKeys = new Set(reading.sourceExcerpts.map(excerpt => excerpt.localKey));
+  for (const result of repair.results) {
+    const replacement = result.replacement;
+    if (replacement?.nodeType === 'page') for (const excerpt of replacement.value.newExcerpts ?? []) {
+      readable.add(excerpt.localKey); excerptKeys.add(excerpt.localKey);
+    }
+  }
+  // 把页号误填为重复项出处无法证明重复，交给最终清单校验记为未确认。这里仍阻断未提供的真实摘录。
+  const unprovableDuplicatePages = new Set(packet.request.allowedPageSourceSpanIds.filter(page => !excerptKeys.has(page)));
+  if (repair.results.some(result => sourceKeys(result.replacement, unprovableDuplicatePages).some(key => !readable.has(key)))) {
+    throw new Error('DIRECT_ORIGINAL_REPAIR_PAGE_REFERENCE_OUTSIDE_INPUT');
+  }
+}
+
+/** 分包只缩小本次可改目标，保留完整的相关跨页来源和只读对照。 */
 export function sliceDirectOriginalRepairPartition(input: {
   reading: DirectOriginalReadingResult; request: RepairPartitionRequest; context: DirectOriginalRepairReadOnlyContext;
 }, targets: DirectOriginalRepairTarget[]): DirectOriginalRepairPartition {
@@ -93,6 +151,14 @@ export function directOriginalRepairDependencyGroups(input: {
   const join = (left: string, right: string) => {
     if (parents.has(left) && parents.has(right)) parents.set(root(right), root(left));
   };
+  const pageTargets = new Set(targets.filter(target => target.nodeType === 'page').map(target => target.targetId));
+  const joinReferencedPages = (owner: string, keys: string[]) => {
+    for (const key of keys) if (pageTargets.has(key)) join(key, owner);
+  };
+  // 误用原页编号的节点要与该页同包复核，才能从这页补出可核实的摘录并重新绑定。
+  for (const candidate of reading.extraction.candidates) joinReferencedPages(candidate.localKey, references(candidate));
+  joinReferencedPages('subject', sourceKeys(reading.extraction.subject));
+  joinReferencedPages('metadata', sourceKeys(reading.extraction.reportMetadata));
   for (const target of targets) if (target.nodeType === 'excerpt') {
     for (const candidate of reading.extraction.candidates) if (references(candidate).includes(target.targetId)) join(target.targetId, candidate.localKey);
     if (sourceKeys(reading.extraction.subject).includes(target.targetId)) join(target.targetId, 'subject');
@@ -118,6 +184,7 @@ export function planDirectOriginalRepairPartitions(input: {
   reading: DirectOriginalReadingResult; request: RepairPartitionRequest; context: DirectOriginalRepairReadOnlyContext;
   maxBytes: number; separatePages?: boolean;
   buildPrompt: (partition: DirectOriginalRepairPartition, index: number, total: number) => string;
+  fitsRequest?: (partition: DirectOriginalRepairPartition, index: number, total: number) => boolean;
 }): DirectOriginalRepairPartition[] {
   if (!Number.isSafeInteger(input.maxBytes) || input.maxBytes <= 0) throw new Error('DIRECT_ORIGINAL_PROMPT_BUDGET_INVALID');
   const groups = directOriginalRepairDependencyGroups(input);
@@ -125,8 +192,11 @@ export function planDirectOriginalRepairPartitions(input: {
   let pending: DirectOriginalRepairTarget[] = [];
   // 总包数不超过目标数。先用最大位宽预留提示元数据，最终再逐包验证实际完整提示。
   const totalBound = input.request.targets.length;
-  const fits = (targets: DirectOriginalRepairTarget[]) => Buffer.byteLength(input.buildPrompt(
-    sliceDirectOriginalRepairPartition(input, targets), packets.length, totalBound), 'utf8') <= input.maxBytes;
+  const packetFits = (packet: DirectOriginalRepairPartition, index: number, total: number) =>
+    Buffer.byteLength(input.buildPrompt(packet, index, total), 'utf8') <= input.maxBytes
+      && (input.fitsRequest?.(packet, index, total) ?? true);
+  const fits = (targets: DirectOriginalRepairTarget[]) =>
+    packetFits(sliceDirectOriginalRepairPartition(input, targets), packets.length, totalBound);
   const targetPages = (target: DirectOriginalRepairTarget): string[] => {
     if (target.nodeType === 'page') return [target.targetId];
     const candidate = input.reading.extraction.candidates.find(item => item.localKey === target.targetId);
@@ -136,7 +206,7 @@ export function planDirectOriginalRepairPartitions(input: {
     return input.reading.sourceExcerpts.filter(item => keys.includes(item.localKey)).map(item => item.pageSourceSpanId);
   };
   for (const group of groups) {
-    // 同一次P03按原页分担注意力；共享可变来源闭包仍不可拆，完整原件和跨页背景照常提供。
+    // 同一次P03按原页分担注意力；共享可变来源闭包仍不可拆。
     const pages = new Set([...pending, ...group].flatMap(targetPages));
     if (pending.length && (input.separatePages && pages.size > 1 || !fits([...pending, ...group]))) {
       packets.push(sliceDirectOriginalRepairPartition(input, pending)); pending = [];
@@ -145,7 +215,7 @@ export function planDirectOriginalRepairPartitions(input: {
     pending.push(...group);
   }
   if (pending.length) packets.push(sliceDirectOriginalRepairPartition(input, pending));
-  for (const [index, packet] of packets.entries()) if (Buffer.byteLength(input.buildPrompt(packet, index, packets.length), 'utf8') > input.maxBytes) {
+  for (const [index, packet] of packets.entries()) if (!packetFits(packet, index, packets.length)) {
     throw new Error('DIRECT_ORIGINAL_CONTEXT_LIMIT_EXCEEDED');
   }
   return packets;

@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { Activity, Eye, Leaf, Moon, Utensils } from 'lucide-react';
+import { Activity, Eye, Leaf, Moon, ShieldCheck, Utensils } from 'lucide-react';
 import { dailyLifeDomains, type DailyLifeItem } from './daily-life-content.js';
 import { memberText } from './member-content.js';
 import { scrollToReadingSection } from '../../components/reading-navigation.js';
@@ -40,6 +40,10 @@ export function DailyLifeGuide({ items, stale, hasAdvice, hasPlans, renderItem, 
   };
   const domainIcons = { diet: Utensils, activity: Activity, sleep: Moon, supplements: Leaf, daily_routine: Eye };
   return <div className="daily-life-guide">
+    <div className="medical-disclaimer-banner" role="note" aria-label="医疗参考说明">
+      <ShieldCheck size={18} aria-hidden="true" />
+      <span>以下内容由 AI 辅助整理自您的检查原件，仅供家庭健康参考，不构成医疗诊断、处方或调药依据；如有胸痛、呼吸困难等急症请立即就医。</span>
+    </div>
     <section className="panel daily-life-hero">
       <span className="eyebrow">日常生活</span>
       <h2>{stale && hasAdvice ? '此前的生活建议' : !hasAdvice && hasPlans ? '暂时没有新的行动建议' : focusItems.length ? '让身体和日常状态更好' : '把健康建议放进每天的生活'}</h2>

@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { useAiRecipient } from './ai-recipient';
+import { aiServiceShortLabel, useAiRecipient } from './ai-recipient';
 import { CalendarClock, FileCheck2, LoaderCircle, ShieldCheck, X } from 'lucide-react';
 import type { DashboardSnapshot } from '@contracts';
 
@@ -8,14 +8,16 @@ export type DateCorrectionConsentResult = boolean | 'date_correction_scope_chang
 export interface DateCorrectionConsentDialogProps {
   snapshot: DashboardSnapshot;
   documentId: string;
+  webSearchEnabled?: boolean;
   onClose(): void;
   onLogin(): void;
   onConfirm(documentId: string, expectedDataRevision: string): Promise<DateCorrectionConsentResult>;
 }
 
 /** 授权单份原件日期核实及同成员综合，不接收用户提供的“正确日期”。 */
-export function DateCorrectionConsentDialog({ snapshot, documentId, onClose, onLogin, onConfirm }: DateCorrectionConsentDialogProps) {
+export function DateCorrectionConsentDialog({ snapshot, documentId, webSearchEnabled, onClose, onLogin, onConfirm }: DateCorrectionConsentDialogProps) {
   const recipient = useAiRecipient();
+  const serviceName = aiServiceShortLabel(recipient);
   const [target] = useState(() => {
     const document = snapshot.inbox.find((item) => item.id === documentId);
     const person = snapshot.persons.find((member) => member.id === document?.personId);
@@ -88,7 +90,9 @@ export function DateCorrectionConsentDialog({ snapshot, documentId, onClose, onL
       <p style={{ fontSize: 16 }}>将把这份报告的<strong>完整原件发送给 {recipient}，独立读取两次</strong>，核对报告日期及各项目的检查日期。由模型根据原件判断，无需你输入正确日期。</p>
       <p style={{ fontSize: 16 }}>核实后，还会把 <strong>{target.personLabel}</strong> 当前 <strong>{person?.acceptedFactCount ?? 0} 条已保存的检查事实、必要的报告原句和本人补充</strong> 发送给同一接收方 <strong>{recipient}</strong>，更新这位成员的综合解读。</p>
       <p style={{ fontSize: 16 }}>后续综合不重新发送其他报告原件，不改变其他成员的资料与解读。</p>
-      <p style={{ fontSize: 16 }}>综合解读沿用既有联网设置。如启用联网搜索，健康信息可能被误带入搜索查询，应用目前无法在发送前拦截实际查询词；授权前请确认你接受这项风险。</p>
+      {webSearchEnabled === false
+        ? <p style={{ fontSize: 16 }}>当前已关闭综合解读联网搜索，不会向搜索服务发送查询词。</p>
+        : <p style={{ fontSize: 16 }}>{webSearchEnabled === true ? '当前已开启综合解读联网搜索。' : '综合解读沿用既有联网设置。如启用联网搜索，'}健康信息可能被误带入搜索查询，应用目前无法在发送前拦截实际查询词；授权前请确认你接受这项风险。</p>}
       <div className="consent-facts" style={{ fontSize: 16, padding: 16 }}>
         <span><CalendarClock size={18} /> 只允许更正这份报告已有事实的自动日期</span>
         <span><FileCheck2 size={18} /> 保留旧版本和历史记录，其他检查事实与已有计划继续保留</span>
@@ -104,12 +108,12 @@ export function DateCorrectionConsentDialog({ snapshot, documentId, onClose, onL
             if (!awaitingFreshSnapshot) setRejectedRevision(null);
           }} /> 我授权向 {recipient} 发送这一份完整原件进行两次独立日期核实，并使用上述当前成员已有资料更新综合解读
       </label>
-      {!connected && <p style={{ fontSize: 16 }}>请先连接 Codex，再确认本次发送范围。</p>}
+      {!connected && <p style={{ fontSize: 16 }}>请先连接 {serviceName}，再确认本次发送范围。</p>}
       {submissionError && <p role="alert" className="form-error" style={{ fontSize: 16 }}>暂时无法确认日期核实任务。不会自动重试；请先查看处理中心，或稍后重新打开并授权。</p>}
       {rejectedRevision !== null && <p role="alert" className="form-error" style={{ fontSize: 16 }}>这份报告或成员资料已变化，本次授权已撤回。{awaitingFreshSnapshot ? '请等待档案刷新，或取消后重新打开，再确认当前资料。' : '请重新勾选授权后再开始。'}</p>}
       <div className="dialog-actions">
         <button className="secondary-button" style={{ fontSize: 16 }} disabled={busy} onClick={onClose}>取消</button>
-        {!connected ? <button className="primary-button" style={{ fontSize: 16 }} onClick={onLogin}>连接 Codex</button>
+        {!connected ? <button className="primary-button" style={{ fontSize: 16 }} onClick={onLogin}>连接 {serviceName}</button>
           : <button className="primary-button" style={{ fontSize: 16 }} disabled={!confirmed || busy || !validTarget || awaitingFreshSnapshot} onClick={() => void submit()}>
             {busy ? <LoaderCircle size={18} className="spin" /> : <CalendarClock size={18} />} 授权并核实日期
           </button>}

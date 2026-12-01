@@ -5,11 +5,83 @@ import Database from 'better-sqlite3';
 import { assessmentReferenceDate, readStoppedAssessmentCheckpoint } from './assessment-resume-state.js';
 import { ASSESSMENT_RESPONSE_ARCHIVES_SQL, type CompletedAssessmentResponse } from './assessment-response-archive.js';
 export type { CompletedAssessmentResponse } from './assessment-response-archive.js';
+import { OBSERVATION_EVIDENCE_HOLDS_SQL, OBSERVATION_EVIDENCE_HOLD_EVENT, OBSERVATION_EVIDENCE_HOLD_REASON,
+  type ObservationEvidenceHold, type ObservationPageEvidenceCandidate, type ObservationPageEvidenceCheck,
+  type ObservationPageEvidenceContradiction
+} from './observation-evidence-holds.js';
+export type { ObservationEvidenceHold, ObservationPageEvidenceCandidate, ObservationPageEvidenceCheck, ObservationPageEvidenceContradiction }
+  from './observation-evidence-holds.js';
 import { reportFindingPageScope } from './report-source-page-scope.js';
 import { accountReportReading, type ReportReadingAccountingInput } from './report-reading-accounting.js';
 export { accountReportReading, type ReportReadingAccountingInput } from './report-reading-accounting.js';
 import { reportReadingAuditSchema, type ReportReadingAudit, runtimeTurnRecoverySchema, runtimeRecoveryDiagnosticSchema,
   type RuntimeTurnRecovery, type RuntimeRecoveryDiagnostic, reportSupplementScopeSchema, type ReportSupplementScope, type AiDataRecipient } from '@contracts';
+import {
+  personGenderContextSchema,
+  createPersonExtendedInputSchema,
+  updatePersonProfileInputSchema,
+  deleteArchivedPersonInputSchema,
+  deleteArchivedPersonReceiptSchema,
+  manualNoteKindSchema,
+  updateManualNoteInputSchema,
+  deleteManualNoteInputSchema,
+  deleteManualNoteReceiptSchema,
+  failedJobErrorCodeCountSchema,
+  sanitizedLifecycleEventSchema,
+  extendedDiagnosticFieldsSchema,
+  type PersonGenderContext,
+  type CreatePersonExtendedInput,
+  type UpdatePersonProfileInput,
+  type DeleteArchivedPersonInput,
+  type DeleteArchivedPersonReceipt,
+  type ManualNoteKind,
+  type UpdateManualNoteInput,
+  type DeleteManualNoteInput,
+  type DeleteManualNoteReceipt,
+  type FailedJobErrorCodeCount,
+  type SanitizedLifecycleEvent,
+  type ExtendedDiagnosticFields
+} from '../../contracts/src/member-note-ops.js';
+export {
+  personGenderContextSchema,
+  createPersonExtendedInputSchema,
+  updatePersonProfileInputSchema,
+  deleteArchivedPersonInputSchema,
+  deleteArchivedPersonReceiptSchema,
+  manualNoteKindSchema,
+  updateManualNoteInputSchema,
+  deleteManualNoteInputSchema,
+  deleteManualNoteReceiptSchema,
+  failedJobErrorCodeCountSchema,
+  sanitizedLifecycleEventSchema,
+  extendedDiagnosticFieldsSchema,
+  type PersonGenderContext,
+  type CreatePersonExtendedInput,
+  type UpdatePersonProfileInput,
+  type DeleteArchivedPersonInput,
+  type DeleteArchivedPersonReceipt,
+  type ManualNoteKind,
+  type UpdateManualNoteInput,
+  type DeleteManualNoteInput,
+  type DeleteManualNoteReceipt,
+  type FailedJobErrorCodeCount,
+  type SanitizedLifecycleEvent,
+  type ExtendedDiagnosticFields
+};
+import {
+  collectDatabaseVaultReferences,
+  pruneOrphanVaultFiles,
+  recoveryPointDatabasesReferenceSource,
+  type PruneOrphanVaultResult,
+  type VaultFileReference
+} from './vault-gc.js';
+export {
+  collectDatabaseVaultReferences,
+  pruneOrphanVaultFiles,
+  recoveryPointDatabasesReferenceSource,
+  type PruneOrphanVaultResult,
+  type VaultFileReference
+};
 import { AUTOMATIC_UPLOAD_INTENTS_SQL, AutomaticUploadIntentStore } from './automatic-upload-intents.js';
 import { assessmentKnowledgeRetrievalDiagnosticSchema, type AssessmentKnowledgeRetrievalDiagnostic } from './assessment-knowledge-diagnostic.js';
 import { assessmentRejectionDiagnosticSchema, type AssessmentRejectionDiagnostic } from './assessment-rejection-diagnostic.js';
@@ -20,8 +92,9 @@ import { projectDirectOriginalLegacyWhitespaceBindingIdentity, resolveDirectOrig
 import { aiPreferencesSchema, jobAssessmentOutcomeSchema, memberAssessmentSnapshotV3Schema, assessmentReviewAuditScopeValid, memberEvidenceRefSchema, clinicalTimeSchema, documentedPlanEvidence, reviewedSourceInstructionEvidence,
   buildSourceInstructionRequests, reconcileSourceInstructions, currentInstructionEvidence,
   observationCandidateSchema, reportMetadataCandidateSchema, clinicalContextSchema, updateActionScheduleInputSchema,
+  observationReferenceDetailsSchema, type ReferenceRangeStatus,
   directOriginalDateReviewCheckpointSchema, inspectDirectOriginalDateConsensus, DIRECT_ORIGINAL_DATE_READING_VERSION,
-  clinicalContextHasValidSources, reportClinicalContextSchema, sourceManifestSchema, sourceVisualEvidenceSchema,
+  clinicalContextHasValidSources, hasLegacyVisualTranscription, reportClinicalContextSchema, sourceManifestSchema, sourceVisualEvidenceSchema,
   observationStructuredSlotEvidence, isSupportedDirectOriginalExtractionModel,
   type ClinicalContext, type ReportClinicalContext } from '@contracts';
 import type {
@@ -63,11 +136,12 @@ export { DIRECT_ORIGINAL_SOURCE_REFINEMENT_VERSION, directOriginalSourceRefineme
   type DirectOriginalSourceRefinementTarget } from './direct-original-source-refinement.js';
 import { selectCanonicalStoredObservations, type CanonicalStoredObservationSelection } from './canonical-observations.js';
 import { projectDirectOriginalCandidateFields, projectDirectOriginalMetadataFields,
-  normalizedDirectOriginalAbnormalFlag, type DirectOriginalFieldAdmissionReview, type ReportSourcePageScope } from '@core';
+  directOriginalSameResultPageEvidence, normalizedDirectOriginalAbnormalFlag, DIRECT_ORIGINAL_RANGE_REVIEW_REASON,
+  type DirectOriginalFieldAdmissionReview, type ReportSourcePageScope } from '@core';
 export { selectCanonicalStoredObservations, type CanonicalStoredObservation,
   type CanonicalStoredObservationSelection } from './canonical-observations.js';
 
-export const WORKSPACE_SCHEMA_VERSION = 45;
+export const WORKSPACE_SCHEMA_VERSION = 47;
 const SCHEMA_VERSION = WORKSPACE_SCHEMA_VERSION;
 
 const assessmentActionSourcePrefix = 'assessment-v3:';
@@ -135,7 +209,7 @@ interface AssessmentActionSource {
 const processingRebuildStateTables = [
   'workspaces', 'persons', 'person_context_revisions', 'person_revisions', 'person_name_aliases', 'user_notes',
   'documents', 'source_objects', 'source_occurrences', 'source_spans', 'source_manifests', 'source_manifest_spans', 'document_conversions',
-  'observations', 'observation_revisions', 'clinical_statements', 'encounters', 'encounter_documents',
+  'observations', 'observation_revisions', 'observation_evidence_holds', 'clinical_statements', 'encounters', 'encounter_documents',
   'document_commits', 'publication_events', 'acceptance_decisions', 'jobs', 'job_attempts', 'review_issues',
   'derived_snapshots', 'snapshot_evidence', 'member_assessment_snapshots_v3', 'system_analysis_snapshots_v2',
   'health_events_v2', 'report_records', 'report_source_links', 'report_metadata_revisions', 'event_report_links',
@@ -296,8 +370,8 @@ export interface WorkspaceStoreOptions {
   now?: () => Date;
   busyTimeoutMs?: number;
   failureInjector?: (point: 'after_source_object_insert' | 'during_schema_migration') => void;
-  /** 新建 AI 处理授权时的数据接收方；由当前所选模型的服务方决定，缺省为 Codex。 */
-  resolveDataRecipient?: () => AiDataRecipient;
+  /** 新建 AI 处理授权时的数据接收方；由当前所选模型的服务方决定，缺省为 OpenAI/Codex。 */
+  resolveDataRecipient?: () => AiDataRecipient | (string & {});
 }
 
 export interface SourceObjectInput {
@@ -449,6 +523,7 @@ export interface OpenExtractionReviewIssue {
   evidenceRefs: string[];
   candidateOptions: ObservationCandidate[];
   readingAudit?: ReportReadingAudit;
+  fieldReviews?: DirectOriginalFieldAdmissionReview[];
   candidateDiffs: ReviewCandidateDiff[];
   reportedName: string | null;
   reasonCodes: string[];
@@ -504,6 +579,7 @@ export interface StoredJobSummary {
   assessmentOutcome: JobAssessmentOutcome | null;
   recoveryConfirmation?: { attemptId: string; requestCount: number } | null;
   dispatchDeferred?: boolean;
+  recipientMismatch?: boolean;
   updatedAt: string;
 }
 
@@ -517,26 +593,40 @@ export interface JobExecution {
   modelBusyRetry?: ModelBusyRetryState;
   phaseAnalysisAiPreferences?: AiPreferences;
   requestLimitRecovery?: boolean;
+  assessmentRestartAfter?: string;
 }
 
-/** 不推断旧请求已失败；仅列出具有完整绑定、需要先核实的发送状态。 */
-function unconfirmedRuntimeTurns(value: unknown): Array<{ signature: string; state: RuntimeTurnRecovery }> {
+const focusedReviewOperation = stableHash({ stage: 'P04', images: [] });
+
+/** 直连缺少服务回执时可能只留下本机失败标记，仅确认已中断的最后一组 P04。 */
+function unconfirmedRuntimeTurns(value: unknown, failedDuringReview = false): Array<{ signature: string; state: RuntimeTurnRecovery }> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
-  return Object.entries(value).flatMap(([signature, entry]) => {
-    const parsed = runtimeTurnRecoverySchema.safeParse((entry as { state?: unknown } | null)?.state);
+  const turns = Object.entries(value).flatMap(([signature, entry]) => {
+    const record = entry as { state?: unknown; operationKey?: unknown } | null;
+    const parsed = runtimeTurnRecoverySchema.safeParse(record?.state);
     return /^[a-f0-9]{64}$/.test(signature) && parsed.success
-      && ['turn_starting', 'turn_running'].includes(parsed.data.phase)
-      ? [{ signature, state: parsed.data }] : [];
+      ? [{ signature, state: parsed.data, operationKey: record?.operationKey }] : [];
   });
+  const unconfirmed = turns.filter(({ state }) => state.phase === 'turn_starting' || state.phase === 'turn_running');
+  if (unconfirmed.length || !failedDuringReview) return unconfirmed;
+  const latest = turns.filter(turn => turn.operationKey === focusedReviewOperation)
+    .sort((a, b) => (a.state.turnStartedAt ?? '').localeCompare(b.state.turnStartedAt ?? '')).at(-1);
+  const state = latest?.state;
+  return latest && state?.phase === 'turn_terminal' && state.terminalStatus === 'failed'
+    && state.threadId?.startsWith('api-pending-') && state.turnId?.startsWith('api-failed-')
+    && !state.rejectedBeforeProcessing ? [latest] : [];
 }
 
 export interface ModelBusyRetryState {
   retryCount: number;
   nextRetryAt: string | null;
   analysisAiPreferences: AiPreferences;
+  gatewayQueueRequestSignature?: string;
 }
 
 const modelBusyRetryDelaysMs = [30_000, 120_000] as const;
+// 兼容网关的队列拒绝按请求退避，受同一请求原有的启动次数上限约束。
+const gatewayQueueRetryDelaysMs = [90_000, 240_000] as const;
 
 /** 重试状态不含报告或服务原文；损坏状态不得扩大自动调用预算。 */
 function parseModelBusyRetryState(value: unknown): ModelBusyRetryState | null {
@@ -545,10 +635,13 @@ function parseModelBusyRetryState(value: unknown): ModelBusyRetryState | null {
   const preferences = aiPreferencesSchema.safeParse(input.analysisAiPreferences);
   if (!Number.isInteger(input.retryCount) || Number(input.retryCount) < 1
     || Number(input.retryCount) > modelBusyRetryDelaysMs.length || !preferences.success
+    || (input.gatewayQueueRequestSignature !== undefined && (typeof input.gatewayQueueRequestSignature !== 'string'
+      || !/^[a-f0-9]{64}$/u.test(input.gatewayQueueRequestSignature)))
     || (input.nextRetryAt !== null && (typeof input.nextRetryAt !== 'string'
       || !Number.isFinite(new Date(input.nextRetryAt).getTime())))) return null;
   return { retryCount: Number(input.retryCount), nextRetryAt: input.nextRetryAt as string | null,
-    analysisAiPreferences: preferences.data };
+    analysisAiPreferences: preferences.data, ...(input.gatewayQueueRequestSignature === undefined ? {}
+      : { gatewayQueueRequestSignature: input.gatewayQueueRequestSignature as string }) };
 }
 
 export interface StoredSchedule {
@@ -568,6 +661,13 @@ export interface ScheduledReadyGroup {
   documentIds: string[];
 }
 
+interface ObservationReferenceDetails {
+  referenceRangeStatus?: ReferenceRangeStatus;
+  referenceRangeEvidence?: ObservationCandidate['evidence'];
+  detectionLimitRaw?: string;
+  detectionLimitEvidence?: ObservationCandidate['evidence'];
+}
+
 export interface PublishFactsInput {
   readingAccounting?: ReportReadingAccountingInput;
   personId: string;
@@ -577,7 +677,7 @@ export interface PublishFactsInput {
   changeSetHash: string;
   summary: string;
   reportMetadata?: ReportMetadataCandidate | null;
-  observations: Array<{
+  observations: Array<ObservationReferenceDetails & {
     conceptKey: string;
     originalName?: string;
     modelStandardNameCandidate?: string | null;
@@ -730,6 +830,23 @@ export interface DirectOriginalAdmissionPreview {
 }
 
 type PublishedObservationInput = PublishFactsInput['observations'][number];
+
+function referenceDetailsJson({ referenceRangeStatus, referenceRangeEvidence,
+  detectionLimitRaw, detectionLimitEvidence }: ObservationReferenceDetails): string | null {
+  return referenceRangeStatus || detectionLimitRaw !== undefined ? JSON.stringify({
+    referenceRangeStatus, referenceRangeEvidence, detectionLimitRaw, detectionLimitEvidence
+  }) : null;
+}
+
+function storedReferenceDetails(raw: unknown): ObservationReferenceDetails {
+  if (typeof raw !== 'string') return {};
+  const { referenceRangeStatus, referenceRangeEvidence, detectionLimitRaw, detectionLimitEvidence } =
+    observationReferenceDetailsSchema.parse(JSON.parse(raw));
+  return { ...(referenceRangeStatus ? { referenceRangeStatus } : {}),
+    ...(referenceRangeEvidence?.length ? { referenceRangeEvidence } : {}),
+    ...(typeof detectionLimitRaw === 'string' && detectionLimitRaw.trim() && detectionLimitEvidence?.length
+      ? { detectionLimitRaw, detectionLimitEvidence } : {}) };
+}
 
 interface StoredReconciliationObservationRow {
   id: string; current_revision: number; acceptance_actor: string; user_locked: number;
@@ -1036,7 +1153,7 @@ function committedFactValue(observation: PublishedObservationInput): string {
   ]);
 }
 
-export interface AcceptedObservationSummary {
+export interface AcceptedObservationSummary extends ObservationReferenceDetails {
   id: string;
   personId: string;
   conceptKey: string;
@@ -1201,7 +1318,7 @@ export class WorkspaceStore {
   private readonly db: Database.Database;
   private readonly now: () => Date;
   private readonly failureInjector?: WorkspaceStoreOptions['failureInjector'];
-  private readonly resolveDataRecipient: () => AiDataRecipient;
+  private readonly resolveDataRecipient: () => AiDataRecipient | (string & {});
 
   constructor(options: WorkspaceStoreOptions) {
     this.rootDirectory = resolve(options.rootDirectory);
@@ -1223,6 +1340,7 @@ export class WorkspaceStore {
     mkdirSync(this.vaultDirectory, { recursive: true, mode: 0o700 });
     this.db = new Database(this.databasePath);
     try {
+      this.lockDatabaseFilePermissions();
       this.db.pragma('foreign_keys = ON');
       this.db.pragma('journal_mode = WAL');
       this.db.pragma('synchronous = FULL');
@@ -1232,6 +1350,7 @@ export class WorkspaceStore {
       this.db.pragma(`busy_timeout = ${busyTimeoutMs}`);
       this.migrate();
       this.ensureWorkspace();
+      this.lockDatabaseFilePermissions();
       this.automaticUploadIntents = new AutomaticUploadIntentStore(this.db, this.now, {
         getAuthorizationEpoch: () => this.getAutomaticUploadAuthorizationEpoch(),
         createBatch: (input) => this.createAutomaticUploadBatch(input)
@@ -1242,6 +1361,25 @@ export class WorkspaceStore {
     }
   }
 
+  private lockDatabaseFilePermissions(): void {
+    if (process.platform === 'win32') return;
+    for (const target of [this.databasePath, `${this.databasePath}-wal`, `${this.databasePath}-shm`]) {
+      if (existsSync(target)) {
+        chmodSync(target, 0o600);
+      }
+    }
+  }
+
+  private normalizeGenderContext(value: unknown): string | null {
+    if (value === null || value === undefined) return null;
+    if (typeof value !== 'string') throw new Error('GENDER_CONTEXT_INVALID');
+    const trimmed = value.trim();
+    if (trimmed === '') return null;
+    const parsed = personGenderContextSchema.safeParse(trimmed);
+    if (!parsed.success) throw new Error('GENDER_CONTEXT_INVALID');
+    return parsed.data;
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;
@@ -1250,29 +1388,43 @@ export class WorkspaceStore {
 
   isOpen(): boolean { return !this.closed; }
 
-  createPerson(input: { displayName: string; relation?: string | null; birthYear?: number | null; genderContext?: string | null }): Person {
+  createPerson(input: {
+    displayName: string;
+    relation?: string | null;
+    birthYear?: number | null;
+    genderContext?: PersonGenderContext | string | null;
+    reportedNameAliases?: string[];
+  }): Person {
     const id = randomUUID();
+    const normalizedGender = this.normalizeGenderContext(input.genderContext);
     const person: Person = {
       id,
       displayName: input.displayName.trim(),
       relation: input.relation ?? null,
       birthYear: input.birthYear ?? null,
-      genderContext: input.genderContext ?? null,
+      genderContext: normalizedGender,
       displayRevision: 1,
       clinicalContextRevision: 0,
       archivedAt: null
     };
     if (!person.displayName) throw new Error('DISPLAY_NAME_REQUIRED');
-    this.db.prepare(`
-      INSERT INTO persons (
-        id, display_name, relation, birth_year, gender_context,
-        display_revision, clinical_context_revision, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      person.id, person.displayName, person.relation, person.birthYear,
-      person.genderContext, person.displayRevision, person.clinicalContextRevision,
-      this.now().toISOString()
-    );
+    this.db.transaction(() => {
+      this.db.prepare(`
+        INSERT INTO persons (
+          id, display_name, relation, birth_year, gender_context,
+          display_revision, clinical_context_revision, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        person.id, person.displayName, person.relation, person.birthYear,
+        person.genderContext, person.displayRevision, person.clinicalContextRevision,
+        this.now().toISOString()
+      );
+      for (const rawAlias of input.reportedNameAliases ?? []) {
+        const trimmed = rawAlias.trim();
+        if (!trimmed) continue;
+        this.confirmPersonNameAlias({ personId: person.id, reportedName: trimmed });
+      }
+    })();
     return person;
   }
 
@@ -1360,36 +1512,63 @@ export class WorkspaceStore {
     displayName: string;
     relation: string;
     birthYear: number | null;
+    genderContext?: PersonGenderContext | string | null;
+    reportedNameAliases?: string[];
     expectedDisplayRevision: number;
   }): Person {
     const displayName = input.displayName.trim();
     const relation = input.relation.trim();
     if (!displayName) throw new Error('DISPLAY_NAME_REQUIRED');
     if (!relation) throw new Error('RELATION_REQUIRED');
+    const hasGenderUpdate = input.genderContext !== undefined;
+    const requestedGender = hasGenderUpdate ? this.normalizeGenderContext(input.genderContext) : undefined;
     const changedAt = this.now().toISOString();
     const transaction = this.db.transaction(() => {
       const actual = this.getPersonRevision(input.personId, 'display_revision');
       if (actual !== input.expectedDisplayRevision) throw new RevisionConflictError(input.expectedDisplayRevision, actual);
-      const current = this.db.prepare(`SELECT birth_year, clinical_context_revision FROM persons WHERE id = ? AND archived_at IS NULL`)
-        .get(input.personId) as { birth_year: number | null; clinical_context_revision: number } | undefined;
+      const current = this.db.prepare(`SELECT birth_year, gender_context, clinical_context_revision FROM persons WHERE id = ? AND archived_at IS NULL`)
+        .get(input.personId) as { birth_year: number | null; gender_context: string | null; clinical_context_revision: number } | undefined;
       if (!current) throw new Error('PERSON_NOT_FOUND');
+      const nextGenderContext = hasGenderUpdate ? requestedGender! : current.gender_context;
       const birthYearChanged = current.birth_year !== input.birthYear;
+      const genderContextChanged = hasGenderUpdate && current.gender_context !== nextGenderContext;
+      const clinicalContextChanged = birthYearChanged || genderContextChanged;
       const update = this.db.prepare(`
         UPDATE persons
-        SET display_name = ?, relation = ?, birth_year = ?, display_revision = ?,
+        SET display_name = ?, relation = ?, birth_year = ?, gender_context = ?, display_revision = ?,
             clinical_context_revision = clinical_context_revision + ?
         WHERE id = ? AND display_revision = ? AND archived_at IS NULL
-      `).run(displayName, relation, input.birthYear, actual + 1, birthYearChanged ? 1 : 0, input.personId, actual);
+      `).run(displayName, relation, input.birthYear, nextGenderContext, actual + 1, clinicalContextChanged ? 1 : 0, input.personId, actual);
       if (update.changes !== 1) throw new RevisionConflictError(actual, this.getPersonRevision(input.personId, 'display_revision'));
-      if (birthYearChanged) {
+      if (clinicalContextChanged) {
         const nextContextRevision = current.clinical_context_revision + 1;
+        const payload = birthYearChanged && !genderContextChanged
+          ? { operation: 'birth_year_changed', birthYear: input.birthYear }
+          : !birthYearChanged && genderContextChanged
+            ? { operation: 'gender_context_changed', genderContext: nextGenderContext }
+            : { operation: 'profile_context_changed', birthYear: input.birthYear, genderContext: nextGenderContext };
         this.db.prepare(`
           INSERT INTO person_context_revisions (person_id, revision, payload_json, source_kind, changed_at)
           VALUES (?, ?, ?, 'user_reported', ?)
-        `).run(input.personId, nextContextRevision, JSON.stringify({ operation: 'birth_year_changed', birthYear: input.birthYear }), changedAt);
+        `).run(input.personId, nextContextRevision, JSON.stringify(payload), changedAt);
         this.db.prepare(`UPDATE derived_snapshots SET status = 'stale' WHERE person_id = ? AND status = 'current'`).run(input.personId);
         this.db.prepare(`UPDATE system_analysis_snapshots_v2 SET status = 'stale' WHERE person_id = ? AND status = 'current'`).run(input.personId);
         this.invalidateMemberAssessmentSnapshots(input.personId);
+      }
+      if (input.reportedNameAliases !== undefined) {
+        const desired = input.reportedNameAliases
+          .map((item) => item.trim())
+          .filter(Boolean);
+        const desiredNormalized = new Set(desired.map((item) => normalizedPersonName(item)));
+        const existingAliases = this.listConfirmedPersonNameAliases(input.personId);
+        for (const existing of existingAliases) {
+          if (!desiredNormalized.has(normalizedPersonName(existing))) {
+            this.revokePersonNameAlias({ personId: input.personId, reportedName: existing });
+          }
+        }
+        for (const alias of desired) {
+          this.confirmPersonNameAlias({ personId: input.personId, reportedName: alias });
+        }
       }
       this.db.prepare(`
         INSERT INTO audit_events (id, event_type, entity_id, summary, created_at)
@@ -1482,6 +1661,269 @@ export class WorkspaceStore {
     return person;
   }
 
+  /** 彻底物理删除处于已归档状态的成员及其关联个人记录（未归档成员拒绝删除） */
+  deleteArchivedPerson(rawInput: string | DeleteArchivedPersonInput): DeleteArchivedPersonReceipt {
+    const personId = typeof rawInput === 'string'
+      ? deleteArchivedPersonInputSchema.parse({ personId: rawInput }).personId
+      : deleteArchivedPersonInputSchema.parse(rawInput).personId;
+    const deletedAt = this.now().toISOString();
+
+    const filesToRemoveAfterCommit: string[] = [];
+    let deletedDocumentCount = 0;
+
+    this.db.transaction(() => {
+      const personRow = this.db.prepare(`SELECT id, archived_at FROM persons WHERE id = ?`)
+        .get(personId) as { id: string; archived_at: string | null } | undefined;
+      if (!personRow) throw new Error('PERSON_NOT_FOUND');
+      if (personRow.archived_at === null) throw new Error('PERSON_NOT_ARCHIVED');
+
+      const activeJob = this.db.prepare(`
+        SELECT id FROM jobs
+        WHERE person_id = ? AND status IN ('running')
+        LIMIT 1
+      `).get(personId);
+      if (activeJob) throw new Error('PERSON_HAS_RUNNING_JOB');
+
+      const marks = (values: readonly string[]) => (values.length > 0 ? values.map(() => '?').join(',') : 'NULL');
+      const ids = (table: string, where: string, params: readonly string[]) =>
+        (this.db.prepare(`SELECT id FROM ${table} WHERE ${where}`).all(...params) as Array<{ id: string }>).map((r) => r.id);
+      const remove = (table: string, column: string, values: readonly string[]) => {
+        if (values.length > 0) {
+          this.db.prepare(`DELETE FROM ${table} WHERE ${column} IN (${marks(values)})`).run(...values);
+        }
+      };
+
+      const documentRows = this.db.prepare(`
+        SELECT d.id, d.source_object_id, dc.converted_source_object_id
+        FROM documents d
+        LEFT JOIN document_conversions dc ON dc.document_id = d.id
+        WHERE d.person_id = ?
+      `).all(personId) as Array<{
+        id: string;
+        source_object_id: string;
+        converted_source_object_id: string | null;
+      }>;
+      const documentIds = documentRows.map((row) => row.id);
+      deletedDocumentCount = documentIds.length;
+
+      const candidateSourceObjectIds = new Set<string>();
+      for (const row of documentRows) {
+        candidateSourceObjectIds.add(row.source_object_id);
+        if (row.converted_source_object_id) candidateSourceObjectIds.add(row.converted_source_object_id);
+      }
+
+      const jobIds = ids('jobs', 'person_id = ?', [personId]);
+      const batchIds = jobIds.length > 0
+        ? (this.db.prepare(`SELECT DISTINCT batch_id AS id FROM jobs WHERE id IN (${marks(jobIds)}) AND batch_id IS NOT NULL`)
+          .all(...jobIds) as Array<{ id: string }>).map((row) => row.id)
+        : [];
+      const bindingIds = ids('inbox_bindings', 'person_id = ?', [personId]);
+      const observationIds = ids('observations', 'person_id = ?', [personId]);
+      const noteIds = ids('user_notes', 'person_id = ?', [personId]);
+      const snapshotIds = ids('derived_snapshots', 'person_id = ?', [personId]);
+      const systemSnapshotIds = ids('system_analysis_snapshots_v2', 'person_id = ?', [personId]);
+      const assessmentIds = ids('member_assessment_snapshots_v3', 'person_id = ?', [personId]);
+      const actionIds = ids('action_items', 'person_id = ?', [personId]);
+      const proposalIds = ids('lifestyle_proposals_v2', 'person_id = ?', [personId]);
+      const adoptionIds = ids('action_adoptions_v2', 'person_id = ?', [personId]);
+      const reportIds = ids('report_records', 'person_id = ?', [personId]);
+      const eventIds = ids('health_events_v2', 'person_id = ?', [personId]);
+      const encounterIds = ids('encounters', 'person_id = ?', [personId]);
+      const publicationIds = ids('publication_events', 'person_id = ?', [personId]);
+      const intentIds = ids('automatic_upload_intents', 'person_id = ?', [personId]);
+      const derivedIds = [...snapshotIds, ...systemSnapshotIds, ...assessmentIds, ...proposalIds, ...adoptionIds];
+      const acceptanceIds = [
+        ...(documentIds.length > 0
+          ? (this.db.prepare(`SELECT DISTINCT acceptance_id AS id FROM documents WHERE id IN (${marks(documentIds)}) AND acceptance_id IS NOT NULL`)
+            .all(...documentIds) as Array<{ id: string }>).map((r) => r.id)
+          : []),
+        ...(observationIds.length > 0
+          ? (this.db.prepare(`SELECT DISTINCT acceptance_id AS id FROM observation_revisions WHERE observation_id IN (${marks(observationIds)})`)
+            .all(...observationIds) as Array<{ id: string }>).map((r) => r.id)
+          : [])
+      ];
+
+      // 清理其他任务检查点中可能残留的本成员文档分块
+      if (documentIds.length > 0) {
+        const jobsWithCheckpoints = this.db.prepare(`SELECT id FROM jobs WHERE checkpoint_json IS NOT NULL`)
+          .all() as Array<{ id: string }>;
+        for (const job of jobsWithCheckpoints) {
+          for (const docId of documentIds) {
+            try { this.scrubExtractionChunksFromJob(job.id, docId); } catch { /* 忽略已损坏记录 */ }
+          }
+        }
+      }
+
+      if (intentIds.length > 0) {
+        remove('automatic_upload_intent_items', 'intent_id', intentIds);
+        remove('automatic_upload_intents', 'id', intentIds);
+      }
+      if (documentIds.length > 0) {
+        remove('automatic_upload_intent_items', 'document_id', documentIds);
+      }
+
+      if (bindingIds.length > 0) {
+        this.db.prepare(`UPDATE source_occurrences SET binding_id = NULL WHERE binding_id IN (${marks(bindingIds)})`).run(...bindingIds);
+        this.db.prepare(`DELETE FROM exclusions WHERE binding_id IN (${marks(bindingIds)})`).run(...bindingIds);
+        remove('inbox_bindings', 'id', bindingIds);
+      }
+      if (documentIds.length > 0) {
+        this.db.prepare(`UPDATE documents SET acceptance_id = NULL, confirmed_reported_name = NULL WHERE id IN (${marks(documentIds)})`).run(...documentIds);
+        this.db.prepare(`DELETE FROM exclusions WHERE document_id IN (${marks(documentIds)})`).run(...documentIds);
+        this.db.prepare(`DELETE FROM ai_transmissions WHERE document_id IN (${marks(documentIds)})`).run(...documentIds);
+        this.db.prepare(`DELETE FROM extraction_repair_diagnostics WHERE document_id IN (${marks(documentIds)})`).run(...documentIds);
+        this.db.prepare(`DELETE FROM review_issues WHERE field_ref IN (${marks(documentIds)})`)
+          .run(...documentIds.map((docId) => `document:${docId}`));
+      }
+      if (jobIds.length > 0) {
+        this.db.prepare(`DELETE FROM ai_transmissions WHERE job_id IN (${marks(jobIds)})`).run(...jobIds);
+        this.db.prepare(`DELETE FROM extraction_repair_diagnostics WHERE job_id IN (${marks(jobIds)})`).run(...jobIds);
+        this.db.prepare(`DELETE FROM review_issues WHERE job_id IN (${marks(jobIds)})`).run(...jobIds);
+        remove('job_attempts', 'job_id', jobIds);
+        remove('jobs', 'id', jobIds);
+      }
+      for (const batchId of batchIds) {
+        this.db.prepare(`DELETE FROM batches WHERE id = ? AND NOT EXISTS(SELECT 1 FROM jobs WHERE batch_id = ?)`).run(batchId, batchId);
+      }
+
+      remove('action_events', 'action_id', actionIds);
+      remove('action_items', 'id', actionIds);
+      remove('action_adoptions_v2', 'id', adoptionIds);
+      remove('lifestyle_proposals_v2', 'id', proposalIds);
+      remove('snapshot_evidence', 'snapshot_id', snapshotIds);
+      remove('derived_snapshots', 'id', snapshotIds);
+      remove('member_assessment_snapshots_v3', 'id', assessmentIds);
+      remove('system_analysis_snapshots_v2', 'id', systemSnapshotIds);
+      remove('derivation_dependencies', 'derived_id', derivedIds);
+      const depIds = [...documentIds, ...observationIds, ...noteIds];
+      remove('derivation_dependencies', 'dependency_id', depIds);
+
+      remove('concept_mapping_corrections', 'observation_id', observationIds);
+      remove('system_fact_links', 'observation_id', observationIds);
+      remove('observation_concept_mappings', 'observation_id', observationIds);
+      remove('observation_revisions', 'observation_id', observationIds);
+      remove('observations', 'id', observationIds);
+
+      this.db.prepare(`DELETE FROM clinical_statements WHERE person_id = ?`).run(personId);
+      if (documentIds.length > 0) {
+        remove('clinical_statements', 'document_id', documentIds);
+      }
+      this.db.prepare(`DELETE FROM user_notes WHERE person_id = ?`).run(personId);
+      this.db.prepare(`DELETE FROM person_context_revisions WHERE person_id = ?`).run(personId);
+      this.db.prepare(`DELETE FROM person_revisions WHERE person_id = ?`).run(personId);
+      this.db.prepare(`DELETE FROM person_name_aliases WHERE person_id = ?`).run(personId);
+
+      if (encounterIds.length > 0) {
+        remove('encounter_documents', 'encounter_id', encounterIds);
+      }
+      if (documentIds.length > 0) {
+        remove('encounter_documents', 'document_id', documentIds);
+      }
+      remove('encounters', 'id', encounterIds);
+
+      if (eventIds.length > 0) {
+        this.db.prepare(`UPDATE event_relation_changes SET parent_change_id = NULL WHERE person_id = ?`).run(personId);
+        this.db.prepare(`DELETE FROM event_relation_changes WHERE person_id = ? OR from_event_id IN (${marks(eventIds)}) OR to_event_id IN (${marks(eventIds)})`)
+          .run(personId, ...eventIds, ...eventIds);
+      } else {
+        this.db.prepare(`DELETE FROM event_relation_changes WHERE person_id = ?`).run(personId);
+      }
+
+      remove('report_metadata_revisions', 'report_id', reportIds);
+      remove('event_report_links', 'report_id', reportIds);
+      remove('event_report_links', 'event_id', eventIds);
+      remove('report_source_links', 'report_id', reportIds);
+      if (documentIds.length > 0) {
+        remove('report_source_links', 'document_id', documentIds);
+      }
+      remove('report_records', 'id', reportIds);
+      remove('health_events_v2', 'id', eventIds);
+      this.db.prepare(`DELETE FROM report_clinical_contexts WHERE person_id = ?`).run(personId);
+
+      if (documentIds.length > 0) {
+        remove('document_commits', 'document_id', documentIds);
+      }
+      remove('document_commits', 'publication_id', publicationIds);
+      remove('publication_events', 'id', publicationIds);
+
+      remove('source_manifest_spans', 'document_id', documentIds);
+      remove('source_manifests', 'document_id', documentIds);
+      remove('source_spans', 'document_id', documentIds);
+      remove('document_conversions', 'document_id', documentIds);
+      remove('documents', 'id', documentIds);
+
+      for (const acceptanceId of new Set(acceptanceIds)) {
+        this.db.prepare(`
+          DELETE FROM acceptance_decisions WHERE id = ?
+            AND NOT EXISTS(SELECT 1 FROM documents WHERE acceptance_id = ?)
+            AND NOT EXISTS(SELECT 1 FROM observation_revisions WHERE acceptance_id = ?)
+        `).run(acceptanceId, acceptanceId, acceptanceId);
+      }
+
+      // 撤销或移除仅归属该成员的授权记录
+      const allConsents = this.db.prepare(`SELECT id, scope_json FROM consents`).all() as Array<{ id: string; scope_json: string }>;
+      for (const consent of allConsents) {
+        try {
+          const scope = JSON.parse(consent.scope_json) as { personId?: string; personIds?: string[] };
+          const belongsOnlyToPerson = scope.personId === personId
+            || (Array.isArray(scope.personIds) && scope.personIds.length === 1 && scope.personIds[0] === personId);
+          if (belongsOnlyToPerson) {
+            this.db.prepare(`
+              DELETE FROM consents WHERE id = ?
+                AND NOT EXISTS(SELECT 1 FROM inbox_bindings WHERE consent_id = ?)
+                AND NOT EXISTS(SELECT 1 FROM ai_transmissions WHERE consent_id = ?)
+                AND NOT EXISTS(SELECT 1 FROM jobs WHERE json_valid(checkpoint_json) AND json_extract(checkpoint_json, '$.consentId') = ?)
+            `).run(consent.id, consent.id, consent.id, consent.id);
+          }
+        } catch { /* 保持其他授权不动 */ }
+      }
+
+      this.db.prepare(`DELETE FROM deleted_document_tombstones WHERE person_id = ?`).run(personId);
+
+      // 清理主库中无其他引用的 source_objects，并在未受恢复点引用时登记物理清理
+      for (const sourceObjectId of candidateSourceObjectIds) {
+        const stillReferenced = this.db.prepare(`
+          SELECT 1 WHERE EXISTS(SELECT 1 FROM documents WHERE source_object_id = ?)
+             OR EXISTS(SELECT 1 FROM document_conversions WHERE converted_source_object_id = ?)
+             OR EXISTS(SELECT 1 FROM source_manifests WHERE source_object_id = ?)
+             OR EXISTS(SELECT 1 FROM automatic_upload_intent_items WHERE source_object_id = ?)
+        `).get(sourceObjectId, sourceObjectId, sourceObjectId, sourceObjectId);
+        if (!stillReferenced) {
+          const obj = this.db.prepare(`SELECT sha256, vault_relative_path FROM source_objects WHERE id = ?`)
+            .get(sourceObjectId) as { sha256: string; vault_relative_path: string } | undefined;
+          this.db.prepare(`DELETE FROM source_occurrences WHERE source_object_id = ?`).run(sourceObjectId);
+          this.db.prepare(`DELETE FROM source_objects WHERE id = ?`).run(sourceObjectId);
+          if (obj && !recoveryPointDatabasesReferenceSource(this.schemaBackupDirectory, obj.sha256, obj.vault_relative_path)) {
+            filesToRemoveAfterCommit.push(join(this.vaultDirectory, obj.vault_relative_path));
+          }
+        }
+      }
+
+      const deletedPerson = this.db.prepare(`DELETE FROM persons WHERE id = ? AND archived_at IS NOT NULL`).run(personId);
+      if (deletedPerson.changes !== 1) throw new Error('PERSON_NOT_ARCHIVED');
+
+      const fkViolations = this.db.pragma('foreign_key_check') as unknown[];
+      if (fkViolations.length > 0) {
+        throw new Error('ARCHIVED_PERSON_FOREIGN_KEY_CONFLICT');
+      }
+
+      this.db.prepare(`
+        INSERT INTO audit_events (id, event_type, entity_id, summary, created_at)
+        VALUES (?, 'person.archived_deleted', NULL, '用户已彻底删除一名已归档成员及其关联个人记录', ?)
+      `).run(randomUUID(), deletedAt);
+    })();
+
+    for (const filePath of filesToRemoveAfterCommit) {
+      rmSync(filePath, { force: true });
+    }
+
+    return {
+      personId,
+      deletedDocumentCount,
+      deletedAt
+    };
+  }
+
   listManualNotes(personId?: string): ManualNote[] {
     const rows = this.db.prepare(`
       SELECT id, person_id, recorded_at, effective_date, immutable_text,
@@ -1556,6 +1998,198 @@ export class WorkspaceStore {
     });
     transaction();
     return this.listManualNotes(input.personId).find((note) => note.id === id)!;
+  }
+
+  updateManualNote(rawInput: UpdateManualNoteInput): ManualNote {
+    const input = updateManualNoteInputSchema.parse(rawInput);
+    const changedAt = this.now().toISOString();
+    let targetPersonId = '';
+
+    this.db.transaction(() => {
+      const existing = this.db.prepare(`
+        SELECT id, person_id, effective_date, immutable_text, structured_fields_json, revision
+        FROM user_notes WHERE id = ?
+      `).get(input.noteId) as {
+        id: string;
+        person_id: string;
+        effective_date: string | null;
+        immutable_text: string;
+        structured_fields_json: string;
+        revision: number;
+      } | undefined;
+      if (!existing) throw new Error('MANUAL_NOTE_NOT_FOUND');
+      if (input.personId && existing.person_id !== input.personId) {
+        throw new Error('MANUAL_NOTE_PERSON_MISMATCH');
+      }
+      targetPersonId = existing.person_id;
+
+      const actualContextRevision = this.getPersonRevision(targetPersonId, 'clinical_context_revision');
+      if (input.expectedContextRevision !== undefined && actualContextRevision !== input.expectedContextRevision) {
+        throw new RevisionConflictError(input.expectedContextRevision, actualContextRevision);
+      }
+      if (input.expectedRevision !== undefined && Number(existing.revision) !== input.expectedRevision) {
+        throw new RevisionConflictError(input.expectedRevision, Number(existing.revision));
+      }
+
+      const stored = JSON.parse(String(existing.structured_fields_json)) as Record<string, unknown>;
+      const previousKind = ['history', 'allergy', 'medication', 'self_measurement', 'goal', 'constraint', 'free_text'].includes(String(stored.kind))
+        ? (String(stored.kind) as ManualNote['kind'])
+        : 'free_text';
+      const previousFields = Object.fromEntries(
+        Object.entries(stored).filter(([key, value]) => key !== 'kind' && typeof value === 'string')
+      ) as Record<string, string>;
+
+      const nextKind = input.kind ?? previousKind;
+      const nextFields = input.structuredFields ?? previousFields;
+      const nextEffectiveDate = input.effectiveDate !== undefined ? input.effectiveDate : existing.effective_date;
+      const nextText = input.immutableText.trim();
+
+      const previousSystems = selectContextSystems({
+        kind: previousKind,
+        text: existing.immutable_text,
+        structuredFields: previousFields
+      }).systemIds;
+      const nextSystems = selectContextSystems({
+        kind: nextKind,
+        text: nextText,
+        structuredFields: nextFields
+      }).systemIds;
+      const affectedSystemIds = [...new Set([...previousSystems, ...nextSystems])];
+
+      this.db.prepare(`
+        UPDATE user_notes
+        SET effective_date = ?, immutable_text = ?, structured_fields_json = ?, revision = revision + 1
+        WHERE id = ?
+      `).run(
+        nextEffectiveDate,
+        nextText,
+        JSON.stringify({ kind: nextKind, ...nextFields }),
+        input.noteId
+      );
+
+      const nextContextRevision = actualContextRevision + 1;
+      this.db.prepare(`
+        INSERT INTO person_context_revisions (person_id, revision, payload_json, source_kind, changed_at)
+        VALUES (?, ?, ?, 'user_reported', ?)
+      `).run(
+        targetPersonId,
+        nextContextRevision,
+        JSON.stringify({ operation: 'manual_note_updated', noteId: input.noteId, kind: nextKind }),
+        changedAt
+      );
+      const personUpdate = this.db.prepare(`
+        UPDATE persons SET clinical_context_revision = ?
+        WHERE id = ? AND clinical_context_revision = ? AND archived_at IS NULL
+      `).run(nextContextRevision, targetPersonId, actualContextRevision);
+      if (personUpdate.changes !== 1) {
+        throw new RevisionConflictError(actualContextRevision, this.getPersonRevision(targetPersonId, 'clinical_context_revision'));
+      }
+
+      this.db.prepare(`UPDATE derived_snapshots SET status = 'stale' WHERE person_id = ? AND status = 'current'`).run(targetPersonId);
+      this.invalidateMemberAssessmentSnapshots(targetPersonId);
+      if (affectedSystemIds.length > 0) {
+        this.db.prepare(`
+          UPDATE system_analysis_snapshots_v2 SET status = 'stale'
+          WHERE person_id = ? AND status = 'current'
+            AND system_id IN (${affectedSystemIds.map(() => '?').join(',')})
+        `).run(targetPersonId, ...affectedSystemIds);
+      }
+
+      this.db.prepare(`
+        INSERT INTO audit_events (id, event_type, entity_id, summary, created_at)
+        VALUES (?, 'manual_note.updated', ?, '用户修改了一条本人补充记录', ?)
+      `).run(randomUUID(), input.noteId, changedAt);
+    })();
+
+    const updated = this.listManualNotes(targetPersonId).find((note) => note.id === input.noteId);
+    if (!updated) throw new Error('MANUAL_NOTE_NOT_FOUND');
+    return updated;
+  }
+
+  deleteManualNote(rawInput: string | DeleteManualNoteInput): DeleteManualNoteReceipt {
+    const parsed = deleteManualNoteInputSchema.parse(rawInput);
+    const normalized = typeof parsed === 'string' ? { noteId: parsed } : parsed;
+    const deletedAt = this.now().toISOString();
+    let targetPersonId = '';
+    let nextContextRevision = 0;
+
+    this.db.transaction(() => {
+      const existing = this.db.prepare(`
+        SELECT id, person_id, immutable_text, structured_fields_json
+        FROM user_notes WHERE id = ?
+      `).get(normalized.noteId) as {
+        id: string;
+        person_id: string;
+        immutable_text: string;
+        structured_fields_json: string;
+      } | undefined;
+      if (!existing) throw new Error('MANUAL_NOTE_NOT_FOUND');
+      if (normalized.personId && existing.person_id !== normalized.personId) {
+        throw new Error('MANUAL_NOTE_PERSON_MISMATCH');
+      }
+      targetPersonId = existing.person_id;
+
+      const actualContextRevision = this.getPersonRevision(targetPersonId, 'clinical_context_revision');
+      if (normalized.expectedContextRevision !== undefined && actualContextRevision !== normalized.expectedContextRevision) {
+        throw new RevisionConflictError(normalized.expectedContextRevision, actualContextRevision);
+      }
+
+      const stored = JSON.parse(String(existing.structured_fields_json)) as Record<string, unknown>;
+      const previousKind = ['history', 'allergy', 'medication', 'self_measurement', 'goal', 'constraint', 'free_text'].includes(String(stored.kind))
+        ? (String(stored.kind) as ManualNote['kind'])
+        : 'free_text';
+      const previousFields = Object.fromEntries(
+        Object.entries(stored).filter(([key, value]) => key !== 'kind' && typeof value === 'string')
+      ) as Record<string, string>;
+      const affectedSystemIds = selectContextSystems({
+        kind: previousKind,
+        text: existing.immutable_text,
+        structuredFields: previousFields
+      }).systemIds;
+
+      this.db.prepare(`DELETE FROM derivation_dependencies WHERE dependency_id = ?`).run(normalized.noteId);
+      this.db.prepare(`DELETE FROM user_notes WHERE id = ?`).run(normalized.noteId);
+
+      nextContextRevision = actualContextRevision + 1;
+      this.db.prepare(`
+        INSERT INTO person_context_revisions (person_id, revision, payload_json, source_kind, changed_at)
+        VALUES (?, ?, ?, 'user_reported', ?)
+      `).run(
+        targetPersonId,
+        nextContextRevision,
+        JSON.stringify({ operation: 'manual_note_deleted', noteId: normalized.noteId, kind: previousKind }),
+        deletedAt
+      );
+      const personUpdate = this.db.prepare(`
+        UPDATE persons SET clinical_context_revision = ?
+        WHERE id = ? AND clinical_context_revision = ? AND archived_at IS NULL
+      `).run(nextContextRevision, targetPersonId, actualContextRevision);
+      if (personUpdate.changes !== 1) {
+        throw new RevisionConflictError(actualContextRevision, this.getPersonRevision(targetPersonId, 'clinical_context_revision'));
+      }
+
+      this.db.prepare(`UPDATE derived_snapshots SET status = 'stale' WHERE person_id = ? AND status = 'current'`).run(targetPersonId);
+      this.invalidateMemberAssessmentSnapshots(targetPersonId);
+      if (affectedSystemIds.length > 0) {
+        this.db.prepare(`
+          UPDATE system_analysis_snapshots_v2 SET status = 'stale'
+          WHERE person_id = ? AND status = 'current'
+            AND system_id IN (${affectedSystemIds.map(() => '?').join(',')})
+        `).run(targetPersonId, ...affectedSystemIds);
+      }
+
+      this.db.prepare(`
+        INSERT INTO audit_events (id, event_type, entity_id, summary, created_at)
+        VALUES (?, 'manual_note.deleted', ?, '用户删除了一条本人补充记录', ?)
+      `).run(randomUUID(), normalized.noteId, deletedAt);
+    })();
+
+    return {
+      noteId: normalized.noteId,
+      personId: targetPersonId,
+      clinicalContextRevision: nextContextRevision,
+      deletedAt
+    };
   }
 
   listActionItems(personId?: string): ActionItem[] {
@@ -2364,7 +2998,7 @@ export class WorkspaceStore {
     });
   }
 
-  saveSourceManifest(manifest: SourceManifest): void {
+  saveSourceManifest(manifest: SourceManifest, options?: { replaceLegacyVisualForJob: JobExecutionGuard }): void {
     sourceManifestSchema.parse(manifest);
     const transaction = this.db.transaction(() => {
       const document = this.db.prepare(`SELECT id FROM documents WHERE id = ? AND source_object_id = ?`)
@@ -2372,7 +3006,24 @@ export class WorkspaceStore {
       if (!document) throw new Error('DOCUMENT_SOURCE_MISMATCH');
       const existing = this.db.prepare(`SELECT COUNT(*) AS count FROM source_spans WHERE document_id = ?`)
         .get(document.id) as { count: number };
-      if (existing.count > 0) throw new Error('SOURCE_MANIFEST_ALREADY_EXISTS');
+      const guard = options?.replaceLegacyVisualForJob;
+      if (guard) {
+        this.assertJobExecutionActive(guard, document.id);
+        const current = this.getDocumentExtractionBundle(document.id).manifest;
+        // 换用经原件哈希校验的空白页骨架。旧证据行仍供历史事实和审计读取。
+        if (this.getJobReportSupplementScope(guard, document.id) || this.isDateCorrectionJob(guard.jobId)
+          || !hasLegacyVisualTranscription(current) || current.sha256 !== manifest.sha256
+          || current.mediaType !== manifest.mediaType || current.sourceObjectId !== manifest.sourceObjectId
+          || manifest.normalizerVersion !== 'direct-original-preparation-v1' || manifest.spans.length !== manifest.totalUnits
+          || manifest.coveredUnitIndexes.length !== manifest.totalUnits || manifest.coveredUnitIndexes.some((unit, i) => unit !== i)
+          || manifest.spans.some((span, i) => span.spanKind !== 'image' || span.page !== i + 1
+            || span.blockId !== `direct-original-page:${i + 1}` || span.readability !== 'unreadable'
+            || span.quote !== null || span.lineStart !== null || span.lineEnd !== null || span.modelEvidence || span.visualEvidence)) {
+          throw new Error('DIRECT_ORIGINAL_LEGACY_MANIFEST_SCOPE_CHANGED');
+        }
+        this.db.prepare('DELETE FROM source_manifest_spans WHERE document_id=?').run(document.id);
+        this.db.prepare('DELETE FROM source_manifests WHERE document_id=?').run(document.id);
+      } else if (existing.count > 0) throw new Error('SOURCE_MANIFEST_ALREADY_EXISTS');
       this.db.prepare(`
         INSERT INTO source_manifests (
           document_id, manifest_id, source_object_id, sha256, media_type,
@@ -2389,6 +3040,7 @@ export class WorkspaceStore {
           id, document_id, span_kind, page_number, block_id, line_start, line_end,
           quote, readability, normalizer_version, visual_evidence_json, model_evidence_json
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ${guard ? 'ON CONFLICT(id) DO NOTHING' : ''}
       `);
       for (const span of manifest.spans) {
         if (span.documentId !== document.id) throw new Error('SOURCE_SPAN_DOCUMENT_MISMATCH');
@@ -2401,10 +3053,13 @@ export class WorkspaceStore {
         this.db.prepare(`INSERT INTO source_manifest_spans (document_id, source_span_id) VALUES (?, ?)`)
           .run(document.id, span.id);
       }
+      if (guard && stableHash(this.getDocumentExtractionBundle(document.id).manifest.spans) !== stableHash(manifest.spans)) {
+        throw new Error('DIRECT_ORIGINAL_LEGACY_PAGE_ID_COLLISION');
+      }
       this.db.prepare(`
         INSERT INTO audit_events (id, event_type, entity_id, summary, created_at)
-        VALUES (?, 'source_manifest.created', ?, ?, ?)
-      `).run(randomUUID(), document.id, `已建立 ${manifest.spans.length} 条证据定位`, this.now().toISOString());
+        VALUES (?, ?, ?, ?, ?)
+      `).run(randomUUID(), guard ? 'source_manifest.reprocessed' : 'source_manifest.created', document.id, `已建立 ${manifest.spans.length} 条证据定位`, this.now().toISOString());
     });
     transaction();
   }
@@ -2456,6 +3111,7 @@ export class WorkspaceStore {
           || !isSupportedDirectOriginalExtractionModel(model.modelId) || model.modelId !== attempt.model
           || model.originalSha256 !== manifest.sha256 || model.originalSourceObjectId !== manifest.sourceObjectId
           || !parent || parent.modelEvidence || parent.visualEvidence || parent.page !== span.page
+          || model.pdfTextLocation && (manifest.mediaType !== 'application/pdf' || model.inputKind !== 'image')
           || span.spanKind !== 'block' || span.blockId !== `model-original-excerpt:${parent.id}`
           || span.visualEvidence || !span.quote?.trim()
           || span.readability !== (model.clarity === 'clear' ? 'clear' : 'partial')
@@ -2792,10 +3448,21 @@ export class WorkspaceStore {
     return transaction();
   }
 
-  deleteDocument(input: { documentId: string; retainedByRecoveryPoint: boolean }): DeleteDocumentReceipt {
+  /** 返回主库现存全部引用的 vault/ 相对路径与 SHA-256 哈希（含原件与转换件） */
+  listReferencedVaultFiles(): VaultFileReference[] {
+    return collectDatabaseVaultReferences(this.db).items;
+  }
+
+  deleteDocument(input: {
+    documentId: string;
+    retainedByRecoveryPoint: boolean;
+    convertedRetainedByRecoveryPoint?: boolean;
+  }): DeleteDocumentReceipt {
     const document = this.db.prepare(`
       SELECT d.person_id, d.source_object_id, so.sha256, so.media_type, so.vault_relative_path,
-             dc.converted_source_object_id, converted.vault_relative_path AS converted_vault_relative_path,
+             dc.converted_source_object_id,
+             converted.sha256 AS converted_sha256,
+             converted.vault_relative_path AS converted_vault_relative_path,
              (SELECT display_name FROM source_occurrences occ
               WHERE occ.source_object_id = d.source_object_id
               ORDER BY occ.last_seen DESC LIMIT 1) AS display_name
@@ -2811,6 +3478,7 @@ export class WorkspaceStore {
       vault_relative_path: string;
       display_name: string | null;
       converted_source_object_id: string | null;
+      converted_sha256: string | null;
       converted_vault_relative_path: string | null;
     } | undefined;
     if (!document) throw new Error('DOCUMENT_NOT_FOUND');
@@ -2846,9 +3514,22 @@ export class WorkspaceStore {
       ? join(this.vaultDirectory, document.converted_vault_relative_path)
       : null;
     const convertedQuarantinePath = convertedSourcePath ? `${convertedSourcePath}.${randomUUID()}.deleting` : null;
-    const shouldDeleteRaw = removeSourceObject && !input.retainedByRecoveryPoint;
-    if (shouldDeleteRaw) renameSync(sourcePath, quarantinePath);
-    if (removeConvertedSourceObject && convertedSourcePath && convertedQuarantinePath) {
+
+    const rawRetained = input.retainedByRecoveryPoint
+      || recoveryPointDatabasesReferenceSource(this.schemaBackupDirectory, document.sha256, document.vault_relative_path);
+    const convertedRetained = input.convertedRetainedByRecoveryPoint
+      ?? (input.retainedByRecoveryPoint
+        || (document.converted_sha256
+          ? recoveryPointDatabasesReferenceSource(this.schemaBackupDirectory, document.converted_sha256, document.converted_vault_relative_path)
+          : false));
+
+    const shouldDeleteRaw = removeSourceObject && !rawRetained;
+    const shouldDeleteConverted = removeConvertedSourceObject && !convertedRetained;
+    const rawQuarantined = shouldDeleteRaw && existsSync(sourcePath);
+    const convertedQuarantined = Boolean(shouldDeleteConverted && convertedSourcePath && convertedQuarantinePath && existsSync(convertedSourcePath));
+
+    if (rawQuarantined) renameSync(sourcePath, quarantinePath);
+    if (convertedQuarantined && convertedSourcePath && convertedQuarantinePath) {
       renameSync(convertedSourcePath, convertedQuarantinePath);
     }
 
@@ -2879,15 +3560,42 @@ export class WorkspaceStore {
         `).all(...reportIds) as Array<{ event_id: string }>;
 
         if (document.person_id) {
-          // 成员级综合可能引用这份资料；当前工作区无法安全地只删单份引用，故清除该成员整代 V3 正文及其采纳行动。
-          const assessmentActions = this.db.prepare(`
+          // 仅清理尚未被用户采纳且无用户手设排期的纯系统建议草稿（status = 'suggested' 且 due_date IS NULL），
+          // 保留用户已排期/已采纳/已完成（status IN ('planned', 'completed') 或带有 due_date）的复查计划！
+          const draftAssessmentActions = this.db.prepare(`
             SELECT id FROM action_items
-            WHERE person_id = ? AND source_ref LIKE ?
+            WHERE person_id = ?
+              AND (source_ref LIKE ? OR source_ref LIKE 'member_assessment_v3:%')
+              AND status = 'suggested'
+              AND due_date IS NULL
           `).all(document.person_id, `${assessmentActionSourcePrefix}%`) as Array<{ id: string }>;
-          for (const action of assessmentActions) {
+          for (const action of draftAssessmentActions) {
             this.db.prepare(`DELETE FROM action_events WHERE action_id = ?`).run(action.id);
             this.db.prepare(`DELETE FROM action_items WHERE id = ?`).run(action.id);
           }
+
+          // 对保留下来的已采纳/已排期/已完成行动，剥离指向当前已删除文档的证据引用，避免悬空引用
+          const retainedAssessmentActions = this.db.prepare(`
+            SELECT id, source_ref FROM action_items
+            WHERE person_id = ? AND source_ref LIKE ?
+          `).all(document.person_id, `${assessmentActionSourcePrefix}%`) as Array<{ id: string; source_ref: string | null }>;
+          for (const retained of retainedAssessmentActions) {
+            if (!retained.source_ref?.startsWith(assessmentActionSourcePrefix)) continue;
+            try {
+              const payload = JSON.parse(retained.source_ref.slice(assessmentActionSourcePrefix.length)) as Record<string, unknown>;
+              if (Array.isArray(payload.evidenceRefs)) {
+                const filteredRefs = payload.evidenceRefs.filter((ref) => {
+                  if (!ref || typeof ref !== 'object') return true;
+                  return (ref as { documentId?: unknown }).documentId !== input.documentId;
+                });
+                if (filteredRefs.length !== payload.evidenceRefs.length) {
+                  const updatedSourceRef = `${assessmentActionSourcePrefix}${JSON.stringify({ ...payload, evidenceRefs: filteredRefs })}`;
+                  this.db.prepare(`UPDATE action_items SET source_ref = ? WHERE id = ?`).run(updatedSourceRef, retained.id);
+                }
+              }
+            } catch { /* 非 JSON 格式 source_ref 保持不动 */ }
+          }
+
           this.db.prepare(`DELETE FROM member_assessment_snapshots_v3 WHERE person_id = ?`).run(document.person_id);
           const snapshotRows = this.db.prepare(`SELECT id FROM derived_snapshots WHERE person_id = ?`).all(document.person_id) as Array<{ id: string }>;
           for (const snapshot of snapshotRows) this.db.prepare(`DELETE FROM snapshot_evidence WHERE snapshot_id = ?`).run(snapshot.id);
@@ -2923,7 +3631,13 @@ export class WorkspaceStore {
         this.db.prepare(`UPDATE jobs SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL, updated_at = ? WHERE status = 'failed' AND checkpoint_json LIKE ?`).run(deletedAt, `%${input.documentId}%`);
         const sourceRefs = [input.documentId, ...observationIds];
         for (const sourceRef of sourceRefs) {
-          const actionRows = this.db.prepare(`SELECT id FROM action_items WHERE origin != 'user_created' AND source_ref = ?`).all(sourceRef) as Array<{ id: string }>;
+          const actionRows = this.db.prepare(`
+            SELECT id FROM action_items
+            WHERE origin != 'user_created'
+              AND source_ref = ?
+              AND status NOT IN ('planned', 'completed')
+              AND due_date IS NULL
+          `).all(sourceRef) as Array<{ id: string }>;
           for (const action of actionRows) {
             this.db.prepare(`DELETE FROM action_events WHERE action_id = ?`).run(action.id);
             this.db.prepare(`DELETE FROM action_items WHERE id = ?`).run(action.id);
@@ -3005,11 +3719,11 @@ export class WorkspaceStore {
         `).run(randomUUID(), deletedAt);
       });
       transaction();
-      if (shouldDeleteRaw) rmSync(quarantinePath, { force: true });
-      if (removeConvertedSourceObject && convertedQuarantinePath) rmSync(convertedQuarantinePath, { force: true });
+      if (rawQuarantined) rmSync(quarantinePath, { force: true });
+      if (convertedQuarantined && convertedQuarantinePath) rmSync(convertedQuarantinePath, { force: true });
     } catch (error) {
-      if (shouldDeleteRaw) renameSync(quarantinePath, sourcePath);
-      if (removeConvertedSourceObject && convertedSourcePath && convertedQuarantinePath) {
+      if (rawQuarantined) renameSync(quarantinePath, sourcePath);
+      if (convertedQuarantined && convertedSourcePath && convertedQuarantinePath) {
         renameSync(convertedQuarantinePath, convertedSourcePath);
       }
       throw error;
@@ -3018,7 +3732,7 @@ export class WorkspaceStore {
       sourceHash: document.sha256,
       currentWorkspaceRemoved: true,
       rawObjectDeleted: shouldDeleteRaw,
-      retainedByRecoveryPoint: removeSourceObject && input.retainedByRecoveryPoint
+      retainedByRecoveryPoint: removeSourceObject && rawRetained
     };
   }
 
@@ -3368,6 +4082,7 @@ export class WorkspaceStore {
             candidateOptions?: ObservationCandidate[];
             readingAudit?: ReportReadingAudit;
             candidateDiffs?: ReviewCandidateDiff[];
+            fieldReviews?: DirectOriginalFieldAdmissionReview[];
             reportedName?: string;
             reasonCodes?: string[];
             attemptId?: string;
@@ -3385,6 +4100,7 @@ export class WorkspaceStore {
         candidateOptions: payload.candidateOptions ?? [],
         ...(reportReadingAuditSchema.safeParse(payload.readingAudit).success ? { readingAudit: payload.readingAudit! } : {}),
         candidateDiffs: payload.candidateDiffs ?? [],
+        ...(payload.fieldReviews?.length ? { fieldReviews: payload.fieldReviews } : {}),
         reportedName: payload.reportedName ?? null,
         reasonCodes: payload.reasonCodes ?? [],
         jobId: row.job_id === null ? null : String(row.job_id),
@@ -3917,7 +4633,7 @@ export class WorkspaceStore {
     const rows = this.db.prepare(`
       SELECT p.id AS person_id, MIN(d.id) AS document_id
       FROM persons p
-      JOIN observations o ON o.person_id = p.id
+      JOIN active_observations o ON o.person_id = p.id
       JOIN source_spans ss ON ss.id = (
         SELECT r.source_span_id FROM observation_revisions r
         WHERE r.observation_id = o.id AND r.revision = o.current_revision
@@ -4006,7 +4722,7 @@ export class WorkspaceStore {
     accountFingerprint: string | null;
     consentVersion: number;
     /** 授权时确认的数据接收方；缺省为既有 Codex 路径。 */
-    recipient?: AiDataRecipient;
+    recipient?: AiDataRecipient | (string & {});
   }): InboxBindingSummary {
     const bindingId = randomUUID();
     const consentId = randomUUID();
@@ -4336,7 +5052,7 @@ export class WorkspaceStore {
       FROM documents d JOIN persons p ON p.id=d.person_id
       JOIN source_spans s ON s.document_id=d.id
       JOIN observation_revisions r ON r.source_span_id=s.id
-      JOIN observations o ON o.id=r.observation_id AND o.current_revision=r.revision AND o.person_id=d.person_id
+      JOIN active_observations o ON o.id=r.observation_id AND o.current_revision=r.revision AND o.person_id=d.person_id
       JOIN acceptance_decisions a ON a.id=r.acceptance_id
       WHERE d.status='completed' AND d.excluded_from_analysis=0 AND p.archived_at IS NULL
         AND r.clinical_date IS NULL AND r.value_kind IN ('numeric','qualitative') AND a.actor='policy'
@@ -4482,7 +5198,7 @@ export class WorkspaceStore {
     }
     const assertRepairConsent = (consentId: string | null | undefined): void => {
       const consent = consentId ? this.db.prepare(`SELECT scope_json, account_fingerprint FROM consents
-        WHERE id=? AND revoked_at IS NULL AND recipient IN ('OpenAI/Codex','Google/Antigravity') AND purpose='manual_health_report_processing'`)
+        WHERE id=? AND revoked_at IS NULL AND length(trim(recipient)) > 0 AND purpose='manual_health_report_processing'`)
         .get(consentId) as { scope_json: string; account_fingerprint: string | null } | undefined : undefined;
       const scope = consent ? JSON.parse(consent.scope_json) as { type?: string; documentIds?: string[]; personIds?: string[]; stages?: string[] } : null;
       if (!consent?.account_fingerprint || !scope || scope.type !== 'manual_batch'
@@ -4626,7 +5342,7 @@ export class WorkspaceStore {
     promptVersion: string;
     rulesVersion: string;
     authorizationEpoch: number;
-    recipient?: AiDataRecipient;
+    recipient?: AiDataRecipient | (string & {});
   }): { batchId: string; idempotent: boolean } {
     return this.db.transaction(() => {
       if (input.authorizationEpoch !== this.getAutomaticUploadAuthorizationEpoch()) {
@@ -4800,7 +5516,7 @@ export class WorkspaceStore {
     assessmentOnly?: true;
     dateCorrectionDocumentId?: string;
     supplementScopes?: ReportSupplementScope[];
-    recipient?: AiDataRecipient;
+    recipient?: AiDataRecipient | (string & {});
   }): string {
     if (input.supplementScopes?.length && (input.assessmentOnly || input.dateCorrectionDocumentId
       || input.supplementScopes.some(scope => !input.documentIds.includes(scope.documentId)
@@ -4870,7 +5586,7 @@ export class WorkspaceStore {
     if (!document || document.excluded_from_analysis || document.status !== 'completed' || !this.isDocumentCommitted(documentId)) {
       throw new Error('DATE_CORRECTION_DOCUMENT_NOT_ELIGIBLE');
     }
-    const observations = this.db.prepare(`SELECT o.id,o.current_revision FROM observations o
+    const observations = this.db.prepare(`SELECT o.id,o.current_revision FROM active_observations o
       JOIN observation_revisions r ON r.observation_id=o.id AND r.revision=o.current_revision
       JOIN source_spans s ON s.id=r.source_span_id WHERE s.document_id=? AND o.person_id=? ORDER BY o.id`)
       .all(documentId, document.person_id);
@@ -4926,7 +5642,7 @@ export class WorkspaceStore {
   private storedDateCorrectionFacts(personId: string, documentId: string): Array<{ observationId: string;
     binding: ResolvedReportSourceBinding | null; dateEvidence: PublishedObservationInput['evidence']; observation: PublishedObservationInput }> {
     const values = this.db.prepare(`SELECT o.id,o.concept_key,o.original_name,o.model_standard_name_candidate,r.*
-      FROM observations o JOIN observation_revisions r ON r.observation_id=o.id AND r.revision=o.current_revision
+      FROM active_observations o JOIN observation_revisions r ON r.observation_id=o.id AND r.revision=o.current_revision
       JOIN source_spans s ON s.id=r.source_span_id WHERE o.person_id=? AND s.document_id=? ORDER BY o.id`)
       .all(personId, documentId) as Array<StoredReconciliationObservationRow & { acceptance_id: string;
         model_standard_name_candidate: string | null; date_evidence_json: string }>;
@@ -5296,12 +6012,16 @@ export class WorkspaceStore {
         modelBusyRetry?: unknown;
         requestLimitRecovery?: boolean;
         assessmentPhaseHandoff?: { version?: unknown; analysisAiPreferences?: unknown };
+        sleepResumeAiPreferences?: unknown;
+        assessmentRestartAfter?: string;
       } : {};
       const busyRetry = parseModelBusyRetryState(checkpoint.modelBusyRetry);
-      const phasePreferences = checkpoint.assessmentPhaseHandoff === undefined ? null
-        : checkpoint.assessmentPhaseHandoff?.version === 1
-          ? aiPreferencesSchema.safeParse(checkpoint.assessmentPhaseHandoff.analysisAiPreferences) : null;
-      if (checkpoint.assessmentPhaseHandoff !== undefined && !phasePreferences?.success) {
+      const phasePreferences = checkpoint.assessmentPhaseHandoff !== undefined
+        ? (checkpoint.assessmentPhaseHandoff?.version === 1
+          ? aiPreferencesSchema.safeParse(checkpoint.assessmentPhaseHandoff.analysisAiPreferences) : null)
+        : (checkpoint.sleepResumeAiPreferences === undefined ? null : aiPreferencesSchema.safeParse(checkpoint.sleepResumeAiPreferences));
+      if ((checkpoint.assessmentPhaseHandoff !== undefined || checkpoint.sleepResumeAiPreferences !== undefined)
+        && !phasePreferences?.success) {
         this.db.prepare(`UPDATE jobs SET status='waiting_user',updated_at=? WHERE id=?`).run(this.now().toISOString(), row.id);
         continue;
       }
@@ -5386,6 +6106,7 @@ export class WorkspaceStore {
         stage: row.stage,
         ...(checkpoint.requestLimitRecovery === true ? { requestLimitRecovery: true } : {}),
         ...(phasePreferences?.success ? { phaseAnalysisAiPreferences: phasePreferences.data } : {}),
+        ...(typeof checkpoint.assessmentRestartAfter === 'string' ? { assessmentRestartAfter: checkpoint.assessmentRestartAfter } : {}),
         ...(busyRetry ? { modelBusyRetry: busyRetry } : {})
       };
       }
@@ -5478,6 +6199,22 @@ export class WorkspaceStore {
     return transaction.immediate();
   }
 
+  /** 关闭本次执行并保存原授权、处理阶段、模型和全部断点，唤醒后按正常队列规则重新领取。 */
+  requeueJobAfterDeviceSleep(input: { guard: JobExecutionGuard; analysisAiPreferences: AiPreferences;
+    usage?: Parameters<WorkspaceStore['finishJobAttempt']>[0]['usage'] }): void {
+    this.db.transaction(() => {
+      this.assertJobExecutionActive(input.guard);
+      const timestamp = this.now().toISOString();
+      const preferences = aiPreferencesSchema.parse(input.analysisAiPreferences);
+      const updated = this.db.prepare(`UPDATE jobs SET status='queued',lease_owner=NULL,lease_expires_at=NULL,
+        checkpoint_json=json_set(checkpoint_json,'$.sleepResumeAiPreferences',json(?)),updated_at=?
+        WHERE id=? AND status='running'`).run(JSON.stringify(preferences), timestamp, input.guard.jobId);
+      if (updated.changes !== 1) throw new Error('JOB_EXECUTION_INACTIVE');
+      this.finishJobAttempt({ attemptId: input.guard.attemptId, status: 'retry_wait', errorCode: 'JOB_DEVICE_SLEEP_INTERRUPTED',
+        ...(input.usage === undefined ? {} : { usage: input.usage }) });
+    }).immediate();
+  }
+
   requeueWaitingJobs(status: 'waiting_auth' | 'waiting_quota', accountFingerprint?: string): number {
     // 通用额度可用不证明本模型/范围的明确用量上限已解除；这类任务只由本人主动继续。
     const result = this.db.prepare(`
@@ -5504,6 +6241,147 @@ export class WorkspaceStore {
         ), '') <> 'CODEX_QUOTA_EXHAUSTED')
     `).run(status, this.now().toISOString(), status, accountFingerprint ?? null, accountFingerprint ?? null, status, status);
     return result.changes;
+  }
+
+  /**
+   * 为切换 AI 服务后等待确认新数据接收方的任务签发新 Consent 并清理旧接收方未终态恢复记录。
+   * 保留原任务的文档与成员范围、已提交事实与已完成单元，不跨接收方复用未完成的半途会话。
+   */
+  private issueRecipientReauthorizedConsent(input: {
+    jobId: string;
+    checkpoint: Record<string, unknown>;
+    confirmedDataRecipient: string;
+    accountFingerprint: string;
+    consentVersion?: number;
+    reauthorizedConsentMap?: Map<string, string>;
+  }): string {
+    const recipient = input.confirmedDataRecipient.trim();
+    const fingerprint = input.accountFingerprint.trim();
+    if (!recipient) throw new Error('CONSENT_RECIPIENT_REQUIRED');
+    if (!fingerprint) throw new Error('ACCOUNT_FINGERPRINT_REQUIRED');
+    const oldConsentId = typeof input.checkpoint.consentId === 'string' ? input.checkpoint.consentId : null;
+    if (!oldConsentId) throw new Error('CONSENT_NOT_FOUND');
+    const existingConsent = this.db.prepare(`
+      SELECT id, scope_json, recipient, purpose, version, revoked_at
+      FROM consents WHERE id = ?
+    `).get(oldConsentId) as {
+      id: string;
+      scope_json: string;
+      recipient: string;
+      purpose: string;
+      version: number;
+      revoked_at: string | null;
+    } | undefined;
+    if (!existingConsent || existingConsent.revoked_at !== null) throw new Error('CONSENT_REVOKED');
+    const nextVersion = input.consentVersion ?? existingConsent.version;
+    if (!Number.isInteger(nextVersion) || nextVersion < 1) throw new Error('CONSENT_VERSION_INVALID');
+    const timestamp = this.now().toISOString();
+
+    let nextConsentId = input.reauthorizedConsentMap?.get(oldConsentId);
+    if (!nextConsentId) {
+      nextConsentId = randomUUID();
+      this.db.prepare(`
+        INSERT INTO consents (
+          id, scope_json, recipient, purpose, account_fingerprint, version, granted_at, revoked_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+      `).run(
+        nextConsentId,
+        existingConsent.scope_json,
+        recipient,
+        existingConsent.purpose,
+        fingerprint,
+        nextVersion,
+        timestamp
+      );
+      input.reauthorizedConsentMap?.set(oldConsentId, nextConsentId);
+      if (input.checkpoint.authorizationType === 'scheduled') {
+        this.db.prepare(`UPDATE inbox_bindings SET consent_id = ? WHERE consent_id = ? AND enabled = 1`)
+          .run(nextConsentId, oldConsentId);
+      }
+    }
+
+    input.checkpoint.consentId = nextConsentId;
+    if (input.checkpoint.runtimeTurns && typeof input.checkpoint.runtimeTurns === 'object') {
+      const turns = input.checkpoint.runtimeTurns as Record<string, {
+        consentId?: string;
+        accountFingerprint?: string;
+        state?: unknown;
+      }>;
+      for (const [signature, entry] of Object.entries(turns)) {
+        if (!entry || entry.consentId !== oldConsentId) continue;
+        const parsed = runtimeTurnRecoverySchema.safeParse(entry.state);
+        if (!parsed.success || !['turn_terminal', 'superseded'].includes(parsed.data.phase)) {
+          delete turns[signature];
+        }
+      }
+    }
+
+    this.db.prepare(`
+      INSERT INTO audit_events (id, event_type, entity_id, summary, created_at)
+      VALUES (?, 'consent.recipient_reauthorized', ?, ?, ?)
+    `).run(
+      randomUUID(),
+      input.jobId,
+      `已确认切换 AI 服务接收方（${recipient}），重新签发处理授权并继续未完成任务`,
+      timestamp
+    );
+    return nextConsentId;
+  }
+
+  requeueRecipientMismatchJobs(
+    confirmedDataRecipient: string,
+    accountFingerprint: string,
+    consentVersion = 1
+  ): number {
+    const recipient = confirmedDataRecipient.trim();
+    const fingerprint = accountFingerprint.trim();
+    if (!recipient || !fingerprint) return 0;
+    return this.db.transaction(() => {
+      const candidates = this.db.prepare(`
+        SELECT j.id, j.checkpoint_json
+        FROM jobs j
+        WHERE j.status = 'waiting_user'
+          AND COALESCE((
+            SELECT a.error_code FROM job_attempts a WHERE a.job_id = j.id
+            ORDER BY a.started_at DESC, a.rowid DESC LIMIT 1
+          ), '') = 'CONSENT_RECIPIENT_MISMATCH'
+        ORDER BY j.created_at, j.id
+      `).all() as Array<{ id: string; checkpoint_json: string | null }>;
+      if (candidates.length === 0) return 0;
+      const reauthorizedConsentMap = new Map<string, string>();
+      const timestamp = this.now().toISOString();
+      let requeued = 0;
+      for (const candidate of candidates) {
+        let checkpoint: Record<string, unknown>;
+        try {
+          checkpoint = candidate.checkpoint_json ? JSON.parse(candidate.checkpoint_json) as Record<string, unknown> : {};
+        } catch {
+          continue;
+        }
+        if (checkpoint.cancelRequested === true) continue;
+        try {
+          this.issueRecipientReauthorizedConsent({
+            jobId: candidate.id,
+            checkpoint,
+            confirmedDataRecipient: recipient,
+            accountFingerprint: fingerprint,
+            consentVersion,
+            reauthorizedConsentMap
+          });
+        } catch {
+          continue;
+        }
+        delete checkpoint.modelBusyRetry;
+        const updated = this.db.prepare(`
+          UPDATE jobs
+          SET status = 'queued', lease_owner = NULL, lease_expires_at = NULL,
+              checkpoint_json = ?, updated_at = ?
+          WHERE id = ? AND status = 'waiting_user'
+        `).run(JSON.stringify(checkpoint), timestamp, candidate.id);
+        requeued += updated.changes;
+      }
+      return requeued;
+    })();
   }
 
   hasDueModelBusyRetry(): boolean {
@@ -5624,6 +6502,17 @@ export class WorkspaceStore {
     })();
   }
 
+  /** 判断当前任务的原件范围是否已开始派发或保存。其他任务的传输不会影响新规划。 */
+  hasJobDocumentExtractionActivity(guard: JobExecutionGuard, documentId: string): boolean {
+    this.assertJobExecutionActive(guard, documentId);
+    const row = this.db.prepare('SELECT checkpoint_json FROM jobs WHERE id=?').get(guard.jobId) as { checkpoint_json: string };
+    const checkpoint = JSON.parse(row.checkpoint_json) as { extractionChunks?: Record<string, Record<string, ExtractionChunkCheckpoint>> };
+    if (Object.values(checkpoint.extractionChunks?.[documentId] ?? {})
+      .some(chunk => chunk.consentId === guard.consentId && chunk.documentId === documentId)) return true;
+    return Boolean(this.db.prepare(`SELECT 1 FROM ai_transmissions
+      WHERE job_id=? AND consent_id=? AND document_id=? AND stage='extract' LIMIT 1`).get(guard.jobId, guard.consentId, documentId));
+  }
+
   /** 仅返回续跑调度提示，不授予来源接纳能力；原件、签名和证明仍由原流程完整复验。 */
   getJobSourceRefinementResumeDocumentIds(guard: JobExecutionGuard): string[] {
     return this.db.transaction(() => {
@@ -5666,6 +6555,7 @@ export class WorkspaceStore {
     threadId: string;
     turnId: string;
     extractionTurnId: string;
+    verifiedProgress?: true;
   }): void {
     this.db.transaction(() => {
       this.assertJobExecutionActive(input.guard, input.documentId);
@@ -5675,6 +6565,10 @@ export class WorkspaceStore {
       const checkpoint = row.checkpoint_json ? JSON.parse(row.checkpoint_json) as Record<string, unknown> : {};
       const chunks = (checkpoint.extractionChunks ?? {}) as Record<string, Record<string, ExtractionChunkCheckpoint>>;
       const byDocument = chunks[input.documentId] ?? {};
+      // 一般繁忙在核对推进后重置。曾有网关拒绝的作业继续串行，计数留在各自请求的回执中。
+      const busyRetry = parseModelBusyRetryState(checkpoint.modelBusyRetry);
+      if (input.verifiedProgress && !Object.hasOwn(byDocument, input.signature)
+        && busyRetry && !busyRetry.gatewayQueueRequestSignature) delete checkpoint.modelBusyRetry;
       byDocument[input.signature] = {
         consentId: input.guard.consentId, documentId: input.documentId,
         signature: input.signature, chunkIndex: input.chunkIndex,
@@ -5688,7 +6582,8 @@ export class WorkspaceStore {
     })();
   }
 
-  getRuntimeTurnRecovery(guard: JobExecutionGuard, signature: string, operationKey?: string): RuntimeTurnRecovery | null {
+  getRuntimeTurnRecovery(guard: JobExecutionGuard, signature: string, operationKey?: string,
+    legacyOperationKey?: string): RuntimeTurnRecovery | null {
     this.assertJobExecutionActive(guard);
     if (!/^[a-f0-9]{64}$/.test(signature)) throw new Error('RUNTIME_RECOVERY_SIGNATURE_INVALID');
     const row = this.db.prepare('SELECT checkpoint_json FROM jobs WHERE id=?').get(guard.jobId) as { checkpoint_json: string | null };
@@ -5697,22 +6592,36 @@ export class WorkspaceStore {
     }> };
     const saved = checkpoint.runtimeTurns?.[signature];
     if (!saved) {
-      if (operationKey && Object.values(checkpoint.runtimeTurns ?? {}).some(entry => entry.operationKey === operationKey
+      // 缺少报告作用域的旧在途记录仍需先核实原签名，不能被跨版本的新请求绕过。
+      if (operationKey && Object.values(checkpoint.runtimeTurns ?? {}).some(entry =>
+        (entry.operationKey === operationKey || legacyOperationKey !== undefined && entry.operationKey === legacyOperationKey)
         && !['turn_terminal', 'superseded'].includes(runtimeTurnRecoverySchema.parse(entry.state).phase))) {
         throw new Error('RUNTIME_RECOVERY_INPUT_CHANGED');
       }
       return null;
     }
-    if (saved.consentId !== guard.consentId || saved.accountFingerprint !== guard.accountFingerprint) {
+    if (saved.consentId !== guard.consentId || saved.accountFingerprint !== guard.accountFingerprint
+      || operationKey && saved.operationKey && saved.operationKey !== operationKey && saved.operationKey !== legacyOperationKey) {
       throw new Error('RUNTIME_RECOVERY_SCOPE_MISMATCH');
     }
     return runtimeTurnRecoverySchema.parse(saved.state);
   }
 
-  saveRuntimeTurnRecovery(guard: JobExecutionGuard, signature: string, state: RuntimeTurnRecovery, operationKey?: string): void {
+  /** 兼容升级前因单个初读超时中断的任务。多个未知请求时无法从尝试总错误定位到某一份。 */
+  hasPriorSingleReportReadTimeout(guard: JobExecutionGuard, documentId: string): boolean {
+    this.assertJobExecutionActive(guard, documentId);
+    const rows = this.db.prepare(`SELECT t.document_id,t.stage FROM ai_transmissions t WHERE t.attempt_id=(
+      SELECT id FROM job_attempts WHERE job_id=? AND status='failed' AND error_code='CODEX_TURN_TIMEOUT'
+      ORDER BY rowid DESC LIMIT 1
+    ) AND t.consent_id=? AND t.status='unknown'`).all(guard.jobId, guard.consentId) as Array<{ document_id: string; stage: string }>;
+    return rows.length === 1 && rows[0]!.document_id === documentId && rows[0]!.stage === 'extract';
+  }
+
+  saveRuntimeTurnRecovery(guard: JobExecutionGuard, signature: string, state: RuntimeTurnRecovery,
+    operationKey?: string, legacyOperationKey?: string): void {
     const checked = runtimeTurnRecoverySchema.parse(state);
     this.db.transaction(() => {
-      const prior = this.getRuntimeTurnRecovery(guard, signature, operationKey);
+      const prior = this.getRuntimeTurnRecovery(guard, signature, operationKey, legacyOperationKey);
       if (checked.phase === 'retry_authorized' && prior?.phase !== 'retry_authorized') {
         throw new Error('RUNTIME_RECOVERY_UNSAFE_RESEND');
       }
@@ -5722,7 +6631,14 @@ export class WorkspaceStore {
       if (checked.phase === 'superseded' && stableHash(checked) !== stableHash({ ...prior, phase: 'superseded' })) {
         throw new Error('RUNTIME_RECOVERY_UNSAFE_RESEND');
       }
-      if (prior && (checked.threadStarts > prior.threadStarts
+      // 直连接口无法查询未知回包。只有已确认的原尝试才能按原签名和剩余预算补跑。
+      const retryAuthorizedDirectRequest = prior?.phase === 'retry_authorized' && prior.terminalStatus === null
+        && prior.threadId?.startsWith('api-pending-');
+      const retryInterruptedRequest = (prior?.rejectedBeforeProcessing || prior?.clientAbortedForDeviceSleep || retryAuthorizedDirectRequest)
+        && checked.phase === 'turn_starting'
+        && checked.threadId === prior.threadId && checked.turnId === null && checked.terminalStatus === null
+        && checked.threadStarts === prior.threadStarts + 1 && checked.turnStarts === prior.turnStarts + 1;
+      if (prior && !retryInterruptedRequest && (checked.threadStarts > prior.threadStarts
         && (checked.phase !== 'thread_starting' || ['turn_starting','turn_running'].includes(prior.phase)
           || prior.terminalStatus === 'completed')
         || checked.turnStarts > prior.turnStarts
@@ -5732,7 +6648,12 @@ export class WorkspaceStore {
       if (prior && (checked.threadStarts < prior.threadStarts || checked.turnStarts < prior.turnStarts
         || checked.threadStarts > prior.threadStarts + 1 || checked.turnStarts > prior.turnStarts + 1
         || checked.turnStarts === prior.turnStarts && (checked.connectionErrorCount < prior.connectionErrorCount
-          || prior.turnId !== null && checked.turnId !== prior.turnId && checked.phase !== 'thread_starting'))) {
+          || prior.turnId !== null && checked.turnId !== prior.turnId && checked.phase !== 'thread_starting')
+        || checked.rejectedBeforeProcessing && !prior.rejectedBeforeProcessing && prior.phase !== 'turn_starting'
+        || checked.gatewayQueueRejectionCount !== undefined && checked.gatewayQueueRejectionCount !== prior.gatewayQueueRejectionCount
+        && prior.phase !== 'turn_starting'
+        || checked.clientAbortedForDeviceSleep && !prior.clientAbortedForDeviceSleep && prior.phase !== 'turn_starting')
+        || !prior && (checked.rejectedBeforeProcessing || checked.clientAbortedForDeviceSleep)) {
         throw new Error('RUNTIME_RECOVERY_BUDGET_RESET');
       }
       const row = this.db.prepare('SELECT checkpoint_json FROM jobs WHERE id=?').get(guard.jobId) as { checkpoint_json: string | null };
@@ -5974,6 +6895,9 @@ export class WorkspaceStore {
     observations: Array<{ id: string; documentId: string }>
   ): void {
     this.assertJobExecutionActive(guard);
+    const held = this.db.prepare(`SELECT 1 FROM observation_evidence_holds h JOIN observations o
+      ON o.id=h.observation_id AND o.current_revision=h.observation_revision WHERE o.id=?`);
+    if (observations.some((item) => held.get(item.id))) throw new Error('HISTORICAL_FACTS_OUTSIDE_CONSENT_SCOPE');
     const row = this.db.prepare(`
       SELECT c.scope_json,c.purpose
       FROM jobs j
@@ -5996,7 +6920,7 @@ export class WorkspaceStore {
     };
     if (row.purpose === 'automatic_upload_processing' && scope.automaticUpload === true
       && scope.includeCurrentMemberHistory === true && scope.personIds?.length === 1 && scope.personIds[0] === personId) {
-      const currentFact = this.db.prepare(`SELECT 1 FROM observations o
+      const currentFact = this.db.prepare(`SELECT 1 FROM active_observations o
         JOIN observation_revisions r ON r.observation_id=o.id AND r.revision=o.current_revision
         JOIN acceptance_decisions a ON a.id=r.acceptance_id AND a.decision IN ('accept','accept_with_warnings')
         JOIN source_spans ss ON ss.id=r.source_span_id
@@ -6268,15 +7192,30 @@ export class WorkspaceStore {
     if (this.getRequestDispatchPause(accountFingerprint)) throw new Error('CODEX_REQUEST_DISPATCH_PAUSED');
   }
 
-  retryFailedJob(jobId: string, unknownRecovery?: { attemptId: string; accountFingerprint: string },
-    recoveryAccountFingerprint?: string): void {
+  retryFailedJob(
+    jobId: string,
+    unknownRecovery?: { attemptId: string; accountFingerprint: string },
+    recoveryAccountFingerprint?: string,
+    recipientReauthorization?: {
+      confirmedDataRecipient: string;
+      accountFingerprint: string;
+      consentVersion?: number;
+    }
+  ): void {
     this.db.transaction(() => {
-      const row = this.db.prepare(`SELECT status,checkpoint_json FROM jobs WHERE id=?
-        AND status IN ('queued','failed','completed_with_issues','waiting_quota','waiting_user','cancelled')`).get(jobId) as { status: string; checkpoint_json: string | null } | undefined;
+      const allowedStatuses = recipientReauthorization
+        ? `('queued','failed','completed_with_issues','waiting_quota','waiting_user','waiting_auth','cancelled')`
+        : `('queued','failed','completed_with_issues','waiting_quota','waiting_user','cancelled')`;
+      const row = this.db.prepare(`SELECT status,stage,checkpoint_json FROM jobs WHERE id=?
+        AND status IN ${allowedStatuses}`).get(jobId) as { status: string; stage: string; checkpoint_json: string | null } | undefined;
       if (!row) throw new Error('JOB_NOT_RETRYABLE');
       const latest = this.db.prepare(`SELECT id,error_code,finished_at FROM job_attempts WHERE job_id=?
         ORDER BY started_at DESC,rowid DESC LIMIT 1`).get(jobId) as { id: string; error_code: string | null; finished_at: string | null } | undefined;
-      if (row.status === 'waiting_user' && latest?.error_code !== 'CODEX_REQUEST_DISPATCH_PAUSED') throw new Error('JOB_NOT_RETRYABLE');
+      if (row.status === 'waiting_user'
+        && latest?.error_code !== 'CODEX_REQUEST_DISPATCH_PAUSED'
+        && !(recipientReauthorization && latest?.error_code === 'CONSENT_RECIPIENT_MISMATCH')) {
+        throw new Error('JOB_NOT_RETRYABLE');
+      }
       const checkpoint = row.checkpoint_json ? JSON.parse(row.checkpoint_json) as Record<string, unknown> : {};
       if (row.status === 'cancelled') {
         if (!unknownRecovery) throw new Error('JOB_NOT_RETRYABLE');
@@ -6291,14 +7230,31 @@ export class WorkspaceStore {
           .run(randomUUID(), 'assessment_checkpoint.restored', jobId,
             JSON.stringify({ attemptId: latest.id, pointName: restored.pointName, sourceHash: restored.sourceHash }), this.now().toISOString());
       }
+      if (recipientReauthorization) {
+        if (checkpoint.cancelRequested === true || (latest && !latest.finished_at)) {
+          throw new Error('JOB_NOT_RETRYABLE');
+        }
+        this.issueRecipientReauthorizedConsent({
+          jobId,
+          checkpoint,
+          confirmedDataRecipient: recipientReauthorization.confirmedDataRecipient,
+          accountFingerprint: recipientReauthorization.accountFingerprint,
+          ...(recipientReauthorization.consentVersion !== undefined
+            ? { consentVersion: recipientReauthorization.consentVersion }
+            : {})
+        });
+      }
       const consentAccount = this.db.prepare('SELECT account_fingerprint FROM consents WHERE id=? AND revoked_at IS NULL')
         .get(checkpoint.consentId) as { account_fingerprint: string } | undefined;
       const dispatchPause = consentAccount ? this.getRequestDispatchPause(consentAccount.account_fingerprint) : null;
-      if (row.status === 'queued' && !dispatchPause) throw new Error('JOB_NOT_RETRYABLE');
+      if (row.status === 'queued' && !dispatchPause && !recipientReauthorization) throw new Error('JOB_NOT_RETRYABLE');
       if (dispatchPause && row.status !== 'queued'
         && !['CODEX_REQUEST_LIMITED_UNKNOWN', 'CODEX_REQUEST_DISPATCH_PAUSED', 'CODEX_QUOTA_EXHAUSTED', 'CODEX_RATE_LIMITED']
           .includes(latest?.error_code ?? '')) throw new Error('CODEX_REQUEST_DISPATCH_PAUSED');
-      if (dispatchPause && (recoveryAccountFingerprint ?? unknownRecovery?.accountFingerprint) !== consentAccount?.account_fingerprint) {
+      const effectiveRecoveryFingerprint = recoveryAccountFingerprint
+        ?? recipientReauthorization?.accountFingerprint
+        ?? unknownRecovery?.accountFingerprint;
+      if (dispatchPause && effectiveRecoveryFingerprint !== consentAccount?.account_fingerprint) {
         throw new Error('JOB_AUTH_ACCOUNT_CHANGED');
       }
       if (dispatchPause && (checkpoint.cancelRequested || latest && !latest.finished_at)) throw new Error('JOB_NOT_RETRYABLE');
@@ -6308,7 +7264,7 @@ export class WorkspaceStore {
         const consent = this.db.prepare('SELECT account_fingerprint FROM consents WHERE id=? AND revoked_at IS NULL')
           .get(checkpoint.consentId) as { account_fingerprint: string } | undefined;
         if (!consent || consent.account_fingerprint !== unknownRecovery.accountFingerprint) throw new Error('JOB_AUTH_ACCOUNT_CHANGED');
-        const requests = unconfirmedRuntimeTurns(checkpoint.runtimeTurns);
+        const requests = unconfirmedRuntimeTurns(checkpoint.runtimeTurns, row.status === 'failed' && row.stage === 'review_derived');
         if (!requests.length) throw new Error('RUNTIME_RECOVERY_CONFIRMATION_STALE');
         const turns = checkpoint.runtimeTurns as Record<string, { consentId: string; accountFingerprint: string; state: RuntimeTurnRecovery }>;
         for (const { signature, state } of requests) {
@@ -6321,13 +7277,13 @@ export class WorkspaceStore {
           this.db.prepare('INSERT INTO audit_events (id,event_type,entity_id,summary,created_at) VALUES (?,?,?,?,?)')
             .run(randomUUID(), 'runtime_recovery.explicit_restart_authorized', jobId,
               JSON.stringify({ signature, attemptId: latest.id, priorState: state }), this.now().toISOString());
-          saved.state = runtimeTurnRecoverySchema.parse({ ...state, phase: 'retry_authorized' });
+          saved.state = runtimeTurnRecoverySchema.parse({ ...state, phase: 'retry_authorized', terminalStatus: null });
         }
       }
       if (dispatchPause || unknownRecovery || /^CODEX_(?:REQUEST_|RATE_LIMITED|START_STATE_UNKNOWN)/.test(latest?.error_code ?? '')) {
         checkpoint.requestLimitRecovery = true;
       }
-      // 只有用户明确点重试才重新给出有限预算；完成记录和阶段缓存原样保留。
+      // 显式重试重新给当前未完成范围有限预算，同时保留阶段和已经核对的记录。
       delete checkpoint.modelBusyRetry;
       // 已完成任务的显式重新分析开启新一轮；失败或取消后的断点续跑不改变参考日。
       if (row.status === 'completed_with_issues') {
@@ -6344,7 +7300,7 @@ export class WorkspaceStore {
           lease_expires_at = NULL,
           checkpoint_json = ?,
           updated_at = ?
-      WHERE id = ? AND status IN ('queued', 'failed', 'completed_with_issues', 'waiting_quota', 'waiting_user', 'cancelled')
+      WHERE id = ? AND status IN ${allowedStatuses}
       `).run(partialRetryStage, JSON.stringify(checkpoint), this.now().toISOString(), jobId);
       if (result.changes !== 1) throw new Error('JOB_NOT_RETRYABLE');
       if (dispatchPause) {
@@ -6676,6 +7632,8 @@ export class WorkspaceStore {
     analysisAiPreferences: AiPreferences;
     /** 仅结构化短期限流且刷新后额度可用时由执行器传入；与繁忙共用原有限预算。 */
     reasonCode?: 'CODEX_MODEL_BUSY' | 'CODEX_RATE_LIMITED';
+    /** 仅使用直连兼容网关明确证明没有进入处理的 HTTP 503 回执。 */
+    gatewayQueueRequestSignature?: string;
     threadId?: string;
     turnId?: string;
     usage?: Parameters<WorkspaceStore['finishJobAttempt']>[0]['usage'];
@@ -6686,15 +7644,25 @@ export class WorkspaceStore {
         .get(input.guard.jobId) as { checkpoint_json: string | null };
       const checkpoint = row.checkpoint_json ? JSON.parse(row.checkpoint_json) as Record<string, unknown> : {};
       const previous = parseModelBusyRetryState(checkpoint.modelBusyRetry);
+      const gatewaySignature = input.gatewayQueueRequestSignature;
+      const gatewayReceipt = gatewaySignature ? this.getRuntimeTurnRecovery(input.guard, gatewaySignature) : null;
+      const queueRejections = gatewayReceipt?.gatewayQueueRejectionCount;
+      if (gatewaySignature && (!queueRejections || !gatewayReceipt || !input.threadId || !input.turnId
+        || gatewayReceipt.threadId !== input.threadId || gatewayReceipt.turnId !== input.turnId)) {
+        throw new Error('RUNTIME_RECOVERY_UNSAFE_RESEND');
+      }
       // 非法预算绝不重置成首次尝试，以免重启或损坏记录无限调用。
-      const used = checkpoint.modelBusyRetry !== undefined && !previous ? modelBusyRetryDelaysMs.length : previous?.retryCount ?? 0;
-      const delay = modelBusyRetryDelaysMs[used];
+      const delays = gatewaySignature ? gatewayQueueRetryDelaysMs : modelBusyRetryDelaysMs;
+      const used = checkpoint.modelBusyRetry !== undefined && !previous ? delays.length
+        : queueRejections !== undefined ? queueRejections - 1 : previous?.gatewayQueueRequestSignature ? 0 : previous?.retryCount ?? 0;
+      const delay = gatewayReceipt && (gatewayReceipt.threadStarts >= 3 || gatewayReceipt.turnStarts >= 3) ? undefined : delays[used];
       const status: 'failed' | 'retry_wait' = delay === undefined ? 'failed' : 'retry_wait';
       const nextRetryAt = delay === undefined ? null : new Date(this.now().getTime() + delay).toISOString();
-      const retryCount = delay === undefined ? used : used + 1;
+      const retryCount = delay === undefined ? Math.max(used, 1) : used + 1;
       const preferences = aiPreferencesSchema.parse(previous?.analysisAiPreferences ?? input.analysisAiPreferences);
       this.db.prepare(`UPDATE jobs SET checkpoint_json=?,updated_at=? WHERE id=? AND status='running'`)
-        .run(JSON.stringify({ ...checkpoint, modelBusyRetry: { retryCount, nextRetryAt, analysisAiPreferences: preferences } }),
+        .run(JSON.stringify({ ...checkpoint, modelBusyRetry: { retryCount, nextRetryAt, analysisAiPreferences: preferences,
+          ...(gatewaySignature ? { gatewayQueueRequestSignature: gatewaySignature } : {}) } }),
           this.now().toISOString(), input.guard.jobId);
       this.finishJobAttempt({ attemptId: input.guard.attemptId, status, errorCode: input.reasonCode ?? 'CODEX_MODEL_BUSY',
         threadId: input.threadId ?? null, turnId: input.turnId ?? null,
@@ -6794,39 +7762,43 @@ export class WorkspaceStore {
         latestAttemptStatus: row.latest_attempt_status, latestAttemptStartedAt: row.latest_attempt_started_at,
         latestAttemptFinishedAt: row.latest_attempt_finished_at });
       const labels: Record<StoredJobSummary['status'], string> = {
-        queued: '已排队', running: '正在处理', waiting_auth: '等待连接 Codex',
+        queued: '已排队', running: '正在处理', waiting_auth: '等待连接 AI 服务',
         waiting_quota: '等待额度恢复', waiting_user: '等待你的确认', retry_wait: '等待重试',
         succeeded: '已完成', completed_with_issues: '已保存可靠结果，部分内容未纳入', failed: '处理失败', cancelled: '已取消'
       };
       const latestErrorCode = row.latest_error_code === null ? null : String(row.latest_error_code);
-      const unconfirmedCount = ['failed', 'cancelled'].includes(status) ? unconfirmedRuntimeTurns(checkpoint.runtimeTurns).length : 0;
+      const recipientMismatch = status === 'waiting_user' && latestErrorCode === 'CONSENT_RECIPIENT_MISMATCH';
+      const unconfirmedCount = ['failed', 'cancelled'].includes(status)
+        ? unconfirmedRuntimeTurns(checkpoint.runtimeTurns, status === 'failed' && row.stage === 'review_derived').length : 0;
       const busyRetry = parseModelBusyRetryState(checkpoint.modelBusyRetry);
-      const busyWaitText = `${latestErrorCode === 'CODEX_RATE_LIMITED' ? '请求暂时受到限流' : '模型暂时繁忙'}，稍后自动重试（第 ${busyRetry?.retryCount ?? 1}/2 次）；已保存结果保留`;
+      const busyWaitReason = busyRetry?.gatewayQueueRequestSignature ? '请求未获得模型处理名额'
+        : latestErrorCode === 'CODEX_RATE_LIMITED' ? '请求暂时受到限流' : '模型暂时繁忙';
+      const busyWaitText = `${busyWaitReason}，稍后自动重试（第 ${busyRetry?.retryCount ?? 1}/2 次）；已保存结果保留`;
       const failedStatusText = latestErrorCode !== null
         && /^(?:LOCAL_STORAGE_FULL|ENOSPC|SQLITE_FULL)(?:\b|:)/.test(latestErrorCode)
         ? '本机磁盘空间不足；原件和已完成结果保留。请释放空间后重试，将从保存的进度继续'
         : latestErrorCode === 'CODEX_MODEL_BUSY'
-        ? '模型仍然繁忙，已停止自动重试；已保存结果保留，可稍后手动重试'
+        ? busyRetry ? '模型仍然繁忙，已停止自动重试；已保存结果保留' : '模型暂时繁忙，本次整理尚未完成；已保存结果保留'
         : latestErrorCode === 'CODEX_REQUEST_LIMITED_UNKNOWN'
-          ? '服务限制了本次请求（429），原因尚未明确；已保存结果保留，可查看 Codex 额度后继续'
+          ? 'AI 服务暂时限制了本次请求，已保存结果均已保留；请检查 AI 服务可用额度或稍后再试'
         : latestErrorCode === 'CODEX_RATE_LIMITED'
           ? busyRetry
             ? '请求仍受到限流，已停止自动重试；已保存结果保留，可稍后手动重试'
             : '请求被服务限流；当前额度状态未确认，已保存结果保留，可稍后手动重试'
         : latestErrorCode?.includes('failed to load configuration')
-        ? '当前版本的 Codex 配置不兼容，请安装更新后重试'
+        ? '当前 AI 服务连接配置需要更新，请在设置中检查 AI 服务连接或更新应用后重试'
         : latestErrorCode === 'MEMBER_ASSESSMENT_INPUT_TOO_LARGE'
           ? '完整资料仍超过本次分析容量，尚未生成新分析；资料已保留，未拆分或删减'
         : latestErrorCode === 'DIRECT_ORIGINAL_CONTEXT_LIMIT_EXCEEDED'
           ? '完整请求超过本次容量；原件和已有结果已保留，未拆分或删减'
         : latestErrorCode === 'CODEX_OUTPUT_SCHEMA_INVALID'
-          ? '结构化输出格式不兼容，请安装更新后重试'
+          ? 'AI 服务返回的整理结果格式异常，原件与已有结果均已保留，可稍后重试或切换模型'
           : latestErrorCode === 'CODEX_OUTPUT_LIMIT_EXCEEDED'
-            ? '本次结果超过服务输出上限，尚未完整返回；已保存结果保留，需要缩小未完成步骤的输出范围后继续'
+            ? '这份资料内容较长，超出了 AI 服务单次整理篇幅；已保存结果均已保留，建议分批上传或稍后重试'
           : latestErrorCode === 'CODEX_TURN_TIMEOUT'
             ? '报告内容较多，本次等待超时；资料已保留，可安全重试'
           : latestErrorCode === 'CODEX_CONNECTION_FAILED'
-            ? '模型连接中断，未能取得完整回包；已保存结果保留，可从未完成步骤恢复'
+            ? 'AI 服务网络连接中断，本次整理尚未完成；已保存结果均已保留，网络恢复后可继续整理'
             : labels.failed;
       return {
         id: String(row.id),
@@ -6847,15 +7819,44 @@ export class WorkspaceStore {
             ? '上传范围已发生变化，本次自动整理已停止；原件和已有结果保留'
           : status === 'waiting_user' && latestErrorCode === 'CODEX_REQUEST_DISPATCH_PAUSED'
             ? '本步骤尚未发送：其他请求受限，已暂停派发；恢复后从保存进度继续'
+          : recipientMismatch
+            ? '已切换 AI 服务，确认新接收方后继续处理'
           : status === 'failed' ? failedStatusText : labels[status],
         systemOutcomes: checkpoint.systemOutcomes ?? [],
         assessmentOutcome,
         recoveryConfirmation: unconfirmedCount > 0 && row.latest_attempt_id && row.latest_attempt_finished_at
           ? { attemptId: String(row.latest_attempt_id), requestCount: unconfirmedCount } : null,
         dispatchDeferred: dispatchBlocked || status === 'waiting_user' && latestErrorCode === 'CODEX_REQUEST_DISPATCH_PAUSED',
+        ...(recipientMismatch ? { recipientMismatch: true } : {}),
         updatedAt: String(row.updated_at)
       };
     });
+  }
+
+  /**
+   * 仅聚合最近失败/受阻尝试的枚举错误码前缀，供零隐私诊断包排查稳定性问题。
+   * 绝不带入自由文本、路径、姓名或 RPC 详情后缀。
+   */
+  listRecentFailedJobErrorCodes(limit = 50): FailedJobErrorCodeCount[] {
+    const safeLimit = Math.min(Math.max(Math.trunc(limit), 1), 200);
+    const rows = this.db.prepare(`
+      SELECT error_code
+      FROM job_attempts
+      WHERE error_code IS NOT NULL
+        AND status IN ('failed', 'waiting_auth', 'waiting_quota', 'waiting_user', 'retry_wait')
+      ORDER BY started_at DESC, rowid DESC
+      LIMIT ?
+    `).all(safeLimit) as Array<{ error_code: string }>;
+    const counts = new Map<string, number>();
+    for (const row of rows) {
+      const raw = row.error_code.trim();
+      const head = raw.split(':')[0]?.trim() ?? '';
+      const safeCode = /^[A-Z][A-Z0-9_]{1,63}$/u.test(head) ? head : 'OTHER_ENUM_ERROR';
+      counts.set(safeCode, (counts.get(safeCode) ?? 0) + 1);
+    }
+    return [...counts.entries()]
+      .map(([errorCode, count]) => ({ errorCode, count }))
+      .sort((left, right) => right.count - left.count || left.errorCode.localeCompare(right.errorCode));
   }
 
   cleanupTerminalTaskAttempts(cutoffIso: string): number {
@@ -6906,6 +7907,193 @@ export class WorkspaceStore {
   private invalidateMemberAssessmentSnapshots(personId: string): void {
     this.db.prepare(`UPDATE member_assessment_snapshots_v3 SET status = 'stale' WHERE person_id = ? AND status = 'current'`)
       .run(personId);
+  }
+
+  /** 按当前原件及版本化来源取本机页核验材料，只有单一原页的主要引用才可用。 */
+  listObservationPageEvidenceCandidates(personId?: string): ObservationPageEvidenceCandidate[] {
+    const rows = this.db.prepare(`
+      SELECT r.*,o.person_id,o.concept_key,o.original_name,s.document_id,so.id AS source_object_id,
+        so.sha256,s.page_number,0 AS user_locked,a.actor AS acceptance_actor,r.revision AS current_revision
+      FROM active_observations o
+      JOIN observation_revisions r ON r.observation_id=o.id AND r.revision=o.current_revision
+      JOIN acceptance_decisions a ON a.id=r.acceptance_id AND a.actor='policy' AND a.decision IN ('accept','accept_with_warnings')
+      JOIN source_spans s ON s.id=r.source_span_id
+      JOIN documents d ON d.id=s.document_id AND d.person_id=o.person_id AND d.excluded_from_analysis=0
+      JOIN persons p ON p.id=o.person_id AND p.archived_at IS NULL
+      JOIN document_commits dc ON dc.document_id=d.id
+      JOIN source_objects so ON so.id=d.source_object_id AND so.media_type='application/pdf'
+      JOIN source_manifests sm ON sm.document_id=d.id AND sm.source_object_id=so.id
+        AND sm.sha256=so.sha256 AND sm.media_type='application/pdf'
+      WHERE (? IS NULL OR o.person_id=?) AND s.model_evidence_json IS NOT NULL
+        AND r.value_kind='numeric' AND s.page_number BETWEEN 1 AND sm.total_units
+      ORDER BY o.person_id,s.document_id,s.page_number,o.id
+    `).all(personId ?? null, personId ?? null) as Array<StoredReconciliationObservationRow & {
+      observation_id: string; person_id: string; document_id: string; source_object_id: string;
+      sha256: string; page_number: number; revision: number;
+    }>;
+    const manifests = new Map<string, SourceManifest | null>();
+    return rows.flatMap((row) => {
+      try {
+        const binding = storedReportSourceBinding(row.source_binding_json);
+        if (!binding?.directOriginalField || binding.documentId !== row.document_id
+          || binding.sourceObjectId !== row.source_object_id || binding.sourceSha256 !== row.sha256
+          || !binding.units.length || binding.units.some((unit) => unit.page !== row.page_number)) return [];
+        if (!manifests.has(row.document_id)) {
+          try { manifests.set(row.document_id, this.getDocumentExtractionBundle(row.document_id).manifest); }
+          catch { manifests.set(row.document_id, null); }
+        }
+        const manifest = manifests.get(row.document_id);
+        if (!manifest) return [];
+        const evidence = observationCandidateSchema.shape.evidence.parse(JSON.parse(row.evidence_json));
+        const primaryIds = new Set([row.source_span_id, ...binding.units.map((unit) => unit.sourceSpanId),
+          ...evidence.filter((ref) => ref.sourceRole === 'primary').map((ref) => ref.sourceSpanId)]);
+        const spans = [...primaryIds].map((id) => manifest.spans.find((span) => span.id === id));
+        if (spans.some((span) => !span || span.page !== row.page_number || span.modelEvidence?.clarity !== 'clear'
+          || !resolveDirectOriginalWholeExcerptQuote(manifest, row.document_id, span.id))) return [];
+        const findingQuotes = [...new Set(spans.flatMap((span) => {
+          if (!span || !span.quote || span.modelEvidence?.role !== 'finding'
+            || span.modelEvidence.inputKind !== 'image' || span.readability !== 'clear') return [];
+          return [span.quote];
+        }))];
+        if (!findingQuotes.length) return [];
+        const value = publishedObservationCandidate({
+          conceptKey: row.concept_key, originalName: row.original_name ?? row.concept_key, rawText: row.raw_text,
+          valueKind: row.value_kind, decimalValue: row.decimal_value, qualifier: row.qualifier,
+          unit: row.unit, referenceRange: row.reference_range, abnormalFlag: row.abnormal_flag,
+          documentId: row.document_id, sourceSpanId: row.source_span_id, acceptanceId: '', clinicalDate: row.clinical_date,
+          specimen: row.specimen, method: row.method, bodySite: row.body_site, evidence
+        }).value;
+        return [{ observationId: row.observation_id, observationRevision: row.revision, personId: row.person_id,
+          documentId: row.document_id, sourceObjectId: row.source_object_id, originalSha256: row.sha256,
+          page: row.page_number, sourceSpanId: row.source_span_id, originalName: row.original_name ?? row.concept_key,
+          unitRaw: row.unit, value, findingQuotes,
+          revisionSignature: stableHash({ row, spans, manifestSha256: manifest.sha256 }) }];
+      } catch {
+        // 无法重证的旧来源保留原状态，等待有依据的复核。
+        return [];
+      }
+    });
+  }
+
+  /** 同一成员的确证矛盾一次提交。原观测和全部历史修订继续供原件核对。 */
+  holdContradictedObservationPageEvidence(personId: string, contradictions: readonly ObservationPageEvidenceContradiction[]) {
+    if (!contradictions.length) return { heldObservationIds: [], factRevision: this.getFactRevision(personId) };
+    return this.db.transaction(() => {
+      const candidates = new Map(this.listObservationPageEvidenceCandidates(personId).map((row) => [row.observationId, row]));
+      const selected = new Map<string, ObservationPageEvidenceContradiction>();
+      for (const proof of contradictions) {
+        const candidate = candidates.get(proof.observationId);
+        if (!candidate || proof.personId !== personId || selected.has(proof.observationId)
+          || !/^[0-9a-f]{64}$/u.test(proof.proofSha256) || proof.revisionSignature !== candidate.revisionSignature
+          || proof.observationRevision !== candidate.observationRevision || proof.documentId !== candidate.documentId
+          || proof.sourceObjectId !== candidate.sourceObjectId || proof.originalSha256 !== candidate.originalSha256
+          || proof.page !== candidate.page || proof.sourceSpanId !== candidate.sourceSpanId) continue;
+        selected.set(proof.observationId, proof);
+      }
+      const baseFactRevision = this.getFactRevision(personId);
+      if (!selected.size) return { heldObservationIds: [], factRevision: baseFactRevision };
+      const baseReviewScopeSignature = this.getOpenReviewScopeSignature(personId);
+      const contextRevision = this.getClinicalContextRevision(personId);
+      const documents = new Map<string, Set<string>>();
+      const timestamp = this.now().toISOString();
+      const insert = this.db.prepare(`
+        INSERT INTO observation_evidence_holds (observation_id,observation_revision,document_id,source_span_id,
+          original_sha256,physical_page,proof_sha256,held_at) VALUES (?,?,?,?,?,?,?,?)
+      `);
+      for (const proof of selected.values()) {
+        insert.run(proof.observationId, proof.observationRevision, proof.documentId, proof.sourceSpanId,
+          proof.originalSha256, proof.page, proof.proofSha256, timestamp);
+        const refs = documents.get(proof.documentId) ?? new Set<string>();
+        refs.add(proof.sourceSpanId);
+        documents.set(proof.documentId, refs);
+      }
+      for (const [documentId, refs] of documents) {
+        this.saveExtractionReviewIssue({ documentId, stage: 'extract', severity: 'warning', kind: 'coverage_gap',
+          evidenceRefs: [...refs], preserveDocumentStatus: true, reasonCodes: [OBSERVATION_EVIDENCE_HOLD_REASON] });
+      }
+      const heldObservationIds = [...selected.keys()].sort();
+      this.advanceRevisionAfterDocumentVisibilityChange(personId,
+        this.systemIdsForDocuments([...documents.keys()], heldObservationIds));
+      const factRevision = this.getFactRevision(personId);
+      const reviewScopeSignature = this.getOpenReviewScopeSignature(personId);
+      const publicationId = randomUUID();
+      const changeHash = stableHash([OBSERVATION_EVIDENCE_HOLD_EVENT, personId, baseFactRevision,
+        heldObservationIds.map((id) => selected.get(id))]);
+      const summary = '有些检查结果无法与原页相符，已转为待核对。';
+      this.db.prepare(`
+        INSERT INTO publication_events (id,person_id,expected_revision,new_revision,change_set_hash,summary,committed_at)
+        VALUES (?,?,?,?,?,?,?)
+      `).run(publicationId, personId, baseFactRevision, factRevision, changeHash, summary, timestamp);
+      this.db.prepare(`
+        INSERT INTO audit_events (id,event_type,entity_id,summary,created_at) VALUES (?,?,?,?,?)
+      `).run(randomUUID(), OBSERVATION_EVIDENCE_HOLD_EVENT, publicationId, JSON.stringify({
+        baseReviewScopeSignature, reviewScopeSignature, contextRevision, heldObservationIds
+      }), timestamp);
+      return { heldObservationIds, factRevision };
+    }).immediate();
+  }
+
+  listActiveObservationEvidenceHolds(personId: string): ObservationEvidenceHold[] {
+    return this.db.prepare(`
+      SELECT h.observation_id AS observationId,h.observation_revision AS observationRevision,h.document_id AS documentId,
+        h.source_span_id AS sourceSpanId,h.original_sha256 AS originalSha256,h.physical_page AS physicalPage,
+        h.proof_sha256 AS proofSha256,h.held_at AS heldAt
+      FROM observation_evidence_holds h JOIN observations o
+        ON o.id=h.observation_id AND o.current_revision=h.observation_revision
+      WHERE o.person_id=? ORDER BY h.document_id,h.physical_page,h.observation_id
+    `).all(personId) as ObservationEvidenceHold[];
+  }
+
+  listObservationPageEvidenceChecks(): ObservationPageEvidenceCheck[] {
+    return this.db.prepare(`
+      SELECT document_id AS documentId,physical_page AS page,input_signature AS inputSignature
+      FROM observation_page_evidence_checks
+    `).all() as ObservationPageEvidenceCheck[];
+  }
+
+  saveObservationPageEvidenceChecks(checks: readonly ObservationPageEvidenceCheck[]): void {
+    if (!checks.length) return;
+    this.db.transaction(() => {
+      const insert = this.db.prepare(`
+        INSERT INTO observation_page_evidence_checks (document_id,physical_page,input_signature)
+        SELECT id,?,? FROM documents WHERE id=?
+        ON CONFLICT(document_id,physical_page) DO UPDATE SET input_signature=excluded.input_signature
+        WHERE input_signature<>excluded.input_signature
+      `);
+      for (const check of checks) insert.run(check.page, check.inputSignature, check.documentId);
+    }).immediate();
+  }
+
+  /** 只证明旧综合至当前版本的连续待核转移，供独立有效的已审正文逐项校验。 */
+  getObservationEvidenceHoldCoverage(input: {
+    personId: string; factRevision: number; contextRevision: number; reviewScopeSignature: string;
+  }): { observationIds: string[] } | null {
+    const current = this.getFactRevision(input.personId);
+    if (input.factRevision >= current || input.contextRevision !== this.getClinicalContextRevision(input.personId)) return null;
+    const rows = this.db.prepare(`
+      SELECT p.expected_revision,p.new_revision,a.summary
+      FROM publication_events p JOIN audit_events a ON a.entity_id=p.id AND a.event_type=?
+      WHERE p.person_id=? AND p.expected_revision>=? AND p.new_revision<=?
+      ORDER BY p.expected_revision
+    `).all(OBSERVATION_EVIDENCE_HOLD_EVENT, input.personId, input.factRevision, current) as Array<{
+      expected_revision: number; new_revision: number; summary: string;
+    }>;
+    if (rows.length !== current - input.factRevision) return null;
+    const active = new Set(this.listActiveObservationEvidenceHolds(input.personId).map((hold) => hold.observationId));
+    const affected = new Set<string>();
+    let signature = input.reviewScopeSignature;
+    for (const [index, row] of rows.entries()) {
+      const revision = input.factRevision + index;
+      if (row.expected_revision !== revision || row.new_revision !== revision + 1) return null;
+      let change: { baseReviewScopeSignature: string; reviewScopeSignature: string; contextRevision: number; heldObservationIds: string[] };
+      try { change = JSON.parse(row.summary) as typeof change; } catch { return null; }
+      if (!change || change.baseReviewScopeSignature !== signature || change.contextRevision !== input.contextRevision
+        || typeof change.reviewScopeSignature !== 'string' || !Array.isArray(change.heldObservationIds)
+        || !change.heldObservationIds.length || change.heldObservationIds.some((id) => !active.has(id) || affected.has(id))) return null;
+      for (const id of change.heldObservationIds) affected.add(id);
+      signature = change.reviewScopeSignature;
+    }
+    return signature === this.getOpenReviewScopeSignature(input.personId) ? { observationIds: [...affected] } : null;
   }
 
   setObservationConceptMapping(input: {
@@ -7069,7 +8257,8 @@ export class WorkspaceStore {
   }
 
   /** 当前正式行的统一只读投影；来源证明只在内存重证，不写别名或医疗修订。 */
-  private canonicalStoredObservationRows(personId?: string, documentId?: string, pendingManifest?: SourceManifest):
+  private canonicalStoredObservationRows(personId?: string, documentId?: string, pendingManifest?: SourceManifest,
+    observationIdsBeforeHolds?: string[]):
     CanonicalObservationRowSelection {
     // 同连接写入看total_changes，其他连接提交看data_version，DDL看schema_version。
     // 任一来源/角色/锁/当前修订改变都会失效；仅复用同一数据库版本内的进程证明。
@@ -7081,7 +8270,7 @@ export class WorkspaceStore {
       this.canonicalObservationReadCache = { databaseToken, scopes: new Map() };
     }
     const cache = this.canonicalObservationReadCache!;
-    const scopeKey = stableHash([personId ?? null, documentId ?? null, pendingManifest ?? null]);
+    const scopeKey = stableHash([personId ?? null, documentId ?? null, pendingManifest ?? null, observationIdsBeforeHolds ?? null]);
     const cached = cache.scopes.get(scopeKey);
     if (cached) return cached;
     const rows = this.db.prepare(`SELECT o.id,o.person_id,o.created_at,o.current_revision,o.concept_key,o.original_name,
@@ -7093,11 +8282,13 @@ export class WorkspaceStore {
          WHERE l.document_id=ss.document_id AND rr.person_id=o.person_id AND rr.metadata_status='corrected')
        OR EXISTS(SELECT 1 FROM review_issues ri WHERE ri.field_ref='document:'||ss.document_id
          AND ri.resolution_status='open' AND (ri.kind='person_conflict' OR ri.kind='overwrite_protected'))) AS user_locked
-      FROM observations o JOIN observation_revisions r ON r.observation_id=o.id AND r.revision=o.current_revision
+      FROM ${this.observationEvidenceReadSource(observationIdsBeforeHolds)} o
+      JOIN observation_revisions r ON r.observation_id=o.id AND r.revision=o.current_revision
       JOIN source_spans ss ON ss.id=r.source_span_id JOIN documents d ON d.id=ss.document_id AND d.excluded_from_analysis=0
       JOIN acceptance_decisions ad ON ad.id=r.acceptance_id LEFT JOIN encounters e ON e.id=o.encounter_id
       WHERE (? IS NULL OR o.person_id=?) AND (? IS NULL OR ss.document_id=?)
-      ORDER BY o.created_at,o.id`).all(personId ?? null, personId ?? null, documentId ?? null, documentId ?? null) as CanonicalObservationRow[];
+      ORDER BY o.created_at,o.id`).all(...(observationIdsBeforeHolds ? [JSON.stringify(observationIdsBeforeHolds)] : []),
+        personId ?? null, personId ?? null, documentId ?? null, documentId ?? null) as CanonicalObservationRow[];
     const manifests = new Map<string, SourceManifest | null>();
     const documentCache = this.canonicalObservationDocumentCache ??= new Map();
     const documentRows = new Map<string, CanonicalObservationRow[]>();
@@ -7194,15 +8385,38 @@ export class WorkspaceStore {
   }
 
   listAcceptedObservations(personId?: string, options?: { limitPerPerson?: number }): AcceptedObservationSummary[] {
-    const limitPerPerson = options?.limitPerPerson;
+    return this.readAcceptedObservations(personId, options?.limitPerPerson);
+  }
+
+  /** 仅供本机验证旧趋势依赖，不供成员当前事实、详情或模型输入复用。 */
+  listAcceptedObservationsBeforeEvidenceHolds(input: Parameters<WorkspaceStore['getObservationEvidenceHoldCoverage']>[0]):
+    { observationIds: string[]; observations: AcceptedObservationSummary[] } | null {
+    return this.db.transaction(() => {
+      const coverage = this.getObservationEvidenceHoldCoverage(input);
+      if (!coverage) return null;
+      return { ...coverage, observations: this.readAcceptedObservations(input.personId, undefined, coverage.observationIds) };
+    })();
+  }
+
+  private observationEvidenceReadSource(observationIdsBeforeHolds?: string[]): string {
+    if (!observationIdsBeforeHolds) return 'active_observations';
+    return `(SELECT * FROM active_observations UNION ALL
+      SELECT o.* FROM observations o JOIN observation_evidence_holds h
+        ON h.observation_id=o.id AND h.observation_revision=o.current_revision
+      WHERE h.observation_id IN (SELECT value FROM json_each(?)))`;
+  }
+
+  private readAcceptedObservations(personId?: string, limitPerPerson?: number,
+    observationIdsBeforeHolds?: string[]): AcceptedObservationSummary[] {
     if (limitPerPerson !== undefined && (!Number.isInteger(limitPerPerson) || limitPerPerson < 1 || limitPerPerson > 5_000)) {
       throw new Error('OBSERVATION_WINDOW_LIMIT_INVALID');
     }
-    const canonicalIds = new Set(this.canonicalStoredObservationRows(personId).observations.map((entry) => entry.observationId));
+    const canonicalIds = new Set(this.canonicalStoredObservationRows(personId, undefined, undefined, observationIdsBeforeHolds)
+      .observations.map((entry) => entry.observationId));
     const rows = this.db.prepare(`
       SELECT o.id, o.person_id, o.concept_key, o.original_name, o.model_standard_name_candidate, o.created_at,
              r.value_kind, r.raw_text, r.decimal_value, r.qualifier, r.unit,
-             r.reference_range, r.abnormal_flag, r.source_span_id,
+             r.reference_range, r.reference_details_json, r.abnormal_flag, r.source_span_id,
              r.specimen, r.method, r.body_site, r.evidence_json, r.clinical_context_json,
              e.clinical_date, ss.quote AS source_quote, d.id AS document_id,
              (
@@ -7225,7 +8439,7 @@ export class WorkspaceStore {
                WHERE occ.source_object_id = d.source_object_id
                ORDER BY occ.last_seen DESC LIMIT 1
              ) AS source_label
-      FROM observations o
+      FROM ${this.observationEvidenceReadSource(observationIdsBeforeHolds)} o
       JOIN observation_revisions r
         ON r.observation_id = o.id AND r.revision = o.current_revision
       JOIN source_spans ss ON ss.id = r.source_span_id
@@ -7241,7 +8455,8 @@ export class WorkspaceStore {
         ON c.observation_id = o.id AND c.observation_revision = o.current_revision AND c.active = 1
       WHERE (? IS NULL OR o.person_id = ?)
       ORDER BY COALESCE(e.clinical_date, o.created_at), o.concept_key, o.id
-    `).all(personId ?? null, personId ?? null) as Array<Record<string, unknown>>;
+    `).all(...(observationIdsBeforeHolds ? [JSON.stringify(observationIdsBeforeHolds)] : []),
+      personId ?? null, personId ?? null) as Array<Record<string, unknown>>;
     const canonicalRows = rows.filter((row) => canonicalIds.has(String(row.id)));
     const windowIds = new Set<string>();
     if (limitPerPerson !== undefined) {
@@ -7294,6 +8509,7 @@ export class WorkspaceStore {
       qualifier: row.qualifier === null ? null : String(row.qualifier),
       unit: row.unit === null ? null : String(row.unit),
       referenceRange: row.reference_range === null ? null : String(row.reference_range),
+      ...storedReferenceDetails(row.reference_details_json),
       clinicalDate: row.clinical_date === null ? null : String(row.clinical_date),
       abnormalFlag: String(row.abnormal_flag) as AcceptedObservationSummary['abnormalFlag'],
       sourceSpanId: String(row.source_span_id),
@@ -7617,9 +8833,11 @@ export class WorkspaceStore {
     }
   }
 
-  private systemIdsForDocuments(documentIds: string[]): string[] {
+  private systemIdsForDocuments(documentIds: string[], observationIds?: string[]): string[] {
     if (documentIds.length === 0) return [];
     const placeholders = documentIds.map(() => '?').join(',');
+    const observationFilter = observationIds ? ` AND o.id IN (${observationIds.map(() => '?').join(',')})` : '';
+    const parameters = [...documentIds, ...(observationIds ?? [])];
     const linkedRows = this.db.prepare(`
       SELECT DISTINCT sfl.system_id
       FROM observations o
@@ -7628,8 +8846,8 @@ export class WorkspaceStore {
       JOIN source_spans ss ON ss.id = r.source_span_id
       JOIN system_fact_links sfl
         ON sfl.observation_id = o.id AND sfl.observation_revision = o.current_revision
-      WHERE ss.document_id IN (${placeholders})
-    `).all(...documentIds) as Array<{ system_id: string }>;
+      WHERE ss.document_id IN (${placeholders})${observationFilter}
+    `).all(...parameters) as Array<{ system_id: string }>;
     const correctedRows = this.db.prepare(`
       SELECT DISTINCT c.concept_id
       FROM observations o
@@ -7638,8 +8856,8 @@ export class WorkspaceStore {
       JOIN source_spans ss ON ss.id = r.source_span_id
       JOIN concept_mapping_corrections c
         ON c.observation_id = o.id AND c.observation_revision = o.current_revision AND c.active = 1
-      WHERE ss.document_id IN (${placeholders}) AND c.concept_id IS NOT NULL
-    `).all(...documentIds) as Array<{ concept_id: string }>;
+      WHERE ss.document_id IN (${placeholders}) AND c.concept_id IS NOT NULL${observationFilter}
+    `).all(...parameters) as Array<{ concept_id: string }>;
     const systemIds = new Set(linkedRows.map((row) => row.system_id));
     for (const row of correctedRows) {
       const definition = conceptDictionary.find((item) => item.id === row.concept_id);
@@ -7828,7 +9046,7 @@ export class WorkspaceStore {
       const observationIds = [...new Set(allItems.flatMap((item) => item.evidence))];
       const observations = observationIds.length === 0 ? [] : this.db.prepare(`
         SELECT o.id, o.current_revision, r.source_span_id
-        FROM observations o
+        FROM active_observations o
         JOIN observation_revisions r
           ON r.observation_id = o.id AND r.revision = o.current_revision
         WHERE o.person_id = ? AND o.id IN (${observationIds.map(() => '?').join(',')})
@@ -8189,7 +9407,7 @@ export class WorkspaceStore {
       ].map((fact) => fact.observationId))];
       if (observationIds.length > 0) {
         const count = this.db.prepare(`
-          SELECT COUNT(*) AS count FROM observations
+          SELECT COUNT(*) AS count FROM active_observations
           WHERE person_id = ? AND id IN (${observationIds.map(() => '?').join(',')})
         `).get(snapshot.personId, ...observationIds) as { count: number };
         if (Number(count.count) !== observationIds.length) throw new Error('SYSTEM_ANALYSIS_EVIDENCE_MISMATCH');
@@ -8546,8 +9764,8 @@ export class WorkspaceStore {
             observation_id, revision, value_kind, raw_text, decimal_value,
             qualifier, unit, reference_range, abnormal_flag, source_span_id,
             acceptance_id, specimen, method, body_site, evidence_json, clinical_context_json,
-            source_binding_json, clinical_date, date_evidence_json, created_at
-          ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            source_binding_json, clinical_date, date_evidence_json, created_at, reference_details_json
+          ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           observationId, observation.valueKind, observation.rawText, observation.decimalValue,
           observation.qualifier, observation.unit, observation.referenceRange, observation.abnormalFlag,
@@ -8555,7 +9773,7 @@ export class WorkspaceStore {
           observation.bodySite, JSON.stringify(observation.evidence),
           this.groundedClinicalContextJson(input.documentId, observation.clinicalContext), JSON.stringify(bindings.get(observation) ?? null),
           observation.clinicalDate, JSON.stringify(this.explicitClinicalDateEvidence(input.documentId, observation, input.reportMetadata)),
-          this.now().toISOString()
+          this.now().toISOString(), referenceDetailsJson(observation)
         );
         const mapping = mapConcept({
           rawName: observation.originalName ?? observation.conceptKey,
@@ -9286,8 +10504,10 @@ export class WorkspaceStore {
     }
     for (const review of candidateReviews) {
       const original = observationCandidateSchema.parse(review.original);
+      const referenceRangeReview = review.fields.find((field) => field.fieldPath === 'referenceRangeRaw');
       const projection = projectDirectOriginalCandidateFields(original, manifest,
-        { personConsistent: true, overwritesUserLockedValue: false, reportMetadata: originalMetadata });
+        { personConsistent: true, overwritesUserLockedValue: false, reportMetadata: originalMetadata,
+          ...(referenceRangeReview ? { referenceRangeReview } : {}) });
       if (!projection.reviews.length || stableHash(projection.reviews) !== stableHash(review.fields)) {
         throw new Error('DIRECT_ORIGINAL_FIELD_PROJECTION_INVALID');
       }
@@ -9298,6 +10518,7 @@ export class WorkspaceStore {
         expected.abnormalFlag = normalizedDirectOriginalAbnormalFlag(projection.candidate.reportedAbnormalFlag) ?? 'unknown';
         const actual = publishedReconciliationFact(observation);
         if (stableHash(observation.candidate) !== stableHash(original)
+          || Boolean(referenceRangeReview) !== (observation.referenceRangeStatus === 'pending_review')
           || (Object.keys(expected) as Array<keyof ReportReconciliationFact>)
             .some((key) => stableHash({ value: actual[key] }) !== stableHash({ value: expected[key] }))
           || stableHash({ value: observation.sourceBinding }) !== stableHash({ value: projection.candidate.sourceBinding })
@@ -9311,6 +10532,32 @@ export class WorkspaceStore {
       }
     }
     for (const observation of observations) {
+      const rangeStatus = observation.referenceRangeStatus;
+      const rangeEvidence = observation.referenceRangeEvidence;
+      const limit = observation.detectionLimitRaw;
+      const limitEvidence = observation.detectionLimitEvidence;
+      if (rangeStatus || rangeEvidence || limit !== undefined || limitEvidence) {
+        const candidate = observation.candidate;
+        const rangeReview = candidate && candidateReviews.find((review) => review.original.localKey === candidate.localKey)
+          ?.fields.find((field) => field.fieldPath === 'referenceRangeRaw'
+            && field.reasonCodes.includes(DIRECT_ORIGINAL_RANGE_REVIEW_REASON));
+        if (!candidate || !manifest.normalizerVersion.startsWith('direct-original-')
+          || !observationReferenceDetailsSchema.safeParse({
+            referenceRangeStatus: rangeStatus, referenceRangeEvidence: rangeEvidence,
+            detectionLimitRaw: limit, detectionLimitEvidence: limitEvidence
+          }).success
+          || rangeStatus && observation.referenceRange !== null
+          || rangeStatus === 'pending_review' && (!rangeReview || observation.abnormalFlag !== 'unknown')
+          || rangeStatus === 'not_printed' && (!rangeEvidence
+            || !directOriginalSameResultPageEvidence(candidate, rangeEvidence, manifest))
+          || rangeEvidence && rangeStatus !== 'not_printed'
+          || (limit !== undefined) !== Boolean(limitEvidence)
+          || limit !== undefined && (!limitEvidence
+            || !directOriginalSameResultPageEvidence(candidate, limitEvidence, manifest)
+            || !limitEvidence.some((ref) => ref.quote === limit))) {
+          throw new Error('DIRECT_ORIGINAL_REFERENCE_DETAILS_INVALID');
+        }
+      }
       if (observation.candidate && observation.candidate.clinicalDate !== observation.clinicalDate
         && !candidateReviews.some((review) => review.original.localKey === observation.candidate!.localKey)) {
         throw new Error('DIRECT_ORIGINAL_FIELD_PROJECTION_REQUIRED');
@@ -9363,7 +10610,7 @@ export class WorkspaceStore {
         r.source_span_id,r.evidence_json,r.clinical_context_json,r.source_binding_json,r.clinical_date,
         ad.actor AS acceptance_actor,
         EXISTS(SELECT 1 FROM concept_mapping_corrections c WHERE c.observation_id=o.id AND c.active=1) AS user_locked
-      FROM observations o JOIN observation_revisions r ON r.observation_id=o.id AND r.revision=o.current_revision
+      FROM active_observations o JOIN observation_revisions r ON r.observation_id=o.id AND r.revision=o.current_revision
       JOIN source_spans ss ON ss.id=r.source_span_id JOIN acceptance_decisions ad ON ad.id=r.acceptance_id
       WHERE ss.document_id=? AND o.person_id=?`).all(input.documentId, input.personId) as StoredReconciliationObservationRow[] : [];
     const existingObservations = existingRows.map((row): PublishedObservationInput => ({
@@ -10216,15 +11463,16 @@ export class WorkspaceStore {
             observation_id, revision, value_kind, raw_text, decimal_value,
             qualifier, unit, reference_range, abnormal_flag, source_span_id,
             acceptance_id, specimen, method, body_site, evidence_json, clinical_context_json,
-            source_binding_json, clinical_date, date_evidence_json, created_at
-          ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            source_binding_json, clinical_date, date_evidence_json, created_at, reference_details_json
+          ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(observationId, observation.valueKind, observation.rawText, observation.decimalValue,
           observation.qualifier, observation.unit, observation.referenceRange, observation.abnormalFlag,
           observation.sourceSpanId, observation.acceptanceId, observation.specimen,
           observation.method, observation.bodySite, JSON.stringify(observation.evidence),
           this.groundedClinicalContextJson(input.documentId, observation.clinicalContext),
           JSON.stringify(additionBindings.get(observation) ?? null), observation.clinicalDate,
-          JSON.stringify(this.explicitClinicalDateEvidence(input.documentId, observation, admissionMetadata)), now);
+          JSON.stringify(this.explicitClinicalDateEvidence(input.documentId, observation, admissionMetadata)), now,
+          referenceDetailsJson(observation));
         const mapping = mapConcept({
           rawName: observation.originalName ?? observation.conceptKey,
           standardName: observation.modelStandardNameCandidate ?? null,
@@ -10259,9 +11507,9 @@ export class WorkspaceStore {
           // 只版本化来源：原名在 observations 中不动，全部医疗值、日期、条件和 encounter 保留旧值。
           this.db.prepare(`INSERT INTO observation_revisions (observation_id,revision,value_kind,raw_text,decimal_value,
             qualifier,unit,reference_range,abnormal_flag,source_span_id,acceptance_id,specimen,method,body_site,
-            evidence_json,clinical_context_json,source_binding_json,clinical_date,date_evidence_json,supersedes,created_at)
+            evidence_json,clinical_context_json,source_binding_json,clinical_date,date_evidence_json,supersedes,created_at,reference_details_json)
             SELECT observation_id,?,value_kind,raw_text,decimal_value,qualifier,unit,reference_range,abnormal_flag,
-              ?,?,specimen,method,body_site,?,clinical_context_json,?,clinical_date,date_evidence_json,?,?
+              ?,?,specimen,method,body_site,?,clinical_context_json,?,clinical_date,date_evidence_json,?,?,reference_details_json
             FROM observation_revisions WHERE observation_id=? AND revision=?`)
             .run(nextObservationRevision, refinement.observation.sourceSpanId, refinement.observation.acceptanceId,
               JSON.stringify(refinement.observation.evidence), JSON.stringify(refinement.binding),
@@ -10273,9 +11521,9 @@ export class WorkspaceStore {
           // 仅补旧缺失条件：原值、旧日期、日期依据及encounter全部从旧修订保留。
           this.db.prepare(`INSERT INTO observation_revisions (observation_id,revision,value_kind,raw_text,decimal_value,
             qualifier,unit,reference_range,abnormal_flag,source_span_id,acceptance_id,specimen,method,body_site,
-            evidence_json,clinical_context_json,source_binding_json,clinical_date,date_evidence_json,supersedes,created_at)
+            evidence_json,clinical_context_json,source_binding_json,clinical_date,date_evidence_json,supersedes,created_at,reference_details_json)
             SELECT observation_id,?,value_kind,raw_text,decimal_value,qualifier,unit,reference_range,abnormal_flag,
-              ?,?,specimen,method,body_site,?,?,?,clinical_date,date_evidence_json,?,?
+              ?,?,specimen,method,body_site,?,?,?,clinical_date,date_evidence_json,?,?,reference_details_json
             FROM observation_revisions WHERE observation_id=? AND revision=?`)
             .run(nextObservationRevision, refinement.observation.sourceSpanId, refinement.observation.acceptanceId,
               JSON.stringify(refinement.observation.evidence), refinement.contextJson!, JSON.stringify(refinement.binding),
@@ -10295,9 +11543,9 @@ export class WorkspaceStore {
           // 原值、比较符、单位和原修订逐字保留；只建立带日期依据的新修订。
           this.db.prepare(`INSERT INTO observation_revisions (observation_id,revision,value_kind,raw_text,decimal_value,
             qualifier,unit,reference_range,abnormal_flag,source_span_id,acceptance_id,specimen,method,body_site,
-            evidence_json,clinical_context_json,source_binding_json,clinical_date,date_evidence_json,supersedes,created_at)
+            evidence_json,clinical_context_json,source_binding_json,clinical_date,date_evidence_json,supersedes,created_at,reference_details_json)
             SELECT observation_id,?,value_kind,raw_text,decimal_value,qualifier,unit,reference_range,abnormal_flag,
-              ?,?,specimen,method,body_site,?,clinical_context_json,CASE WHEN ? THEN source_binding_json ELSE ? END,?,?,?,?
+              ?,?,specimen,method,body_site,?,clinical_context_json,CASE WHEN ? THEN source_binding_json ELSE ? END,?,?,?,?,reference_details_json
             FROM observation_revisions WHERE observation_id=? AND revision=?`)
             .run(nextObservationRevision, refinement.observation.sourceSpanId, refinement.observation.acceptanceId,
               JSON.stringify(refinement.observation.evidence), dateCorrection ? 1 : 0, JSON.stringify(refinement.binding), date,
@@ -10443,15 +11691,11 @@ export class WorkspaceStore {
     const issues = this.listOpenExtractionReviewIssues().filter(issue => issue.documentId === documentId
       && issue.stage === 'extract' && issue.severity === 'warning');
     const primary = bundle.manifest.spans.filter(span => !span.modelEvidence && !span.visualEvidence);
-    let latest = this.getLatestReportReadingAudit(documentId);
+    let latest = committed ? this.getLatestReportReadingAudit(documentId) : null;
     let heldBase: { id: string; payload_json: string; evidence_refs_json: string } | undefined;
     if (!committed) {
       // 零接纳报告只能基于真实留存的读取账本重核全部原页；排队会将旧问题置为deferred，不能丢掉基准。
-      heldBase = this.db.prepare(`SELECT id,payload_json,evidence_refs_json FROM review_issues
-        WHERE field_ref='document:' || ? AND kind IN ('field_conflict','coverage_gap')
-        AND resolution_status IN ('open','deferred') AND json_extract(payload_json,'$.stage')='extract'
-        AND json_type(payload_json,'$.readingAudit')='object' ORDER BY rowid DESC LIMIT 1`)
-        .get(documentId) as typeof heldBase;
+      heldBase = this.latestUncommittedReadingReview(documentId);
       const audit = heldBase && reportReadingAuditSchema.safeParse(JSON.parse(heldBase.payload_json).readingAudit);
       if (!heldBase || !audit || !audit.success || audit.data.ledger?.originalSha256 !== bundle.manifest.sha256
         || stableHash(audit.data.ledger.pages.map(page => page.sourceSpanId).sort())
@@ -10487,7 +11731,7 @@ export class WorkspaceStore {
       for (const id of selectedPageSourceSpanIds) pages.add(id);
     }
     if (!pages.size) throw new Error('REPORT_SUPPLEMENT_SCOPE_UNAVAILABLE');
-    const facts = this.db.prepare(`SELECT o.id,o.current_revision FROM observations o
+    const facts = this.db.prepare(`SELECT o.id,o.current_revision FROM active_observations o
       JOIN observation_revisions r ON r.observation_id=o.id AND r.revision=o.current_revision
       JOIN source_spans s ON s.id=r.source_span_id WHERE s.document_id=? ORDER BY o.id`).all(documentId);
     return reportSupplementScopeSchema.parse({ version: 1, documentId, personId: bundle.personId,
@@ -10516,9 +11760,26 @@ export class WorkspaceStore {
   getLatestReportReadingAudit(documentId: string): { id: string; audit: ReportReadingAudit } | null {
     const row = this.db.prepare(`SELECT id,summary FROM audit_events WHERE event_type='report_reading.accounted'
       AND entity_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(documentId) as { id: string; summary: string } | undefined;
-    if (!row) return null;
+    if (!row) {
+      // 零接纳时对账保存在原件的问题记录。旧档也能读出实际候选和页缺口。
+      const held = this.latestUncommittedReadingReview(documentId);
+      if (!held) return null;
+      const audit = reportReadingAuditSchema.safeParse(JSON.parse(held.payload_json).readingAudit);
+      return audit.success ? { id: held.id, audit: audit.data } : null;
+    }
     const { jobId: _jobId, attemptId: _attemptId, ...audit } = JSON.parse(row.summary);
     return { id: row.id, audit: reportReadingAuditSchema.parse(audit) };
+  }
+
+  private latestUncommittedReadingReview(documentId: string): {
+    id: string; payload_json: string; evidence_refs_json: string;
+  } | undefined {
+    return this.db.prepare(`SELECT ri.id,ri.payload_json,ri.evidence_refs_json FROM review_issues ri
+      JOIN documents d ON ri.field_ref='document:' || d.id JOIN source_objects s ON s.id=d.source_object_id
+      WHERE d.id=? AND ri.kind IN ('field_conflict','coverage_gap') AND ri.resolution_status IN ('open','deferred')
+      AND json_extract(ri.payload_json,'$.stage')='extract' AND json_extract(ri.payload_json,'$.readingAudit.ledger.originalSha256')=s.sha256
+      AND NOT EXISTS (SELECT 1 FROM document_commits dc WHERE dc.document_id=d.id)
+      ORDER BY ri.rowid DESC LIMIT 1`).get(documentId) as { id: string; payload_json: string; evidence_refs_json: string } | undefined;
   }
 
   /** 重建允许结束等待用户的旧批次，但不能打断正在运行或即将发送的任务。 */
@@ -11020,7 +12281,7 @@ export class WorkspaceStore {
       'action_events', 'action_items', 'action_adoptions_v2', 'lifestyle_proposals_v2',
       'snapshot_evidence', 'derived_snapshots', 'member_assessment_snapshots_v3', 'system_analysis_snapshots_v2',
       'derivation_dependencies', 'concept_mapping_corrections', 'system_fact_links', 'observation_concept_mappings',
-      'observation_revisions', 'observations', 'clinical_statements', 'user_notes', 'person_context_revisions',
+      'observation_revisions', 'observations', 'observation_page_evidence_checks', 'clinical_statements', 'user_notes', 'person_context_revisions',
       'encounter_documents', 'encounters', 'event_relation_changes', 'report_metadata_revisions',
       'event_report_links', 'report_source_links', 'report_records', 'health_events_v2', 'report_clinical_contexts',
       'document_commits', 'publication_events', 'acceptance_decisions',
@@ -11048,14 +12309,18 @@ export class WorkspaceStore {
     if (!this.db.inTransaction) {
       rmSync(resolved, { force: true });
       this.db.prepare('VACUUM INTO ?').run(resolved);
+      if (process.platform !== 'win32') chmodSync(resolved, 0o600);
       return;
     }
     await this.db.backup(resolved);
+    if (process.platform !== 'win32') chmodSync(resolved, 0o600);
   }
 
   async createDatabaseBackup(targetPath: string): Promise<void> {
-    mkdirSync(dirname(resolve(targetPath)), { recursive: true, mode: 0o700 });
-    await this.db.backup(resolve(targetPath));
+    const resolved = resolve(targetPath);
+    mkdirSync(dirname(resolved), { recursive: true, mode: 0o700 });
+    await this.db.backup(resolved);
+    if (process.platform !== 'win32') chmodSync(resolved, 0o600);
   }
 
   private getPersonRevision(personId: string, column: 'display_revision' | 'clinical_context_revision'): number {
@@ -12826,6 +14091,21 @@ export class WorkspaceStore {
         current = 45;
       }
 
+      if (current === 45) {
+        const columns = this.db.pragma('table_info(observation_revisions)') as Array<{ name: string }>;
+        if (columns.length > 0 && !columns.some((column) => column.name === 'reference_details_json')) {
+          this.db.exec('ALTER TABLE observation_revisions ADD COLUMN reference_details_json TEXT');
+        }
+        this.db.exec('UPDATE workspaces SET schema_version=46; PRAGMA user_version=46;');
+        current = 46;
+      }
+
+      if (current === 46) {
+        this.db.exec(OBSERVATION_EVIDENCE_HOLDS_SQL);
+        this.db.exec('UPDATE workspaces SET schema_version=47; PRAGMA user_version=47;');
+        current = 47;
+      }
+
       if (current === 0) this.db.exec(`
       CREATE TABLE IF NOT EXISTS workspaces (
         id TEXT PRIMARY KEY, schema_version INTEGER NOT NULL, created_at TEXT NOT NULL,
@@ -12936,6 +14216,7 @@ export class WorkspaceStore {
         acceptance_id TEXT NOT NULL, specimen TEXT, method TEXT, body_site TEXT,
         evidence_json TEXT NOT NULL DEFAULT '[]', clinical_context_json TEXT, source_binding_json TEXT,
         clinical_date TEXT, date_evidence_json TEXT NOT NULL DEFAULT '[]', supersedes INTEGER, created_at TEXT NOT NULL,
+        reference_details_json TEXT,
         PRIMARY KEY(observation_id, revision)
       ) STRICT;
       CREATE TABLE IF NOT EXISTS clinical_statements (
@@ -13199,11 +14480,12 @@ export class WorkspaceStore {
         proof_version TEXT NOT NULL, input_signature TEXT NOT NULL, thread_id TEXT NOT NULL,
         turn_id TEXT NOT NULL, output_hash TEXT NOT NULL, created_at TEXT NOT NULL
       ) STRICT;
-      PRAGMA user_version = 45;
+      PRAGMA user_version = 47;
       `);
 
       if (current === 0) this.db.exec(AUTOMATIC_UPLOAD_INTENTS_SQL);
       if (current === 0) this.db.exec(ASSESSMENT_RESPONSE_ARCHIVES_SQL);
+      if (current === 0) this.db.exec(OBSERVATION_EVIDENCE_HOLDS_SQL);
 
       this.seedMemberModelV2();
 

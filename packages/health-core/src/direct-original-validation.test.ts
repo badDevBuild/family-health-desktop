@@ -43,6 +43,33 @@ function fixture() {
   return { page, finding, date, identity, excerpt, manifest, candidate, metadata, extraction, options };
 }
 
+describe('原表行位置的对账', () => {
+  it('同页相同原句只在两处已核行位置不相交时允许独立接纳', () => {
+    const f = fixture();
+    const second = f.excerpt('synthetic-second-finding', 'finding', f.finding.quote!);
+    f.manifest.spans.push(second);
+    const secondRef = { sourceSpanId: second.id, quote: second.quote };
+    const next = { ...f.candidate, evidence: [secondRef, f.candidate.evidence[1]!],
+      sourceBinding: { headingEvidence: [], findingEvidence: [secondRef] } };
+    const binding = (candidate: ObservationCandidate) => {
+      const result = resolveDirectOriginalSourceBinding(candidate, f.manifest);
+      if (result.status !== 'resolved') throw new Error(result.reason);
+      return result.binding;
+    };
+    f.finding.modelEvidence!.pdfTextLocation = { version: 1, top: 103, bottom: 103 };
+    second.modelEvidence!.pdfTextLocation = { version: 1, top: 203, bottom: 203 };
+    const old = { recordId: 'old', fact: candidateToReconciliationFact(f.candidate), binding: binding(f.candidate) };
+    const incoming = { recordId: 'new', fact: candidateToReconciliationFact(next), binding: binding(next) };
+    expect(incoming.binding.key).toBe(old.binding.key);
+    expect(sameDirectOriginalField(incoming.binding, old.binding)).toBe(false);
+    expect(reconcileReportFact(incoming, [old]).decision).toBe('addition');
+    second.modelEvidence!.pdfTextLocation = { version: 1, top: 103, bottom: 109 };
+    expect(reconcileReportFact({ ...incoming, binding: binding(next) }, [old]).decision).toBe('duplicate');
+    delete second.modelEvidence!.pdfTextLocation;
+    expect(reconcileReportFact({ ...incoming, binding: binding(next) }, [old]).decision).toBe('duplicate');
+  });
+});
+
 function sharedHeadingFixture(role: 'finding' | 'instruction' = 'finding') {
   const f = fixture();
   const resultQuote = f.finding.quote!;
@@ -1151,6 +1178,33 @@ describe('原件模型识别的技术门禁，不再用 OCR 文本裁定报告',
       { kind: 'numeric' as const, rawText: '≤3.500e3', decimal: '3500.000', comparator: 'lte' as const },
       { kind: 'numeric' as const, rawText: '3.5E-03', decimal: '0.00350', comparator: 'eq' as const }
     ]) expect(evaluateDirectOriginalObservationCandidate({ ...f.candidate, value }, f.manifest, f.options).decision).not.toBe('reject');
+  });
+
+  it('核对血常规计数单位的原印法，不吞结果范围、不修改比较符或数值', () => {
+    const f = fixture();
+    const candidate = { ...f.candidate, unitRaw: '10~9/L',
+      value: { kind: 'numeric' as const, rawText: '<3.50 10~9/L', decimal: '3.5', comparator: 'lt' as const } };
+    expect(evaluateDirectOriginalObservationCandidate(candidate, f.manifest, f.options).decision).not.toBe('reject');
+    for (const changed of [
+      { ...candidate, value: { ...candidate.value, decimal: '35' } },
+      { ...candidate, value: { ...candidate.value, comparator: 'eq' as const } },
+      { ...candidate, value: { ...candidate.value, rawText: '<3.5~9 10~9/L' } },
+      { ...candidate, value: { ...candidate.value, rawText: '<3.5010~9/L' } }
+    ]) expect(evaluateDirectOriginalObservationCandidate(changed, f.manifest, f.options))
+      .toMatchObject({ decision: 'reject', reasons: ['direct_original_numeric_representation_conflict'] });
+  });
+
+  it('结果格同时含阴阳性和数值时核对两者的原字表示', () => {
+    const f = fixture();
+    const candidate = { ...f.candidate, unitRaw: 'U/L', reportedAbnormalFlag: 'negative',
+      value: { kind: 'numeric' as const, rawText: '阴性（<3.50） U/L', decimal: '3.5', comparator: 'lt' as const } };
+    expect(evaluateDirectOriginalObservationCandidate(candidate, f.manifest, f.options).decision).not.toBe('reject');
+    for (const changed of [
+      { ...candidate, reportedAbnormalFlag: 'positive' },
+      { ...candidate, value: { ...candidate.value, comparator: 'eq' as const } },
+      { ...candidate, value: { ...candidate.value, rawText: '3.50（阴性 2）' } }
+    ]) expect(evaluateDirectOriginalObservationCandidate(changed, f.manifest, f.options))
+      .toMatchObject({ decision: 'reject', reasons: ['direct_original_numeric_representation_conflict'] });
   });
 
   it('两个独立数字 token 不会被空格消除拼接，指数附近排版空格仍可表达同一数值', () => {

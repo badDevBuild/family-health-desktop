@@ -9,6 +9,7 @@ import {
 import { SYSTEM_KNOWLEDGE_VERSION, knowledgeForSystem } from './system-knowledge.js';
 import { EVENT_DATE_PROJECTION_VERSION, projectEventDate, readEventDateSources } from './event-date-projection.js';
 import { withDocumentTimes, observationDisplayTime, OBSERVATION_DATE_POLICY_VERSION, type ObservationWithDocumentTime } from './observation-date-presentation.js';
+import { scopedObservationQuote } from './member-whole-excerpt-evidence.js';
 
 function parseReferenceRange(value: string | null): { low: number | null; high: number | null } {
   if (!value) return { low: null, high: null };
@@ -30,7 +31,7 @@ function evidenceFor(observation: AcceptedObservationSummary, eventId: string | 
     knowledgeId: null,
     label: observation.sourceLabel,
     locator: null,
-    quote: observation.sourceQuote
+    quote: scopedObservationQuote(observation, observation.sourceQuote)
   };
 }
 
@@ -53,7 +54,7 @@ function evidenceSourcesFor(observation: ObservationWithDocumentTime, eventId: s
       ? `${observation.sourceLabel}（同次检查的另一处来源）`
       : observation.sourceLabel,
     locator: null,
-    quote: reference.quote
+    quote: scopedObservationQuote(observation, reference.quote)
   }));
 }
 
@@ -129,7 +130,7 @@ function trendInput(observation: ObservationWithDocumentTime, eventId: string | 
     documentId: observation.documentId,
     sourceSpanId: observation.sourceSpanId,
     sourceLabel: observation.sourceLabel,
-    quote: observation.sourceQuote,
+    quote: scopedObservationQuote(observation, observation.sourceQuote),
     evidenceSources: evidenceSourcesFor(observation, eventId),
     duplicateSourceCount: observation.evidence.filter((reference) => reference.sourceRole === 'duplicate_source').length
   };
@@ -137,6 +138,23 @@ function trendInput(observation: ObservationWithDocumentTime, eventId: string | 
 
 function metricSeries(observations: ObservationWithDocumentTime[], eventIds: Map<string, string>): MetricSeriesSummary[] {
   return buildMetricSeries(observations.map((observation) => trendInput(observation, eventIds.get(observation.documentId) ?? null)));
+}
+
+/** 用综合的直接事实范围重算旧趋势，比较点集和条件。只返回仍可证明的已有趋势编号。 */
+export function unchangedAssessmentTrendIds(before: readonly ObservationWithDocumentTime[], after: readonly ObservationWithDocumentTime[],
+  systemIds: readonly BodySystemId[]): Set<string> {
+  const survived = new Set<string>(), changed = new Set<string>();
+  for (const systemId of systemIds) {
+    const scopedSeries = (observations: readonly ObservationWithDocumentTime[]) => metricSeries(observations.filter(observation =>
+      observation.valueKind !== 'unknown' && observation.rawText.trim().length > 0
+      && linksFor(observation).some(link => link.systemId === systemId && link.relation === 'direct')), new Map());
+    const current = new Map(scopedSeries(after).map(series => [series.id, stableHash(series)]));
+    for (const series of scopedSeries(before)) {
+      if (current.get(series.id) === stableHash(series)) survived.add(series.id);
+      else changed.add(series.id);
+    }
+  }
+  return new Set([...survived].filter(id => !changed.has(id)));
 }
 
 function eventsFor(store: WorkspaceStore, personId: string, observations: AcceptedObservationSummary[], systemId: BodySystemId): HealthEventV2[] {
@@ -343,6 +361,7 @@ export function buildSystemEvidenceBundle(
       rawText: item.observation.rawText,
       unit: item.observation.unit,
       referenceRange: item.observation.referenceRange,
+      ...(item.observation.referenceRangeStatus ? { referenceRangeStatus: item.observation.referenceRangeStatus } : {}),
       clinicalDate: item.observation.clinicalDate,
       effectiveTime: item.observation.effectiveTime ?? null,
       abnormalFlag: item.observation.abnormalFlag

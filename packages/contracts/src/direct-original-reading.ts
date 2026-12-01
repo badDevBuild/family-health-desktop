@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { extractionResultSchema, observationCandidateSchema, observationStructuredSlotEvidence, reportMetadataCandidateSchema,
-  type ExtractionResult } from './index.js';
+  type ExtractionResult, type ObservationCandidate } from './index.js';
 
 const keySchema = z.string().min(1).max(120);
 const hashSchema = z.string().regex(/^[a-f0-9]{64}$/);
@@ -8,6 +8,24 @@ const hashSchema = z.string().regex(/^[a-f0-9]{64}$/);
 export const directOriginalExcerptRoleSchema = z.enum([
   'finding', 'heading', 'identity', 'date', 'instruction', 'context'
 ]);
+
+export const pdfTextLocationSchema = z.object({
+  version: z.literal(1),
+  top: z.number().nonnegative(),
+  bottom: z.number().nonnegative(),
+  // 扫描表格使用同一原页渲染图内的半开像素区间，标签摘要来自经核验的项目列。
+  rasterBand: z.object({
+    pageImageSha256: hashSchema,
+    pageImageHeight: z.number().int().positive(),
+    rowLabelHash: hashSchema
+  }).strict().optional(),
+  // 仅原表程序核对生成。名称和结果两格的完整组合在该原页中唯一。
+  uniqueNameResultCells: z.literal(true).optional()
+}).strict().refine(location => location.bottom >= location.top
+  && (location.uniqueNameResultCells !== true || location.bottom === location.top)
+  && (!location.rasterBand || (Number.isInteger(location.top) && Number.isInteger(location.bottom)
+    && location.top < location.bottom && location.bottom <= location.rasterBand.pageImageHeight)));
+export type PdfTextLocation = z.infer<typeof pdfTextLocationSchema>;
 
 /** 只记录真实模型调用和原件来源，不把模型转写伪装成本机 OCR 收据。 */
 export const sourceModelEvidenceSchema = z.object({
@@ -21,7 +39,9 @@ export const sourceModelEvidenceSchema = z.object({
   parentSourceSpanId: keySchema,
   inputKind: z.enum(['image', 'native_text']),
   role: directOriginalExcerptRoleSchema,
-  clarity: z.enum(['clear', 'uncertain'])
+  clarity: z.enum(['clear', 'uncertain']),
+  // 应用核对的原生文字位置或扫描表格原裁范围。模型回执保留提取候选的出处。
+  pdfTextLocation: pdfTextLocationSchema.optional()
 }).strict();
 export type SourceModelEvidence = z.infer<typeof sourceModelEvidenceSchema>;
 
@@ -141,6 +161,64 @@ function referencedExcerptKeys(reading: DirectOriginalReadingResult, candidateKe
     .map((ref) => ref.sourceSpanId);
 }
 
+type ResultInventoryItem = NonNullable<DirectOriginalPageReading['resultInventory']>[number];
+type SourceExcerpt = DirectOriginalReadingResult['sourceExcerpts'][number];
+
+function isClearResultExcerpt(excerpt: SourceExcerpt | undefined, pageId: string): excerpt is SourceExcerpt {
+  return Boolean(excerpt && excerpt.pageSourceSpanId === pageId && excerpt.clarity === 'clear'
+    && ['finding', 'instruction'].includes(excerpt.role));
+}
+
+function isUniqueResultQuote(excerpt: SourceExcerpt | undefined, pageId: string, value: string | null | undefined): boolean {
+  const quote = value?.trim();
+  if (!quote || !isClearResultExcerpt(excerpt, pageId)) return false;
+  const offset = excerpt.quote.indexOf(quote);
+  return offset >= 0 && excerpt.quote.indexOf(quote, offset + 1) === -1;
+}
+
+/** 页补丁已明确列出候选与摘录的关系时，允许把误填的整页 ID 还原为同页摘录。 */
+function bindNewPageCandidate(candidate: ObservationCandidate, pageId: string, inventory: ResultInventoryItem[],
+  excerpts: ReadonlyMap<string, SourceExcerpt>): ObservationCandidate {
+  const bind = (refs: ObservationCandidate['evidence']) => refs.map((ref) => {
+    if (ref.sourceSpanId !== pageId || ref.sourceRole === 'duplicate_source') return ref;
+    const matching = new Set(inventory.filter((item) => !item.classification && item.candidateKeys.includes(candidate.localKey)
+      && isUniqueResultQuote(excerpts.get(item.sourceSpanId), pageId, ref.quote)).map((item) => item.sourceSpanId));
+    return matching.size === 1 ? { ...ref, sourceSpanId: [...matching][0]! } : ref;
+  });
+  return { ...candidate, evidence: bind(candidate.evidence), ...(candidate.sourceBinding ? { sourceBinding: {
+    ...candidate.sourceBinding, findingEvidence: bind(candidate.sourceBinding.findingEvidence)
+  } } : {}) };
+}
+
+/** 只按模型已点名的候选拆分清单。缺少唯一原句时留下原条目，由覆盖门禁暂缓。 */
+function bindPageInventory(page: DirectOriginalPageReading, candidates: ReadonlyMap<string, ObservationCandidate>,
+  excerpts: ReadonlyMap<string, SourceExcerpt>): void {
+  if (page.status === 'no_medical_content') return;
+  page.resultInventory = page.resultInventory!.flatMap((item) => {
+    if (item.sourceSpanId !== page.sourceSpanId || item.classification || !item.candidateKeys.length
+      || new Set(item.candidateKeys).size !== item.candidateKeys.length) return [item];
+    const groups = new Map<string, string[]>();
+    for (const key of item.candidateKeys) {
+      const candidate = candidates.get(key);
+      if (!candidate) return [item];
+      const refs = candidate.sourceBinding?.findingEvidence ?? candidate.evidence;
+      const ids = new Set(refs.filter((ref) => {
+        if (ref.sourceRole === 'duplicate_source') return false;
+        const excerpt = excerpts.get(ref.sourceSpanId);
+        // 空 quote 表示引用已明确点名的完整摘录。这个规则不能用来把候选的整页引用猜成摘录。
+        return ref.quote === null ? isClearResultExcerpt(excerpt, page.sourceSpanId)
+          : isUniqueResultQuote(excerpt, page.sourceSpanId, ref.quote);
+      }).map((ref) => ref.sourceSpanId));
+      if (ids.size !== 1) return [item];
+      const id = [...ids][0]!;
+      const keys = groups.get(id) ?? [];
+      keys.push(key);
+      groups.set(id, keys);
+    }
+    return [...groups].map(([sourceSpanId, candidateKeys]) => ({ sourceSpanId, candidateKeys }));
+  });
+}
+
 /** 修复只替换应用点名的节点；不得靠整份新回执改写已正确的非目标内容。 */
 export function assembleDirectOriginalReadingRepair(input: {
   original: DirectOriginalReadingResult;
@@ -214,7 +292,11 @@ export function assembleDirectOriginalReadingRepair(input: {
           throw new Error('DIRECT_ORIGINAL_REPAIR_PAGE_SCOPE_MISMATCH');
         }
         const newExcerpts = replacement.value.newExcerpts ?? [];
-        const newCandidates = replacement.value.newCandidates ?? [];
+        const previousPage = assembled.pageReadings.find((page) => page.sourceSpanId === target.targetId);
+        const inventory = replacement.value.resultInventory ?? previousPage?.resultInventory;
+        const excerptsById = new Map([...assembled.sourceExcerpts, ...declaredPageExcerpts].map((excerpt) => [excerpt.localKey, excerpt]));
+        const newCandidates = (replacement.value.newCandidates ?? []).map((candidate) =>
+          bindNewPageCandidate(candidate, target.targetId, replacement.value.resultInventory ?? [], excerptsById));
         const oldKeys = new Set([...assembled.pageReadings.map((page) => page.sourceSpanId),
           ...assembled.sourceExcerpts.map((excerpt) => excerpt.localKey),
           ...assembled.extraction.candidates.map((candidate) => candidate.localKey), 'subject', 'metadata']);
@@ -223,7 +305,6 @@ export function assembleDirectOriginalReadingRepair(input: {
           || newExcerpts.some((excerpt) => excerpt.pageSourceSpanId !== target.targetId)) {
           throw new Error('DIRECT_ORIGINAL_REPAIR_PAGE_ADDITION_SCOPE_MISMATCH');
         }
-        const excerptsById = new Map([...assembled.sourceExcerpts, ...declaredPageExcerpts].map((excerpt) => [excerpt.localKey, excerpt]));
         for (const candidate of newCandidates) {
           const refs = [...candidate.evidence, ...(candidate.sourceBinding?.headingEvidence ?? []),
             ...(candidate.sourceBinding?.findingEvidence ?? []), ...(candidate.clinicalContext?.conditions ?? []),
@@ -237,8 +318,6 @@ export function assembleDirectOriginalReadingRepair(input: {
         }
         assembled.sourceExcerpts.push(...newExcerpts);
         assembled.extraction.candidates.push(...newCandidates);
-        const previousPage = assembled.pageReadings.find((page) => page.sourceSpanId === target.targetId);
-        const inventory = replacement.value.resultInventory ?? previousPage?.resultInventory;
         const pageReading = { sourceSpanId: replacement.value.sourceSpanId, status: replacement.value.status,
           ...(replacement.value.pageRole === undefined ? {} : { pageRole: replacement.value.pageRole }),
           ...(inventory === undefined ? {} : { resultInventory: inventory }) };
@@ -251,6 +330,13 @@ export function assembleDirectOriginalReadingRepair(input: {
         }
         break;
       }
+    }
+  }
+  const candidates = new Map(assembled.extraction.candidates.map((candidate) => [candidate.localKey, candidate]));
+  const excerpts = new Map(assembled.sourceExcerpts.map((excerpt) => [excerpt.localKey, excerpt]));
+  for (const page of assembled.pageReadings) {
+    if (targets.get(page.sourceSpanId)?.nodeType === 'page' && page.resultInventory?.some(item => item.sourceSpanId === page.sourceSpanId)) {
+      bindPageInventory(page, candidates, excerpts);
     }
   }
   return directOriginalReadingResultSchema.parse(assembled);

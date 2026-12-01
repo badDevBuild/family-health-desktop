@@ -7,7 +7,7 @@ type Checkpoint = Record<string, unknown>;
 const clinicalTables = ['persons', 'person_revisions', 'person_context_revisions', 'person_name_aliases',
   'source_objects', 'source_occurrences', 'documents', 'document_conversions', 'source_spans',
   'source_manifests', 'source_manifest_spans', 'encounters', 'encounter_documents', 'acceptance_decisions',
-  'observations', 'observation_revisions', 'clinical_statements', 'user_notes', 'action_items', 'action_events',
+  'observations', 'observation_revisions', 'observation_evidence_holds', 'clinical_statements', 'user_notes', 'action_items', 'action_events',
   'document_commits', 'report_records', 'report_source_links', 'report_metadata_revisions', 'report_clinical_contexts',
   'concept_definitions', 'concept_aliases', 'observation_concept_mappings', 'system_fact_links', 'health_events_v2',
   'event_report_links', 'review_issues', 'member_assessment_snapshots_v3', 'concept_mapping_corrections',
@@ -15,8 +15,18 @@ const clinicalTables = ['persons', 'person_revisions', 'person_context_revisions
   'lifestyle_proposals_v2', 'event_relation_changes'];
 
 function sameRows(current: Database.Database, old: Database.Database, table: string): boolean {
-  const hashes = (db: Database.Database) => (db.prepare(`SELECT * FROM ${table}`).all() as unknown[])
-    .map(row => stableHash(row)).sort();
+  const hashes = (db: Database.Database) => {
+    // 旧备份没有按修订保存的来源待核记录，只有当前表也为空时才视为相同。
+    if (table === 'observation_evidence_holds'
+      && !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table)) return [];
+    return (db.prepare(`SELECT * FROM ${table}`).all() as unknown[])
+    .map((row) => {
+      if (table !== 'observation_revisions') return stableHash(row);
+      const { reference_details_json, ...revision } = row as Record<string, unknown>;
+      // 45 版没有该列。缺省与空列同义，但任何已记录的状态或依据都参与保护表核对。
+      return stableHash(reference_details_json == null ? revision : { ...revision, reference_details_json });
+    }).sort();
+  };
   return stableHash(hashes(current)) === stableHash(hashes(old));
 }
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { DirectOriginalReadingResult, ObservationCandidate } from '@contracts';
-import { diagnoseDirectOriginalNoResult, directOriginalNoResultSourceKeys, isDirectOriginalExplicitNoResult } from './direct-original-no-result.js';
+import { diagnoseDirectOriginalNoResult, directOriginalNoResultSourceKeys, isDirectOriginalExplicitNoResult, printedNonperformance } from './direct-original-no-result.js';
 
 function fixture() {
   const ref = { sourceSpanId: 'e_blank', quote: null };
@@ -17,6 +17,43 @@ function fixture() {
 }
 
 describe('模型明确空白的字段级出处，不生成医疗观测', () => {
+  it.each(['自愿弃查', '未测', 'Not performed'])('结果原话“%s”即使被读成文本也按明确未做对账', literal => {
+    const { candidate, reading } = fixture();
+    candidate.value = { kind: 'text', rawText: literal };
+    const source = reading.sourceExcerpts[0]!;
+    source.role = 'finding';
+    source.quote = candidate.originalName + ' ' + literal;
+    expect(printedNonperformance(candidate.value)).toBe(literal);
+    expect(directOriginalNoResultSourceKeys(candidate, reading)).toEqual([source.localKey]);
+    source.quote = '另一项目 ' + literal;
+    expect(isDirectOriginalExplicitNoResult(candidate, reading)).toBe(false);
+  });
+
+  it.each(['未及', '未检出', '未见明显异常', '先前未做，本次已完成'])('检查结果“%s”保留为原印发现', rawText => {
+    const { candidate, reading } = fixture();
+    candidate.value = { kind: 'qualitative', rawText, category: null };
+    reading.sourceExcerpts[0]!.role = 'finding';
+    reading.sourceExcerpts[0]!.quote = candidate.originalName + ' ' + rawText;
+    expect(printedNonperformance(candidate.value)).toBeUndefined();
+    expect(isDirectOriginalExplicitNoResult(candidate, reading)).toBe(false);
+  });
+
+  it('独立状态格须由同行清单及本页项目引用共同绑定', () => {
+    const { candidate, reading } = fixture();
+    candidate.value = { kind: 'text', rawText: '未检' };
+    const source = reading.sourceExcerpts[0]!;
+    source.role = 'finding';
+    source.quote = '未检';
+    const heading = { ...source, role: 'heading' as const, localKey: 'name', quote: candidate.originalName };
+    reading.sourceExcerpts.push(heading);
+    candidate.sourceBinding!.headingEvidence = [{ sourceSpanId: heading.localKey, quote: candidate.originalName }];
+    const entry = { sourceSpanId: source.localKey, candidateKeys: [candidate.localKey] };
+    reading.pageReadings[0]!.resultInventory = [entry];
+    expect(isDirectOriginalExplicitNoResult(candidate, reading)).toBe(true);
+    entry.candidateKeys.push('other');
+    expect(isDirectOriginalExplicitNoResult(candidate, reading)).toBe(false);
+  });
+
   it.each([null, '合成空白字段'])('显式绑定同名完整字段标签%j，仅保留空白来源且不改写原回执', (quote) => {
     const f = fixture(); f.candidate.evidence[0]!.quote = quote;
     f.candidate.sourceBinding!.findingEvidence[0]!.quote = quote;

@@ -10,7 +10,7 @@ import { WorkspaceStore } from './index.js';
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
-async function fixture() {
+async function fixture(withRecordedResult = false) {
   const root = mkdtempSync(join(tmpdir(), 'fhd-assessment-resume-')); roots.push(root);
   let date = '2026-10-30T12:00:00.000Z';
   const store = new WorkspaceStore({ rootDirectory: root, now: () => new Date(date) });
@@ -18,6 +18,25 @@ async function fixture() {
   const other = store.createPerson({ displayName: '其他合成成员', relation: '其他' }).id;
   const source = store.putSourceObject({ bytes: Buffer.from('合成资料'), displayName: '合成.txt', mediaType: 'text/plain' });
   const documentId = store.registerImportedDocument({ sourceObjectId: source.id, personId }).documentId;
+  if (withRecordedResult) {
+    const sourceSpanId = 'synthetic-original-section';
+    store.saveSourceManifest({
+      id: 'synthetic-manifest', sourceObjectId: source.id, sha256: source.sha256, mediaType: 'text/plain',
+      originalDisplayName: '合成.txt', totalUnits: 1, coveredUnitIndexes: [0], normalizerVersion: 'synthetic-v1',
+      conversionWarnings: [], createdAt: date, spans: [{
+        id: sourceSpanId, documentId, spanKind: 'line', page: 1, blockId: null, lineStart: 1, lineEnd: 1,
+        readability: 'clear', quote: '合成项目 12'
+      }]
+    });
+    const acceptanceId = store.saveAcceptanceDecision({ method: 'auto', actor: 'policy', decision: 'accept',
+      rulesVersion: 'synthetic', inputSignature: 'synthetic-result', outputHash: 'synthetic-result', reviewRef: null });
+    store.publishFacts({ personId, documentId, documentCommitKey: 'synthetic-commit', expectedRevision: 0,
+      changeSetHash: 'synthetic-result', summary: '合成报告', observations: [{
+        conceptKey: '合成项目', rawText: '12', valueKind: 'numeric', decimalValue: '12', qualifier: 'eq', unit: null,
+        referenceRange: null, clinicalDate: null, abnormalFlag: 'unknown', documentId, sourceSpanId, acceptanceId,
+        specimen: null, method: null, bodySite: null, evidence: [{ sourceSpanId, quote: '合成项目 12' }]
+      }] });
+  }
   const accountFingerprint = 'synthetic-account';
   const consentId = store.createManualProcessingConsent({ documentIds: [documentId], personIds: [personId], accountFingerprint, version: 1 });
   const jobId = store.createWaitingAuthBatch({ cutoff: date, initialStatus: 'queued', consentId,
@@ -65,6 +84,21 @@ async function fixture() {
 }
 
 describe('停止后的综合缓存受校验恢复', () => {
+  it('旧恢复点缺参考范围状态列时兼容已有事实，已记录状态变化时拒绝恢复回包', async () => {
+    const f = await fixture(true);
+    try {
+      const prior = new Database(f.point);
+      try {
+        prior.exec('ALTER TABLE observation_revisions DROP COLUMN reference_details_json; PRAGMA user_version=45;');
+      } finally { prior.close(); }
+      expect(f.store.listAcceptedObservations(f.personId)).toHaveLength(1);
+      expect(f.store.canRecoverStoppedAssessment(f.jobId)).toBe(true);
+      f.db.prepare('UPDATE observation_revisions SET reference_details_json=?')
+        .run(JSON.stringify({ referenceRangeStatus: 'pending_review' }));
+      expect(f.store.canRecoverStoppedAssessment(f.jobId)).toBe(false);
+    } finally { f.close(); }
+  });
+
   it('确认只恢复自动备份缓存，完整回包逐字保留，未知请求原ID和预算不回滚', async () => {
     const f = await fixture();
     try {

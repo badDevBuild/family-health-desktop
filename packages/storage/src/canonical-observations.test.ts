@@ -233,7 +233,7 @@ function storedFixture(rich = false, sectionContext = false) {
     model_standard_name_candidate,current_revision,'2026-01-02T00:00:00Z' FROM observations WHERE id=?`).run(nextId, oldId);
   db.prepare(`INSERT INTO observation_revisions SELECT ?,revision,value_kind,raw_text,decimal_value,qualifier,unit,
     reference_range,abnormal_flag,?,acceptance_id,specimen,method,body_site,?,?,?,clinical_date,date_evidence_json,
-    supersedes,'2026-01-02T00:00:00Z' FROM observation_revisions WHERE observation_id=? AND revision=1`)
+    supersedes,'2026-01-02T00:00:00Z',reference_details_json FROM observation_revisions WHERE observation_id=? AND revision=1`)
     .run(nextId, next.sourceSpanId, JSON.stringify(next.evidence), next.clinicalContext == null ? null : JSON.stringify(next.clinicalContext), JSON.stringify(f.binding(nextCandidate)), oldId);
   return { ...f, store, db, root, person, documentId, oldId, nextId, next, observation, contextSpanId };
 }
@@ -317,7 +317,8 @@ describe('canonical投影的存储接线', () => {
     expect(f.store.listAcceptedObservations(f.person.id)).toHaveLength(1);
     f.db.prepare(`INSERT INTO observation_revisions SELECT observation_id,2,value_kind,'<8','8',qualifier,unit,
       reference_range,abnormal_flag,source_span_id,acceptance_id,specimen,method,body_site,evidence_json,clinical_context_json,
-      source_binding_json,clinical_date,date_evidence_json,1,created_at FROM observation_revisions WHERE observation_id=? AND revision=1`).run(f.nextId);
+      source_binding_json,clinical_date,date_evidence_json,1,created_at,reference_details_json
+      FROM observation_revisions WHERE observation_id=? AND revision=1`).run(f.nextId);
     f.db.prepare('UPDATE observations SET current_revision=2 WHERE id=?').run(f.nextId);
     expect(f.store.listAcceptedObservations(f.person.id)).toHaveLength(2);
   });

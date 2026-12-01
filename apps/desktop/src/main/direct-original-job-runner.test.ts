@@ -1,14 +1,17 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { createCanvas, PDFDocument, type SKRSContext2D } from '@napi-rs/canvas';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { stableHash } from '@core';
 import { type AccountState, type AssessmentRequestV3, type DirectOriginalReadingResult,
   type MemberAssessmentCandidateV3, type MemberEvidencePackageV3 } from '@contracts';
 import { PersonalWorkspaceService } from './workspace-service.js';
 import { ProcessingJobRunner } from './job-runner.js';
-import type { CodexRuntimeManager } from './codex-runtime.js';
+import { CodexRuntimeManager } from './codex-runtime.js';
+import { ApiKeyVault } from './ai-providers/api-key-vault.js';
 import { expandMemberEvidence } from './member-evidence-transport.js';
 import { encodeDirectOriginalReading, encodeDirectOriginalRepair } from './direct-original-wire.js';
 import { decodeDirectOriginalInput } from './direct-original-input.js';
@@ -31,6 +34,89 @@ function serviceFixture() {
   const personId = service.ensurePrimaryMember({ displayName: '合成成员', relation: '本人' });
   return { service, personId };
 }
+
+it.each(['gateway_queue_timeout', 'server_overloaded'] as const)(
+  '普通上传遇到 HTTP 503 %s 时仅有明确的排队拒绝再次派发', async type => {
+    const root = mkdtempSync(join(tmpdir(), 'family-health-direct-queue-retry-'));
+    directories.push(root);
+    let now = Date.parse('2026-10-14T00:00:00Z');
+    const service = new PersonalWorkspaceService(join(root, 'workspace'), '合成网关工作区', () => new Date(now),
+      undefined, null, () => 'API (127.0.0.1)');
+    services.push(service);
+    const prefs = { connectionMode: 'direct_api' as const, apiProvider: 'openai_compatible' as const,
+      apiBaseUrl: 'http://127.0.0.1:18000/v1', modelId: 'synthetic-model', reasoningEffort: 'medium' as const };
+    const providerBodies: Array<string | undefined> = [];
+    const runtime = new CodexRuntimeManager({ executable: null, runtimeVersion: null, codexHome: join(root, 'runtime'),
+      workingDirectory: root, apiKeyVault: new ApiKeyVault({ storageDir: join(root, 'vault'), safeStorage: null }),
+      directApiTransport: async packet => {
+        if (packet.method === 'GET') return { status: 200, headers: {}, bodyText: JSON.stringify({ data: [{ id: prefs.modelId }] }) };
+        providerBodies.push(packet.body);
+        return { status: 503, headers: {}, bodyText: JSON.stringify({ error: { type } }) };
+      } });
+    try {
+      const accountState = runtime.saveApiKey(prefs, 'synthetic-local-test-key');
+      const personId = service.ensurePrimaryMember({ displayName: '合成成员', relation: '本人' });
+      await service.importFilesAndProcess([{ path: '/tmp/合成结果.txt', bytes: Buffer.from('LDL-C 4.2 mmol/L') }], personId,
+        { accountState, consentVersion: 1 });
+      const runner = new ProcessingJobRunner(runtime, () => prefs);
+      await runner.runAvailableJobs(service.store);
+      expect(providerBodies).toHaveLength(1);
+      if (type === 'gateway_queue_timeout') {
+        expect(service.store.listStoredJobs()[0]).toMatchObject({ status: 'retry_wait', stage: 'extract' });
+        expect(service.store.listStoredJobs()[0]?.statusText).toContain('请求未获得模型处理名额');
+        for (const [index, wait] of [90_000, 240_000].entries()) {
+          now += wait - 1;
+          await runner.runAvailableJobs(service.store);
+          expect(providerBodies).toHaveLength(index + 1);
+          now++;
+          await runner.runAvailableJobs(service.store);
+          expect(providerBodies).toHaveLength(index + 2);
+        }
+        expect(new Set(providerBodies).size).toBe(1);
+      } else {
+        now += 1_000_000;
+        await runner.runAvailableJobs(service.store);
+        expect(providerBodies).toHaveLength(1);
+      }
+      expect(service.store.hasDueModelBusyRetry()).toBe(false);
+      expect(service.store.listStoredJobs()[0]).toMatchObject({ status: 'failed', stage: 'extract' });
+      expect(service.store.listAcceptedObservations(personId)).toEqual([]);
+    } finally { runtime.shutdown(); }
+  });
+
+it('休眠中断自动排回原任务，唤醒后保留事实并完成综合', async () => {
+  const { service, personId } = serviceFixture();
+  await service.importFiles([{ path: '/tmp/合成睡眠报告.txt', bytes: Buffer.from('LDL-C 4.2 mmol/L') }], personId);
+  service.processNow({ accountState: account, consentVersion: 1 });
+  let paused = false;
+  const run = runtimeFixture(({ prompt }) => {
+    if (!paused && prompt.includes('\nASSESSMENT_REQUEST=')) {
+      paused = true;
+      runner.pauseForDeviceSleep();
+      throw new Error('CODEX_TURN_TIMEOUT');
+    }
+  });
+  const interrupt = vi.fn(async () => undefined);
+  run.runtime.interruptActiveTurn = interrupt;
+  const runner = new ProcessingJobRunner(run.runtime);
+  await runner.runAvailableJobs(service.store);
+  const job = service.store.listStoredJobs()[0]!;
+  expect(job).toMatchObject({ stage: 'analyze', status: 'queued' });
+  expect(interrupt).toHaveBeenCalledExactlyOnceWith({ jobId: job.id, reason: 'JOB_DEVICE_SLEEP_INTERRUPTED' });
+  const [accepted] = service.store.listAcceptedObservations(personId);
+  expect(accepted?.rawText).toBe('4.2');
+  await runner.runAvailableJobs(service.store);
+  expect(run.stages).toEqual(['P01', 'P03']);
+  await runner.resumeAfterDeviceSleep(service.store);
+  expect(service.store.listStoredJobs()[0]).toMatchObject({ id: job.id, status: 'succeeded',
+    assessmentOutcome: { status: 'published' } });
+  expect(service.store.listAcceptedObservations(personId)).toEqual([accepted]);
+  expect(run.stages).toEqual(['P01', 'P03', 'P02', 'P04']);
+  const db = new Database(service.store.databasePath, { readonly: true });
+  try { expect(db.prepare('SELECT status, error_code FROM job_attempts ORDER BY rowid').all()).toEqual([
+    { status: 'retry_wait', error_code: 'JOB_DEVICE_SLEEP_INTERRUPTED' }, { status: 'succeeded', error_code: null }
+  ]); } finally { db.close(); }
+});
 function promptValue<T>(prompt: string, key: string, nextKey?: string): T {
   const value = prompt.split(`${key}=`)[1]!;
   return JSON.parse(nextKey ? value.split('\n')[0]! : value) as T;
@@ -279,6 +365,85 @@ describe('无旧警告的显式维护走完整执行与保存链路', () => {
 });
 
 describe('正常队列使用原件直读，而不是旧OCR流水线', () => {
+  it.each(['png', 'pdf'] as const)('无文字层的 %s 正常上传由模型直读原页和复核陌生叙述栏目', async extension => {
+    const { service, personId } = serviceFixture();
+    const heading = '合成透照记录';
+    const finding = '轮廓显示连续，静态视野内未见标记移位。';
+    const raster = createCanvas(600, 780);
+    const ctx = raster.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, raster.width, raster.height);
+    ctx.fillStyle = '#222';
+    ctx.font = '30px sans-serif';
+    ctx.fillText(heading, 42, 140);
+    ctx.fillText(finding, 42, 198, 520);
+    let bytes = raster.toBuffer('image/png');
+    if (extension === 'pdf') {
+      const pdf = new PDFDocument({ title: '合成扫描叙述报告' });
+      const page = pdf.beginPage(raster.width, raster.height) as SKRSContext2D;
+      page.drawImage(raster, 0, 0, raster.width, raster.height);
+      pdf.endPage();
+      bytes = pdf.close();
+    }
+    const digest = (buffer: Buffer) => createHash('sha256').update(buffer).digest('hex');
+    await service.importFilesAndProcess([{ path: `/tmp/合成透照原件.${extension}`, bytes }], personId,
+      { accountState: account, consentVersion: 1 });
+    const stages: string[] = [];
+    let preparedSha: string | undefined;
+    const model = { getState: () => account, runStructuredTurn: async (input: {
+      prompt: string; imagePaths?: string[]; allowWebSearch?: boolean
+    }) => {
+      const first = input.prompt.startsWith('# DIRECT_ORIGINAL_P01\n');
+      const repair = input.prompt.startsWith('# DIRECT_ORIGINAL_P03\n');
+      if (first || repair) {
+        expect(input.allowWebSearch).toBe(false);
+        expect(input.imagePaths).toHaveLength(1);
+        expect(input.prompt).not.toContain('OCR_SOURCE_PACKAGE=');
+        const imageSha = digest(readFileSync(input.imagePaths![0]!));
+        if (repair) {
+          stages.push('P03');
+          expect(input.prompt).not.toContain('RASTER_REVIEW_REQUEST=');
+          expect(imageSha).toBe(preparedSha);
+          return unchangedOriginalReview(input.prompt);
+        }
+        stages.push('P01');
+        preparedSha = imageSha;
+        if (extension === 'png') expect(imageSha).toBe(digest(bytes));
+        const source = promptValue<{ documentId: string; nativeText?: string; originalSha256: string;
+          units: Array<{ sourceSpanId: string; inputKind: string }> }>(input.prompt, 'ORIGINAL_SOURCE_PACKAGE');
+        expect(source.originalSha256).toBe(digest(bytes));
+        expect(source.nativeText).toBeUndefined();
+        expect(source.units).toEqual([expect.objectContaining({ inputKind: 'image' })]);
+        const pageSourceSpanId = source.units[0]!.sourceSpanId;
+        const findingRef = { sourceSpanId: 'e_finding', quote: finding };
+        const headingRef = { sourceSpanId: 'e_heading', quote: heading };
+        const output: DirectOriginalReadingResult = { schemaVersion: 1, documentId: source.documentId,
+          pageReadings: [{ sourceSpanId: pageSourceSpanId, status: 'read',
+            resultInventory: [{ sourceSpanId: 'e_finding', candidateKeys: ['c_narrative'] }] }],
+          sourceExcerpts: [
+            { localKey: 'e_heading', pageSourceSpanId, role: 'heading', clarity: 'clear', quote: heading },
+            { localKey: 'e_finding', pageSourceSpanId, role: 'finding', clarity: 'clear', quote: finding }
+          ],
+          extraction: { schemaVersion: 1, documentId: source.documentId, reportMetadata: null,
+            subject: { reportedName: null, confidence: 'absent', evidence: [] }, coveredSourceSpanIds: [pageSourceSpanId],
+            candidates: [{ localKey: 'c_narrative', originalName: heading, standardNameCandidate: null,
+              value: { kind: 'text', rawText: finding }, unitRaw: null, referenceRangeRaw: null, reportedAbnormalFlag: null,
+              specimen: null, method: null, bodySite: null, clinicalDate: null, evidence: [findingRef],
+              sourceBinding: { headingEvidence: [headingRef], findingEvidence: [findingRef] }, issues: [] }]
+          } };
+        return { threadId: 'synthetic-image-upload', turnId: 'synthetic-image-reading', output: encodeDirectOriginalReading(output) };
+      }
+      const review = input.prompt.includes('\nREVIEW_REQUEST=');
+      stages.push(review ? 'P04' : 'P02');
+      return { threadId: 'synthetic-image-assessment', turnId: review ? 'synth-review' : 'synth-assess',
+        output: review ? reviewFor(input.prompt) : assessmentFor(input.prompt) };
+    } } as unknown as CodexRuntimeManager;
+    await new ProcessingJobRunner(model).runAvailableJobs(service.store);
+    const accepted = service.store.listAcceptedObservations(personId);
+    expect(accepted).toMatchObject([{ rawText: finding, valueKind: 'text' }]);
+    expect(stages.filter(stage => stage === 'P01' || stage === 'P03')).toEqual(['P01', 'P03']);
+  });
+
   it('模型调用期间账号变化时不接纳回执或继续综合，也不把任务授权转给新账号', async () => {
     const { service, personId } = serviceFixture();
     await service.importFilesAndProcess([{ path: '/tmp/合成账号栅栏.txt', bytes: Buffer.from('LDL-C 4.1 mmol/L') }],

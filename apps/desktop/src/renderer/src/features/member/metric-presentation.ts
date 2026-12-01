@@ -1,6 +1,12 @@
-import type { MetricSeriesSummary, TrendPointV2 } from '@contracts';
+import type { MetricSeriesSummary, ReferenceRangeStatus, TrendPointV2 } from '@contracts';
 import { formatResult } from '@contracts';
 export { formatResult } from '@contracts';
+
+export function referenceRangeStatusLabel(status: ReferenceRangeStatus | undefined): string | null {
+  if (status === 'pending_review') return '参考范围待核';
+  if (status === 'not_printed') return '原报告未印参考范围';
+  return null;
+}
 
 /** 只整理阅读入口，不修改事实、概念映射或严格的可比序列。 */
 export function groupMetricSeries(series: MetricSeriesSummary[]) {

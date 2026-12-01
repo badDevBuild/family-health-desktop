@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { assembleDirectOriginalReadingRepair } from '@contracts';
 import type { DirectOriginalReadingResult, ObservationCandidate } from '@contracts';
 import { inspectDirectOriginalCoverage } from './direct-original-coverage.js';
 
@@ -47,6 +48,37 @@ describe('原页结果盘点与候选对账', () => {
     expect(inspectDirectOriginalCoverage(reading).pageIds).toEqual(['page-b']);
     reading.pageReadings[1] = { sourceSpanId: 'page-b', status: 'no_medical_content', resultInventory: [] };
     expect(inspectDirectOriginalCoverage(reading).issues).toEqual([]);
+  });
+  it('所见完整时保留独立结果，提示被挡时保留医疗页缺口', () => {
+    const reading = fixture();
+    const page = reading.pageReadings[0]!;
+    page.status = 'partial';
+    reading.sourceExcerpts[0]!.quote = '检查所见：合成内容完整。';
+    reading.sourceExcerpts.push({ localKey: 'blocked', pageSourceSpanId: page.sourceSpanId, role: 'finding',
+      quote: '检查提示', clarity: 'uncertain' });
+    page.resultInventory!.push({ sourceSpanId: 'blocked', candidateKeys: [] });
+    const hash = 'a'.repeat(64);
+    const after = assembleDirectOriginalReadingRepair({
+      original: reading, originalReadingHash: hash,
+      targets: [{ targetId: page.sourceSpanId, nodeType: 'page' }],
+      allowedPageSourceSpanIds: [page.sourceSpanId],
+      repair: { schemaVersion: 1, documentId: reading.documentId, originalReadingHash: hash,
+        results: [{ targetId: page.sourceSpanId, action: 'unchanged', replacement: null }] }
+    });
+    expect(after.extraction.candidates).toEqual(reading.extraction.candidates);
+    expect(inspectDirectOriginalCoverage(after, 'model').pageIds).toEqual([page.sourceSpanId]);
+
+    // 页面被误标已读，且未重新列入遮挡结果时，保留原页缺口。
+    const mistaken = after.pageReadings[0]!;
+    mistaken.status = 'read';
+    mistaken.resultInventory!.pop();
+    expect(inspectDirectOriginalCoverage(after, 'model').pageIds).toEqual([page.sourceSpanId]);
+  });
+  it('仅身份文字不可读时，医疗内容完整的页面仍可完成', () => {
+    const reading = fixture();
+    reading.sourceExcerpts.push({ localKey: 'blocked-identity', pageSourceSpanId: 'page-a', role: 'identity',
+      quote: '患者姓名', clarity: 'uncertain' });
+    expect(inspectDirectOriginalCoverage(reading, 'model').pageIds).toEqual([]);
   });
   it('科普和参考说明保留逐项原文与角色依据，不生成实测候选', () => {
     const reading = fixture();

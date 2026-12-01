@@ -24,22 +24,35 @@ import { buildAssessmentEvidenceResolutions, sameAssessmentFactLocation,
 import { bindAssessmentSourceInstructions } from './assessment-source-instructions.js';
 import { assessmentLimitationConsistencyTargets, assessmentLimitationPreparationIssues, assessmentReviewNodeHash, filterAssessmentReviewIssues, partitionAssessmentReviewIssues } from './assessment-semantic-review.js';
 import { assessmentConclusionConsistencyTargets } from './assessment-conclusion-consistency.js';
+import { prepareAssessmentSystemCompletion } from './assessment-system-completion.js';
 import { AssessmentReviewAuditCollector } from './assessment-review-audit.js';
+import { projectAssessmentSourceSupport } from './assessment-source-support.js';
+import { scopeModelEvidenceOutput } from './assessment-review-edits.js';
+import { prepareDraftTrendRepair, scopeDraftTrendIds } from './assessment-draft-trend-repair.js';
 import { createCompleteFocusedReviewer, FocusedReviewCoverageRecoveryError } from './assessment-review-coverage.js';
+import { focusedReviewFactContext } from './assessment-review-comparison-sources.js';
 import { buildAssessmentSourceInstructionReviewContext, buildMemberAssessmentInput } from './member-assessment-input.js';
 import { assertAssessmentPromptFits, isAssessmentContextLimit, aliasMemberEvidenceReferences,
+  createMemberEvidenceTransport,
   MAX_ANTIGRAVITY_ASSESSMENT_PROMPT_CHARS } from './member-evidence-transport.js';
 import { constrainReviewReferenceEdits } from './assessment-review-reference-guard.js';
 import { buildMemberAnalysisPackage, createMemberAnalysisTransport } from './member-analysis-package.js';
+import { removeRedundantRationaleReferences } from './assessment-citation-prose.js';
+import { recordedResultBoundaries, recordedResultEditsStayInScope,
+  unresolvedRecordedResultFields } from './assessment-recorded-result-bounds.js';
+import { prepareRecordedResultFieldReview } from './assessment-recorded-result-review.js';
+import { requestFitsTokenBudget, requestTokenBudget, type ModelTokenLimits } from './ai-request-budget.js';
 import { prepareClinicalRecords } from './clinical-record-preparation.js';
 import {
   applyKnowledgeAttributionReview, buildAssessmentKnowledgeVerifications, canonicalizeAssessmentKnowledge,
-  pruneUnreferencedInvalidKnowledge, pruneUnusedCatalogKnowledge, routeKnowledgeAttributionReview
+  pruneUnreferencedInvalidKnowledge, pruneUnusedCatalogKnowledge, removeDuplicatePersonalKnowledgeReferences,
+  routeKnowledgeAttributionReview
 } from './assessment-knowledge.js';
-import { ASSESSMENT_PRESENTATION_VERSION } from './assessment-presentation.js';
+import { ASSESSMENT_PRESENTATION_VERSION, UNAVAILABLE_SYSTEM_ASSESSMENT_NOTICE } from './assessment-presentation.js';
 import { prepareFinalAggregateRecovery, inspectFinalAggregateReplacement } from './assessment-aggregate-recovery.js';
 import { getCodexTurnFailureDetails } from './codex-turn-failure.js';
-import { runCheckpointedAssessmentTurn } from './assessment-turn-checkpoint.js';
+import { runCheckpointedAssessmentTurn, terminalStructuredFailureCode } from './assessment-turn-checkpoint.js';
+import { DEVICE_SLEEP_BEFORE_SEND } from './ai-runtime-policy.js';
 import { resolveAssessmentKnowledgeContent, knowledgeAvailabilityPreparationIssues, type OfficialKnowledgeReceipt, type OfficialKnowledgeTransport } from './official-knowledge-retrieval.js';
 import { buildP02Prompt, buildP03Prompt, buildComparisonCompletionPrompt, buildSourceInstructionCompletionPrompt } from './prompts/lean.js';
 import { appendSourceInstructions, missingSourceInstructions, sourceInstructionAdditionId,
@@ -47,9 +60,16 @@ import { appendSourceInstructions, missingSourceInstructions, sourceInstructionA
 import { unresolvedScopeReviewTargets, unresolvedScopeReviewContext } from './assessment-unresolved-scope.js';
 import { MEMBER_ASSESSMENT_PROMPT_VERSION, MEMBER_ASSESSMENT_RULES_VERSION } from './prompts/index.js';
 import { assessmentComparisonCoverage, assessmentPriorityTopicKeys, findMissingAssessmentComparisons } from './assessment-comparisons.js';
-import { appendComparisonClaims, comparisonAdditionId, comparisonAdditionSchema,
+import { appendComparisonClaims, comparisonAdditionId, comparisonAdditionSchema, comparisonCompletionEvidence, comparisonCompletionWire,
   missingComparisonRequests } from './assessment-comparison-continuity.js';
-import { applyModelAssessmentReview, validateModelReviewedAssessment } from './assessment-model-review.js';
+import {
+  applyModelAssessmentReview,
+  applyModelAssessmentReviewRecovery,
+  prepareModelAssessmentReviewRecovery,
+  pruneUnboundModelAggregateReferences,
+  pruneUnboundModelQuestionReferences,
+  validateModelReviewedAssessment
+} from './assessment-model-review.js';
 
 export const TARGETED_REPAIR_PROMPT_VERSION = 'targeted-repair-v1';
 export const FOCUSED_REVIEW_PROMPT_VERSION = 'focused-review-v3';
@@ -125,6 +145,13 @@ export type MemberAssessmentPipelineResult = AssessmentExecutionBinding & (
 export type MemberAssessmentExecutionResult = MemberAssessmentPipelineResult & Required<AssessmentExecutionBinding>;
 
 const candidateOutputSchema = z.toJSONSchema(memberAssessmentCandidateV3Schema, { target: 'draft-7' }) as Record<string, unknown>;
+const assessmentFields = memberAssessmentCandidateV3Schema.shape;
+const unclassifiedCandidateOutputSchema = z.toJSONSchema(memberAssessmentCandidateV3Schema.extend({
+  requestedSystemIds: assessmentFields.requestedSystemIds.max(0),
+  systems: assessmentFields.systems.max(0),
+  claims: z.array(assessmentFields.claims.element.extend({ systemIds: assessmentFields.claims.element.shape.systemIds.max(0) })),
+  actions: z.array(assessmentFields.actions.element.extend({ systemIds: assessmentFields.actions.element.shape.systemIds.max(0) }))
+}), { target: 'draft-7' }) as Record<string, unknown>;
 const repairOutputSchema = z.toJSONSchema(memberAssessmentRepairV1Schema, { target: 'draft-7' }) as Record<string, unknown>;
 
 const repairSchemaFieldNames = new Set<string>();
@@ -451,7 +478,7 @@ function isolatableTargets(candidate: MemberAssessmentCandidateV3, issues: strin
     'diagnostic_title_contradiction', 'missing_exam_scope',
     'lifestyle_metadata_incomplete', 'general_lifestyle_not_low_risk', 'independent_habit_dependency_repair_required',
     'source_instruction', 'comparison_evidence_scope', 'comparison_same_record',
-    'comparison_history_required', 'comparison_first_record_conflict'
+    'comparison_history_required', 'comparison_first_record_conflict', 'pending_reference_range_inference'
   ]);
   const clinicalNodes = [...candidate.claims, ...candidate.actions, ...candidate.questions].map((item) => item.id);
   const aggregateNodes = ['overview', ...candidate.systems.map((item) => item.id)];
@@ -462,7 +489,7 @@ function isolatableTargets(candidate: MemberAssessmentCandidateV3, issues: strin
     const owner = issueOwnerId(issue, nodes);
     const aggregateIssue = kind === 'process_narrative' || kind === 'historical_current_contradiction'
       || kind === 'unknown_normal_contradiction' || kind === 'diagnostic_title_contradiction'
-      || kind === 'missing_exam_scope';
+      || kind === 'missing_exam_scope' || kind === 'pending_reference_range_inference';
     if (kind === 'unsupported_high_impact_text' && owner && nodes.includes(owner)
       && issue === `unsupported_high_impact_text:${owner}`) {
       targets.add(owner);
@@ -574,21 +601,7 @@ export function focusedReviewSourceContext(candidate: MemberAssessmentCandidateV
   }
   // 日期投影是逐项来源关系；仅传原句会让复核把空 clinicalDate 误当成整份报告无日期。
   // 只带本次实际引用事实的时间背景，不借同报告扩入其他项目或授予日期替换权限。
-  const relevantObservationIds = new Set(evidencePackage.evidenceCatalog
-    .filter((source) => relevantEvidenceIds.has(source.id) && source.observationId)
-    .map((source) => source.observationId));
-  const factTimes = evidencePackage.facts.filter((fact) => relevantObservationIds.has(fact.observationId))
-    .map((fact) => ({ observationId: fact.observationId, documentId: fact.documentId,
-      clinicalDate: fact.clinicalDate,
-      ...(fact.effectiveTime ? { effectiveTime: fact.effectiveTime } : {}),
-      ...(fact.sourceTime ? { sourceTime: fact.sourceTime } : {}) }));
-  const factContexts = evidencePackage.facts.filter((fact) => relevantObservationIds.has(fact.observationId))
-    .map((fact) => ({ observationId: fact.observationId, documentId: fact.documentId,
-      provenance: 'accepted_report_observation' as const,
-      originalName: fact.originalName, rawValue: fact.rawValue, qualifier: fact.qualifier, unit: fact.unit,
-      specimen: fact.specimen, method: fact.method, bodySite: fact.bodySite,
-      clinicalContext: fact.clinicalContext ?? null,
-      evidenceIds: fact.evidenceIds.filter((id) => relevantEvidenceIds.has(id)) }));
+  const { factTimes, factContexts } = focusedReviewFactContext(evidencePackage, relevantEvidenceIds);
   const sources = evidencePackage.evidenceCatalog.filter((source) => relevantEvidenceIds.has(source.id));
   return {
     identity: evidencePackage.identity,
@@ -706,36 +719,67 @@ export class MemberAssessmentPipeline {
     private readonly webSearchAllowed = true,
     private readonly knowledgeTransport?: OfficialKnowledgeTransport,
     // 旧流程仅供旧请求重放兼容；实际任务入口显式选择一次模型复核。
-    private readonly reviewPolicy: 'legacy' | 'model' = 'legacy'
+    private readonly reviewPolicy: 'legacy' | 'model' = 'legacy',
+    private readonly tokenLimits?: ModelTokenLimits
   ) {}
 
+  private turnSignature(guard: JobExecutionGuard, stage: string, inputSignature: string,
+    input: Omit<Parameters<StructuredRuntime['runStructuredTurn']>[0], 'resumeOnly'>) {
+    return stableHash({ version: 1, stage, inputSignature,
+      consentId: guard.consentId, jobId: guard.jobId, modelId: this.modelId,
+      reasoningEffort: this.reasoningEffort, promptVersion: MEMBER_ASSESSMENT_PROMPT_VERSION,
+      rulesVersion: MEMBER_ASSESSMENT_RULES_VERSION, input });
+  }
+
   private async runTurn(stage: string, input: Parameters<StructuredRuntime['runStructuredTurn']>[0], inputSignature: string,
-    onActualSend: () => void) {
+    onActualSend: () => void, draftRetry = false, protectPendingFieldReview = false) {
+    const assertTokenBudget = () => {
+      if (stage !== 'focused_review' && this.tokenLimits
+        && !requestFitsTokenBudget(requestTokenBudget(this.tokenLimits, stage === 'assessment_repair' ? 'P03' : 'P02'), input)) {
+        throw new Error('CODEX_CONTEXT_WINDOW_EXCEEDED');
+      }
+    };
     if (!this.executionGuard || !this.transmissionDocumentId) {
       // 无任务绑定就没有可核实的旧请求；不得把查询模式交给无恢复上下文的调用方。
       if (input.resumeOnly) throw new Error('CODEX_REVIEW_REPARTITION_REQUIRED');
+      assertTokenBudget();
       onActualSend();
       return this.runtime.runStructuredTurn(input);
     }
     const guard = this.executionGuard;
     const documentId = this.transmissionDocumentId;
-    const { resumeOnly, ...modelInput } = input;
-    const signature = stableHash({ version: 1, stage, inputSignature,
-      consentId: guard.consentId, jobId: guard.jobId, modelId: this.modelId,
-      reasoningEffort: this.reasoningEffort, promptVersion: MEMBER_ASSESSMENT_PROMPT_VERSION,
-      rulesVersion: MEMBER_ASSESSMENT_RULES_VERSION, input: modelInput });
-    if (stage === 'member_assessment') this.store.assertAssessmentStartCheckpoint(guard, documentId, signature);
+    const { resumeOnly: probe, ...modelInput } = input;
+    const signature = this.turnSignature(guard, stage, inputSignature, modelInput);
+    const read = () => this.store.getAssessmentTurnCheckpoint(guard, documentId, signature);
+    const saved = protectPendingFieldReview ? read() as { phase?: unknown } | null : null;
+    const awaitingReceipt = saved?.phase === 'in_flight' || saved?.phase === 'transport_unknown';
+    // 正文定点补核只允许派发一次。终态未知时仍按原签名查收回执。
+    const resumeOnly = awaitingReceipt ? true : probe;
+    if (stage === 'member_assessment' && !draftRetry && !resumeOnly) this.store.assertAssessmentStartCheckpoint(guard, documentId, signature);
     return runCheckpointedAssessmentTurn({ signature,
       ...(resumeOnly === undefined ? {} : { resumeOnly }),
+      preserveStructuredFailure: stage === 'focused_review' && this.reviewPolicy === 'model',
+      preserveContextLimit: stage === 'focused_review' && this.reviewPolicy === 'model',
+      preserveOutputLimit: stage === 'member_assessment' && this.reviewPolicy === 'model',
+      preserveDraftFormatFailure: stage === 'member_assessment' && this.reviewPolicy === 'model',
+      beforeFirstSend: assertTokenBudget,
       assertActive: () => this.store.assertJobExecutionActive(guard, documentId),
-      read: () => this.store.getAssessmentTurnCheckpoint(guard, documentId, signature),
+      read,
       save: (output) => this.store.saveAssessmentTurnCheckpoint({ guard, documentId, signature, output }),
-      run: () => {
+      run: async () => {
         // 只读恢复不创建发送记录，也不重复统计已保存回包的调用量。
-        if (input.resumeOnly) return this.runtime.runStructuredTurn({ ...input,
-          onCompletedResponse: response => this.store.archiveAssessmentResponse({ ...response, guard, documentId,
-            transmissionId: null, stage, inputSignature, requestSignature: signature,
-            promptHash: stableHash(input.prompt), outputSchema: input.outputSchema }) });
+        if (resumeOnly) {
+          try { return await this.runtime.runStructuredTurn({ ...input, resumeOnly: true,
+            onCompletedResponse: response => this.store.archiveAssessmentResponse({ ...response, guard, documentId,
+              transmissionId: null, stage, inputSignature, requestSignature: signature,
+              promptHash: stableHash(input.prompt), outputSchema: input.outputSchema }) }); }
+          catch (error) {
+            if (awaitingReceipt && error instanceof Error && error.message === 'CODEX_REVIEW_REPARTITION_REQUIRED') {
+              throw new Error('CODEX_START_STATE_UNKNOWN', { cause: error });
+            }
+            throw error;
+          }
+        }
         onActualSend();
         return this.transmitTurn(stage, input, inputSignature, signature);
       } });
@@ -758,10 +802,14 @@ export class MemberAssessmentPipeline {
         transmissionId, inputSignature, ...result });
       return result;
     } catch (error) {
-      // 工作区可能已关闭或任务已撤权；未发出的派发暂停撤销占位，其余收敛为 unknown。
+      // 工作区可能已关闭或任务已撤权；未发出的派发撤销占位，已知格式终态与未知传输分开。
       if (this.store.isOpen()) try {
-        if (error instanceof Error && ['CODEX_REQUEST_DISPATCH_PAUSED', 'JOB_RUNNER_STOPPED'].includes(error.message)) {
+        if (error instanceof Error && ['CODEX_REQUEST_DISPATCH_PAUSED', 'JOB_RUNNER_STOPPED', DEVICE_SLEEP_BEFORE_SEND].includes(error.message)) {
           this.store.cancelUnsentAiTransmission(transmissionId);
+        } else if (this.reviewPolicy === 'model' && (stage === 'focused_review' && terminalStructuredFailureCode(error)
+          || stage === 'member_assessment' && ['CODEX_OUTPUT_LIMIT_EXCEEDED', 'CODEX_ASSESSMENT_DRAFT_FORMAT_INVALID']
+            .includes(terminalStructuredFailureCode(error) ?? ''))) {
+          this.store.finishAiTransmission(transmissionId, 'completed');
         } else {
           this.store.finishAiTransmission(transmissionId, 'unknown');
         }
@@ -772,10 +820,13 @@ export class MemberAssessmentPipeline {
 
   async process(personId: string): Promise<MemberAssessmentExecutionResult> {
     if (this.executionGuard) this.analysisReferenceDate = this.store.getAssessmentReferenceDate(this.executionGuard, this.analysisReferenceDate);
-    const built = buildMemberAssessmentInput(this.store, personId, {
+    const explicitRefresh = this.executionGuard && this.store.isAssessmentOnlyJob(this.executionGuard.jobId);
+    const generationOptions = {
       modelId: this.modelId, reasoningEffort: this.reasoningEffort,
-      analysisReferenceDate: this.analysisReferenceDate, webSearchAllowed: this.webSearchAllowed
-    });
+      analysisReferenceDate: this.analysisReferenceDate, webSearchAllowed: this.webSearchAllowed,
+      ...(explicitRefresh ? { refreshRequestId: this.executionGuard!.jobId } : {})
+    };
+    const built = buildMemberAssessmentInput(this.store, personId, generationOptions);
     const { request, evidencePackage } = built;
     // request 会在临床条件准备完成后替换签名；结果必须绑定真正发送的最终输入。
     const executionBinding = () => ({ inputSignature: request.inputSignature, factRevision: built.factRevision,
@@ -806,14 +857,19 @@ export class MemberAssessmentPipeline {
         && snapshot.rulesVersion === MEMBER_ASSESSMENT_RULES_VERSION
         && snapshot.factRevision === built.factRevision
         && snapshot.contextRevision === built.contextRevision
+        && (this.reviewPolicy !== 'model' || missingComparisonRequests(snapshot, snapshot.comparisonRequests ?? [],
+          snapshot.evidenceCatalog).every(comparison => snapshot.comparisonCoverage?.missingTopicKeys.includes(comparison.topicKey)))
+        && (!explicitRefresh || snapshot.generationContext?.jobId === this.executionGuard!.jobId)
         && (snapshot.inputSignature === request.inputSignature
           || (Boolean(this.executionGuard)
+            && snapshot.generationContext?.analysisReferenceDate === request.analysisReferenceDate
+            && snapshot.generationContext.webSearchAllowed === request.webSearchAllowed
             && snapshot.status === 'current'
             && snapshot.reviewScopeSignature === built.reviewScopeSignature
             && snapshot.modelId === this.modelId
             && snapshot.reasoningEffort === this.reasoningEffort
-            && (evidencePackage.comparisonRequests ?? []).every((req) =>
-              snapshot.claims.some((claim) => claim.topicKey === req.topicKey && Boolean(claim.changeAssessment)))
+            && missingComparisonRequests(snapshot, evidencePackage.comparisonRequests ?? [], snapshot.evidenceCatalog)
+              .every(comparison => snapshot.comparisonCoverage?.missingTopicKeys.includes(comparison.topicKey))
             && (evidencePackage.sourceInstructionRequests ?? []).every((req) =>
               snapshot.actions.some((action) => action.sourceInstructionObservationId === req.observationId)))));
     if (current) return { status: 'skipped', reason: 'signature_current', callCount: 0,
@@ -845,14 +901,15 @@ export class MemberAssessmentPipeline {
         ...(focusedReviewDiagnostics.length ? { focusedReviewDiagnostics } : {})
       };
     };
-    const runCountedTurn = async (stage: string, input: Parameters<StructuredRuntime['runStructuredTurn']>[0]) => {
+    const runCountedTurn = async (stage: string, input: Parameters<StructuredRuntime['runStructuredTurn']>[0],
+      draftRetry = false, protectPendingFieldReview = false) => {
       // 构包后的事实/授权可能被撤销；每次真正发送前以原始发送范围重查，而非以当前列表替代旧包。
       assertInputStillAuthorized();
       // Codex 受 app-server 传输上限约束；Antigravity 使用自己的上限，不是不设上限。
       assertAssessmentPromptFits(input.prompt,
         isAntigravityModelId(this.modelId) ? MAX_ANTIGRAVITY_ASSESSMENT_PROMPT_CHARS : undefined);
       try {
-        const result = await this.runTurn(stage, input, request.inputSignature, () => { calls += 1; });
+        const result = await this.runTurn(stage, input, request.inputSignature, () => { calls += 1; }, draftRetry, protectPendingFieldReview);
         lastReceipt = result;
         return result;
       } catch (error) {
@@ -861,9 +918,28 @@ export class MemberAssessmentPipeline {
       }
     };
     let activeModelReviewCandidate: MemberAssessmentCandidateV3 | null = null;
+    const guard = this.executionGuard;
+    const reviewDocumentId = this.transmissionDocumentId;
+    const groupCheckpoint = guard && reviewDocumentId && this.reviewPolicy === 'model' ? (() => {
+      const signature = () => stableHash({ kind: 'focused_review_premises_v1', inputSignature: request.inputSignature,
+        modelId: this.modelId, reasoningEffort: this.reasoningEffort,
+        promptVersion: MEMBER_ASSESSMENT_PROMPT_VERSION, rulesVersion: MEMBER_ASSESSMENT_RULES_VERSION });
+      const read = () => (this.store.getAssessmentTurnCheckpoint(guard, reviewDocumentId, signature()) ?? {}) as Record<string, unknown>;
+      return {
+        read: (key: string) => read()[key],
+        save: (key: string, value: unknown) => {
+          assertInputStillAuthorized();
+          const groups = read();
+          if (Object.hasOwn(groups, key) || Object.keys(groups).length < 32) {
+            this.store.saveAssessmentTurnCheckpoint({ guard, documentId: reviewDocumentId, signature: signature(),
+              output: { ...groups, [key]: value } });
+          }
+        }
+      };
+    })() : undefined;
     const runCompleteReview = createCompleteFocusedReviewer(
-      async (input) => {
-        const result = await runCountedTurn('focused_review', input);
+      async (input, protectPendingFieldReview) => {
+        const result = await runCountedTurn('focused_review', input, false, protectPendingFieldReview);
         // 约束引用不得超出本人本轮真实证据与节点目录；若引用了目录外虚构 ID 则整节点暂缓。
         if (isAntigravityModelId(this.modelId) && activeModelReviewCandidate) {
           const candidate = activeModelReviewCandidate;
@@ -881,14 +957,21 @@ export class MemberAssessmentPipeline {
         }
         return result;
       },
-      isAntigravityModelId(this.modelId)
+      { compactContext: true, scopeSources: this.reviewPolicy === 'model',
+        comparisonRequests: evidencePackage.comparisonRequests ?? [],
+        comparisonEvidence: evidencePackage,
+        ...(groupCheckpoint ? { groupCheckpoint } : {}),
+        ...(this.tokenLimits ? { tokenBudget: requestTokenBudget(this.tokenLimits, 'P04') } : {}),
+        ...(isAntigravityModelId(this.modelId)
         ? { maxOutputTargets: 20, maxOutputNodeChars: 80_000, maxOutputSchemaChars: 240_000, partitionReviewReserveChars: 300_000 }
-        : {}
+        : {}) }
     );
     const validationInputFor = (scopeRequest: AssessmentRequestV3, scopePackage: MemberEvidencePackageV3) => ({
       personId, inputSignature: scopeRequest.inputSignature, mode: scopeRequest.mode,
       requestedSystemIds: scopeRequest.requestedSystemIds,
       evidenceCatalog: scopePackage.evidenceCatalog,
+      pendingReferenceRangeFacts: scopePackage.facts.filter((fact) => fact.referenceRangeStatus === 'pending_review')
+        .map(({ observationId, originalName }) => ({ observationId, originalName })),
       trendIds: buildMemberAnalysisPackage(scopePackage).trends.map((item) => item.id),
       catalogKnowledgeIds: scopePackage.knowledge.map((item) => item.id),
       criteriaSets: scopePackage.criteriaSets
@@ -1145,29 +1228,164 @@ export class MemberAssessmentPipeline {
       runTurn: (input) => runCountedTurn('prepare_clinical_context', input) });
     assertInputStillAuthorized();
     // 以实际落库的缓存重新构包并签名；并发写入时也不发布未持久化的另一份条件。
-    const prepared = buildMemberAssessmentInput(this.store, personId, {
-      modelId: this.modelId, reasoningEffort: this.reasoningEffort,
-      analysisReferenceDate: this.analysisReferenceDate, webSearchAllowed: this.webSearchAllowed
-    });
+    const prepared = buildMemberAssessmentInput(this.store, personId, generationOptions);
     assertInputStillAuthorized();
     Object.assign(request, prepared.request);
     Object.assign(evidencePackage, prepared.evidencePackage);
     analysisEvidenceCatalog = prepared.analysisEvidenceCatalog;
     const analysisRequest = request;
     const analysisPackage = evidencePackage;
-    const transport = createMemberAnalysisTransport(evidencePackage, analysisEvidenceCatalog);
-    const generated = await runCountedTurn('member_assessment', {
+    let transport = createMemberAnalysisTransport(evidencePackage, analysisEvidenceCatalog);
+    const initialTurn = {
       prompt: buildP02Prompt(aliasMemberEvidenceReferences(request, transport.referenceIds), transport.packet), outputSchema: candidateOutputSchema,
       allowWebSearch: request.webSearchAllowed
+    };
+    const tokenBudget = this.tokenLimits ? requestTokenBudget(this.tokenLimits, 'P02') : undefined;
+    const scopedTurn = { ...initialTurn, outputSchema: scopeModelEvidenceOutput(candidateOutputSchema, transport.modelEvidenceIds) };
+    let apiTurn = tokenBudget && !tokenBudget.schemaAlsoInPrompt && requestFitsTokenBudget(tokenBudget, scopedTurn)
+      ? scopedTurn : initialTurn;
+    if (this.reviewPolicy === 'model' && tokenBudget && !requestFitsTokenBudget(tokenBudget, apiTurn)) {
+      const shared = createMemberAnalysisTransport(evidencePackage, analysisEvidenceCatalog, true);
+      const packed = { ...initialTurn,
+        prompt: buildP02Prompt(aliasMemberEvidenceReferences(request, shared.referenceIds), shared.packet) };
+      const scoped = { ...packed, outputSchema: scopeModelEvidenceOutput(candidateOutputSchema, shared.modelEvidenceIds) };
+      const fitted = !tokenBudget.schemaAlsoInPrompt && requestFitsTokenBudget(tokenBudget, scoped) ? scoped : packed;
+      if (requestFitsTokenBudget(tokenBudget, fitted)) {
+        transport = shared;
+        apiTurn = fitted;
+      }
+    }
+    let retryTurnBase = apiTurn;
+    const runNewDraft = async (legacy: typeof apiTurn) => {
+      if (!guard || this.reviewPolicy !== 'model') return runCountedTurn('member_assessment', legacy);
+      // 已发的旧格式仍按完整签名及原始回执恢复。新请求的趋势编号来自实际信息包。
+      retryTurnBase = legacy;
+      try { return await runCountedTurn('member_assessment', { ...legacy, resumeOnly: true }); }
+      catch (error) {
+        if (!(error instanceof Error) || error.message !== 'CODEX_REVIEW_REPARTITION_REQUIRED') throw error;
+      }
+      retryTurnBase = { ...legacy, outputSchema: scopeDraftTrendIds(legacy.outputSchema, transport.modelTrendIds) };
+      if (tokenBudget && !requestFitsTokenBudget(tokenBudget, retryTurnBase)) {
+        retryTurnBase = { ...legacy, outputSchema: scopeDraftTrendIds(legacy.outputSchema, []) };
+      }
+      // 终态作业仍可能留有新版格式回包。先按新版完整请求查收，再允许新派发。
+      try { return await runCountedTurn('member_assessment', { ...retryTurnBase, resumeOnly: true }); }
+      catch (error) {
+        if (!(error instanceof Error) || error.message !== 'CODEX_REVIEW_REPARTITION_REQUIRED') throw error;
+      }
+      return runCountedTurn('member_assessment', retryTurnBase);
+    };
+    const readInitial = async () => {
+      if (this.reviewPolicy === 'model' && !request.requestedSystemIds.length) {
+        // 继续使用已启动的请求及其格式重试。新任务用同一领域结构约束空数组，事实总览仍正常生成。
+        const documentId = this.transmissionDocumentId;
+        const legacy = guard && documentId && [initialTurn, apiTurn].find(turn => this.store.getAssessmentTurnCheckpoint(
+          guard, documentId, this.turnSignature(guard, 'member_assessment', request.inputSignature, turn)) !== null);
+        if (legacy) return runCountedTurn('member_assessment', legacy);
+        retryTurnBase = { ...apiTurn, outputSchema: apiTurn.outputSchema === candidateOutputSchema
+          ? unclassifiedCandidateOutputSchema : scopeModelEvidenceOutput(unclassifiedCandidateOutputSchema, transport.modelEvidenceIds) };
+        return runNewDraft(retryTurnBase);
+      }
+      if (this.reviewPolicy !== 'model' || apiTurn === initialTurn) return runNewDraft(initialTurn);
+      // 旧已发请求先查已有检查点；新直连请求用同一批事实的短编号约束引用。
+      try { return await runCountedTurn('member_assessment', { ...initialTurn, resumeOnly: true }); }
+      catch (error) {
+        if (!(error instanceof Error) || error.message !== 'CODEX_REVIEW_REPARTITION_REQUIRED') throw error;
+      }
+      return runNewDraft(apiTurn);
+    };
+    const callsBeforeGeneration = calls;
+    let generationRetried = false;
+    const generated = await readInitial().catch((error: unknown) => {
+      const failure = terminalStructuredFailureCode(error);
+      if (this.reviewPolicy !== 'model'
+        || (failure !== 'CODEX_OUTPUT_LIMIT_EXCEEDED' && failure !== 'CODEX_ASSESSMENT_DRAFT_FORMAT_INVALID')) throw error;
+      // 只有已确认的结束回执可补一次格式请求，仍使用本轮事实输入和系统范围。
+      generationRetried = true;
+      const formatGuide = failure === 'CODEX_OUTPUT_LIMIT_EXCEEDED' ? '上次回包已确认截断。'
+        : '上次传输已结束，但回包无法按 JSON 读取。请补齐每个系统对象及数组的闭合括号。';
+      return runCountedTurn('member_assessment', { ...retryTurnBase,
+        prompt: formatGuide + '本次只输出一个紧凑 JSON。保留所有系统、重要事实、关键条件、原医嘱、比较和引用。压缩重复表述，不在字段之间重复同一段正文，不输出额外说明。\n\n' + retryTurnBase.prompt }, true);
     });
-    const parsed = memberAssessmentCandidateV3Schema.safeParse(
-      transport.restoreOutput(generated.output));
+    const parseGenerated = (output: unknown, recoverAbsentComparison = false) => {
+      let candidate = transport.restoreOutput(output);
+      if (this.reviewPolicy === 'model' && tokenBudget && typeof candidate === 'object' && candidate !== null
+        && 'systems' in candidate && Array.isArray(candidate.systems)) {
+        // 无需为未填写的空列表重发整份资料。有实际限制的原文、系统范围及独立复核仍按原契约核对。
+        candidate = { ...candidate, systems: candidate.systems.map((node: unknown) =>
+          typeof node === 'object' && node !== null && 'status' in node && node.status === 'no_signal_in_scope'
+          && !Object.hasOwn(node, 'limitations') ? { ...node, limitations: [] } : node) };
+      }
+      const parsed = memberAssessmentCandidateV3Schema.safeParse(candidate);
+      if (parsed.success || !recoverAbsentComparison || typeof candidate !== 'object' || candidate === null
+        || !('claims' in candidate) || !Array.isArray(candidate.claims)) return parsed;
+      // 缺本期依据的“无法比较”占位没有建立比较。若还引了历史资料，先核实它已保存在本条主张或反证中。
+      const claims = candidate.claims.map((claim: unknown) => {
+        if (typeof claim !== 'object' || claim === null || !('changeAssessment' in claim)) return claim;
+        const comparison = claim.changeAssessment;
+        if (typeof comparison !== 'object' || comparison === null || Array.isArray(comparison)
+          || !('direction' in comparison) || comparison.direction !== 'uncertain'
+          || !('basis' in comparison) || comparison.basis !== 'insufficient'
+          || !('currentEvidenceIds' in comparison) || !Array.isArray(comparison.currentEvidenceIds) || comparison.currentEvidenceIds.length
+          || !('previousEvidenceIds' in comparison) || !Array.isArray(comparison.previousEvidenceIds)
+          || comparison.previousEvidenceIds.some(id => typeof id !== 'string'
+            || !(['evidenceIds', 'counterEvidenceIds'] as const).some(field => field in claim
+              && Array.isArray((claim as Record<string, unknown>)[field])
+              && ((claim as Record<string, unknown>)[field] as unknown[]).includes(id)))
+          || !Object.keys(comparison).every(key => ['direction', 'basis', 'summary', 'reason', 'currentEvidenceIds', 'previousEvidenceIds'].includes(key))) {
+          return claim;
+        }
+        const { changeAssessment: _absentComparison, ...retained } = claim;
+        return retained;
+      });
+      return memberAssessmentCandidateV3Schema.safeParse({ ...candidate, claims });
+    };
+    let parsed = parseGenerated(generated.output);
+    let generationReceipt = generated;
+    if (!parsed.success && !generationRetried && this.reviewPolicy === 'model' && tokenBudget) {
+      const fields = [...new Set(parsed.error.issues.map(issue => issue.path.filter(key => typeof key === 'string').join('.')))];
+      const retryTurn = { ...retryTurnBase, prompt: `上轮综合草稿返回的字段未满足格式。只重试一次，严格核对这些字段：${JSON.stringify(fields)}。` +
+        '比较依据不足时写明资料范围，仅对有本轮证据的结论填写 changeAssessment，且 currentEvidenceIds 必须包含实际支持的资料编号。不要为满足格式编造引用。\n\n' + retryTurnBase.prompt };
+      if (requestFitsTokenBudget(tokenBudget, retryTurn)) {
+        generationReceipt = await runCountedTurn('member_assessment', retryTurn, true);
+        parsed = parseGenerated(generationReceipt.output);
+      }
+    }
+    if (!parsed.success && this.reviewPolicy === 'model' && tokenBudget) {
+      parsed = parseGenerated(generationReceipt.output, true);
+      if (!parsed.success && generationReceipt !== generated) {
+        parsed = parseGenerated(generated.output, true);
+        if (parsed.success) generationReceipt = generated;
+      }
+    }
     if (!parsed.success) return reject('assessment_schema_invalid');
     const comparisonRequests = evidencePackage.comparisonRequests ?? [];
     const originalPriorityTopics = [...new Set([...assessmentPriorityTopicKeys(parsed.data),
       ...comparisonRequests.map((item) => item.topicKey)])];
-    reviewAudit = new AssessmentReviewAuditCollector(personId, request.inputSignature, parsed.data, { ...generated, stage: 'p02' });
+    reviewAudit = new AssessmentReviewAuditCollector(personId, request.inputSignature, parsed.data, { ...generationReceipt, stage: 'p02' });
     let initialCandidate = parsed.data;
+    let reviewRecordedBounds = false;
+    if (this.reviewPolicy === 'model') {
+      const modelEvidenceIds = new Set(transport.modelEvidenceIds);
+      const presentation = removeRedundantRationaleReferences(initialCandidate,
+        alias => Object.hasOwn(transport.referenceIds, alias) && modelEvidenceIds.has(alias)
+          ? transport.restoreOutput({ evidenceIds: [alias] }).evidenceIds : [], evidencePackage.evidenceCatalog);
+      const hasBoundaries = recordedResultBoundaries(initialCandidate, evidencePackage).length > 0;
+      if (presentation.changedIds.length || hasBoundaries) {
+        const signature = stableHash({ kind: 'assessment_review_draft_projection_v1', inputSignature: request.inputSignature,
+          draftHash: stableHash(generationReceipt.output) });
+        const fresh = calls > callsBeforeGeneration;
+        const saved = guard && reviewDocumentId && this.store.getAssessmentTurnCheckpoint(guard, reviewDocumentId, signature) === true;
+        // 新草稿冻结展示规范化选择。已有复核的旧草稿沿用原正文和请求签名。
+        if (!guard || fresh || saved) {
+          if (guard && reviewDocumentId && !saved) this.store.saveAssessmentTurnCheckpoint({ guard,
+            documentId: reviewDocumentId, signature, output: true });
+          initialCandidate = presentation.candidate;
+          reviewRecordedBounds = hasBoundaries;
+          reviewAudit.localReasons(presentation.changedIds, ['redundant_rationale_reference_removed']);
+        }
+      }
+    }
     const sourceInstructionRequests = evidencePackage.sourceInstructionRequests ?? [];
     // 医嘱的第一步、时间与依据必须逐字来自原文：由程序按模型标明的医嘱填写，比让模型抄写更可靠。
     // 同一医嘱被多个动作引用时不做处理，交给发布前的覆盖核对暂缓，不把医嘱伪装成普通建议。
@@ -1239,12 +1457,29 @@ export class MemberAssessmentPipeline {
       // 与普通 P03 共享两次预算；仅一次补齐缺失主题，完整请求断点负责恢复时复用回包。
       repairTurns += 1;
       const schema = comparisonAdditionSchema(personId, request.inputSignature, missingComparisons.length);
-      const completed = await runCountedTurn('assessment_repair', {
-        prompt: buildComparisonCompletionPrompt(transport.aliasCandidate({ personId, inputSignature: request.inputSignature,
-          targets: missingComparisons.map((item) => ({ ...item, targetId: comparisonAdditionId(item) })) }), transport.packet),
-        outputSchema: z.toJSONSchema(schema, { target: 'draft-7' }) as Record<string, unknown>, allowWebSearch: false
-      });
-      const addition = schema.safeParse(transport.restoreOutput(completed.output));
+      const completionRequest = { personId, inputSignature: request.inputSignature,
+        targets: missingComparisons.map((item) => ({ ...item, targetId: comparisonAdditionId(item) })) };
+      const outputSchema = z.toJSONSchema(schema, { target: 'draft-7' }) as Record<string, unknown>;
+      const legacyTurn = { prompt: buildComparisonCompletionPrompt(transport.aliasCandidate(completionRequest), transport.packet),
+        outputSchema, allowWebSearch: false };
+      let wire: ReturnType<typeof comparisonCompletionWire> | undefined;
+      const completed = await (async () => {
+        if (this.reviewPolicy !== 'model') return runCountedTurn('assessment_repair', legacyTurn);
+        // 已发过的完整包仍按原签名取回回执，新发送只含各比较主题的真实依赖。
+        try { return await runCountedTurn('assessment_repair', { ...legacyTurn, resumeOnly: true }); }
+        catch (error) {
+          if (!(error instanceof Error) || error.message !== 'CODEX_REVIEW_REPARTITION_REQUIRED') throw error;
+        }
+        const scopedEvidence = comparisonCompletionEvidence(evidencePackage, missingComparisons);
+        wire = comparisonCompletionWire(personId, request.inputSignature, missingComparisons, scopedEvidence);
+        const scoped = createMemberEvidenceTransport(scopedEvidence, true);
+        // targetId 是输出对象的精确属性名，不随证据短编号改变。
+        return runCountedTurn('assessment_repair', {
+          prompt: buildComparisonCompletionPrompt(aliasMemberEvidenceReferences(completionRequest, scoped.referenceIds), scoped.packet, true),
+          outputSchema: z.toJSONSchema(wire.schema, { target: 'draft-7' }), allowWebSearch: false
+        });
+      })();
+      const addition = schema.safeParse(wire ? wire.decode(completed.output) : transport.restoreOutput(completed.output));
       if (!addition.success) return reject('comparison_completion_schema_invalid');
       const validSystemIdSet = new Set(initialCandidate.systems.map((sys) => sys.systemId));
       // 两期证据由请求确定；主题对不上时不猜测绑定，原样交给范围核对拒绝。
@@ -1302,37 +1537,240 @@ export class MemberAssessmentPipeline {
     let heldTargetIds: string[] = [];
     let rebuiltNodeIds: string[] = [];
     let reviewedTargetIds: string[] = [];
+    let unavailableSystemIds: string[] = [];
     let validationMode: MemberAssessmentSnapshotV3['validationMode'] = 'local_only';
     if (this.reviewPolicy === 'model') {
-      candidate = canonicalizeAssessmentKnowledge(normalizeAssessmentStructuralFields(candidate), evidencePackage);
-      const technicalIssues = validateModelReviewedAssessment(candidate, evidencePackage, request);
+      const normalized = canonicalizeAssessmentKnowledge(normalizeAssessmentStructuralFields(candidate), evidencePackage);
+      const knowledge = removeDuplicatePersonalKnowledgeReferences(normalized, evidencePackage);
+      const references = pruneUnboundModelAggregateReferences(pruneUnreferencedInvalidKnowledge(knowledge.candidate, evidencePackage.knowledge));
+      const questions = pruneUnboundModelQuestionReferences(references.candidate);
+      candidate = questions.candidate;
+      reviewAudit.localReasons(knowledge.affectedIds, ['duplicate_personal_reference_removed_from_knowledge']);
+      reviewAudit.localReasons(references.affectedIds, ['unbound_aggregate_reference_removed_before_review']);
+      reviewAudit.localReasons(questions.affectedIds, ['unbound_question_reference_removed_before_review']);
+      let technicalIssues = validateModelReviewedAssessment(candidate, evidencePackage, request);
+      const systemIssues = new Set(['system_scope_mismatch',
+        ...candidate.systems.flatMap(node => [`unknown_claim:${node.id}`, `unknown_action:${node.id}`])]);
+      const badTrendIds = candidate.claims.filter(claim => technicalIssues.includes(`unknown_trend:${claim.id}`)).map(claim => claim.id);
+      const badTrendIssues = new Set(badTrendIds.flatMap(id => [`unknown_trend:${id}`, `unknown_evidence:${id}`, `unknown_comparison_evidence:${id}`]));
+      if (badTrendIds.length && technicalIssues.every(issue => badTrendIssues.has(issue) || systemIssues.has(issue))) {
+        const sentTrendIds = new Set(transport.modelTrendIds.map(id => transport.referenceIds[id] ?? id));
+        const focused = prepareDraftTrendRepair(candidate, badTrendIds, evidencePackage, sentTrendIds);
+        const budget = this.tokenLimits ? requestTokenBudget(this.tokenLimits, 'P03') : undefined;
+        let decisions: ClinicalFocusedReviewV1['results'] = [];
+        if (focused && repairTurns < maxRepairTurns && (!budget || requestFitsTokenBudget(budget, focused.turn))) {
+          repairTurns += 1;
+          try {
+            const receipt = await runCountedTurn('assessment_repair', focused.turn, false, true);
+            decisions = focused.inspect(receipt.output) ?? [];
+            reviewAudit.record(candidate, 'p03_before_review', { ...receipt, stage: 'p03' }, decisions, focused.targetIds);
+          } catch (error) {
+            if (!terminalStructuredFailureCode(error)) throw error;
+          }
+        }
+        const replacements = new Map(decisions.flatMap(({ targetId, replacement }) => replacement?.nodeType === 'claim'
+          ? [[targetId, replacement.value] as const] : []));
+        candidate = { ...candidate, claims: candidate.claims.map(claim => replacements.get(claim.id) ?? claim) };
+        const held = badTrendIds.filter(id => !replacements.has(id));
+        if (held.length) {
+          const isolated = applyFocusedReview(candidate, { schemaVersion: 1, personId, inputSignature: request.inputSignature,
+            results: held.map(targetId => ({ targetId, verdict: 'hold', reason: '现有资料无法支持该比较。', replacement: null })) }, held);
+          candidate = isolated.candidate;
+          heldTargetIds = [...new Set([...heldTargetIds, ...isolated.heldTargetIds])];
+          rebuiltNodeIds = [...new Set([...rebuiltNodeIds, ...isolated.rebuiltNodeIds])];
+          reviewAudit.localReasons(held.filter(id => !decisions.some(decision => decision.targetId === id && decision.verdict === 'hold')),
+            ['unknown_trend']);
+          reviewAudit.localReasons(isolated.rebuiltNodeIds, ['local_dependency_graph_rebuilt']);
+        }
+        technicalIssues = validateModelReviewedAssessment(candidate, evidencePackage, request);
+      }
+      const quarantineReasons = new Map<string, string[]>();
+      for (const action of candidate.actions) {
+        if (action.kind === 'documented_plan' || action.sourceInstructionObservationId) continue;
+        const reasons = ['unknown_evidence', 'unknown_claim'].filter(reason => technicalIssues.includes(`${reason}:${action.id}`));
+        if (reasons.length) quarantineReasons.set(action.id, reasons);
+      }
+      for (const question of candidate.questions) {
+        if (technicalIssues.includes(`unknown_claim:${question.id}`)) quarantineReasons.set(question.id, ['unknown_claim']);
+      }
+      const quarantinableIssues = new Set([...quarantineReasons].flatMap(([id, reasons]) => reasons.map(reason => `${reason}:${id}`)));
+      if (quarantineReasons.size && technicalIssues.every(issue => systemIssues.has(issue) || quarantinableIssues.has(issue))) {
+        const ids = [...quarantineReasons.keys()];
+        const quarantined = applyFocusedReview(candidate, { schemaVersion: 1, personId, inputSignature: request.inputSignature,
+          results: ids.map(targetId => ({ targetId, verdict: 'hold', reason: '此项引用不在本次资料范围内。', replacement: null })) }, ids);
+        // 撤下失效引用的整条行动或问题，实际依赖它们的摘要由现有规则重建，仍由独立 P04 核对。
+        candidate = quarantined.candidate;
+        heldTargetIds = [...new Set([...heldTargetIds, ...quarantined.heldTargetIds])];
+        rebuiltNodeIds = [...new Set([...rebuiltNodeIds, ...quarantined.rebuiltNodeIds])];
+        for (const [id, reasons] of quarantineReasons) reviewAudit.localReasons([id], reasons);
+        reviewAudit.localReasons(rebuiltNodeIds, ['local_dependency_graph_rebuilt']);
+        technicalIssues = validateModelReviewedAssessment(candidate, evidencePackage, request);
+      }
+      const invalidSystemRefs = new Set(candidate.systems.filter(node => technicalIssues.includes(`unknown_claim:${node.id}`)
+        || technicalIssues.includes(`unknown_action:${node.id}`)).map(node => node.id));
+      if (technicalIssues.length && technicalIssues.every(issue => systemIssues.has(issue))) {
+        const completion = prepareAssessmentSystemCompletion(candidate, request, evidencePackage, invalidSystemRefs);
+        const budget = this.tokenLimits ? requestTokenBudget(this.tokenLimits, 'P03') : undefined;
+        if (completion && completion.turn === null) {
+          candidate = completion.base;
+          reviewAudit.localReasons(completion.localIds, ['missing_system_without_personal_evidence']);
+          technicalIssues = validateModelReviewedAssessment(candidate, evidencePackage, request);
+        } else if (completion && repairTurns < maxRepairTurns && (!budget || requestFitsTokenBudget(budget, completion.turn))) {
+          repairTurns += 1;
+          const response = await runCountedTurn('assessment_repair', completion.turn);
+          let supplemented = completion.append(response.output);
+          let findingRepair: { claimIds: string[]; response: Awaited<ReturnType<typeof runCountedTurn>> } | undefined;
+          if (!supplemented && repairTurns < maxRepairTurns) {
+            const recovery = completion.prepareFindingRecovery(response.output);
+            if (recovery && (!budget || requestFitsTokenBudget(budget, recovery.turn))) {
+              repairTurns += 1;
+              const repaired = await runCountedTurn('assessment_repair', recovery.turn, false, true);
+              supplemented = recovery.append(repaired.output);
+              findingRepair = { claimIds: recovery.claimIds, response: repaired };
+              if (!supplemented) return reject('assessment_schema_invalid');
+            }
+          }
+          if (!supplemented) return reject(technicalIssues[0]!);
+          technicalIssues = validateModelReviewedAssessment(supplemented, evidencePackage, request);
+          if (technicalIssues.length) return reject(technicalIssues[0]!);
+          const previousClaimIds = new Set(candidate.claims.map(claim => claim.id));
+          const receipt = { ...response, stage: 'p03' as const };
+          reviewAudit.registerGenerated(supplemented, [...completion.generatedIds,
+            ...supplemented.claims.filter(claim => !previousClaimIds.has(claim.id) && !findingRepair?.claimIds.includes(claim.id))
+              .map(claim => claim.id)], receipt);
+          if (findingRepair) reviewAudit.registerGenerated(supplemented, findingRepair.claimIds,
+            { ...findingRepair.response, stage: 'p03' });
+          reviewAudit.record(candidate, 'p03_before_review', receipt, supplemented.systems
+            .filter(node => invalidSystemRefs.has(node.id)).map(node => ({ targetId: node.id, verdict: 'replace',
+              reason: '根据该系统可核对的引用重新填写。', replacement: { nodeType: 'system', value: node } })));
+          reviewAudit.localReasons(completion.localIds, ['missing_system_without_personal_evidence']);
+          candidate = supplemented;
+        }
+      }
       if (technicalIssues.length) return reject(technicalIssues[0]!);
       const targets = [candidate.overview.id, ...candidate.systems.map(node => node.id),
         ...candidate.claims.map(node => node.id), ...candidate.actions.map(node => node.id),
         ...candidate.questions.map(node => node.id), ...candidate.knowledgeSources.map(node => node.id)];
+      const recordedBounds = reviewRecordedBounds ? recordedResultBoundaries(candidate, evidencePackage) : [];
       this.onStage?.('review_derived');
       const original = candidate;
       activeModelReviewCandidate = candidate;
-      const reviewed = await runCompleteReview({ request: { personId, inputSignature: request.inputSignature,
+      let reviewed = await runCompleteReview({ request: { personId, inputSignature: request.inputSignature,
         targets, reviewPolicy: 'model_semantics_v1', finalDependencyGraph: true,
         knowledgeOnlyTargetIds: candidate.knowledgeSources.map(node => node.id),
-        reasons: ['complete_model_review', 'source_instruction_coverage', 'unresolved_source_scope'] },
+        ...(recordedBounds.length ? { recordedResultBounds: { targets: recordedBounds,
+          requirement: '比较符是报告实际读取结果的界限。列出的原资料没有提供判断标准或合格标记。核对列出的结论及受影响摘要和行动字段；保留原比较符、单位、日期和出处，使用 replace 将缺依据的合格或达标判断收窄到实际报告结果及必要的解释边界。没有可靠事实支持时 hold。' } } : {}),
+        reasons: ['complete_model_review', 'source_instruction_coverage', 'unresolved_source_scope',
+          ...(knowledge.affectedIds.length ? [`verify_claim_without_duplicate_knowledge_reference:${knowledge.affectedIds.join(',')}`] : []),
+          ...(references.affectedIds.length ? [`verify_summary_against_remaining_claim_and_action_references:${references.affectedIds.join(',')}`] : []),
+          ...(questions.affectedIds.length ? [`verify_question_against_remaining_claim_references:${questions.affectedIds.join(',')}`] : [])] },
         sourceContext: focusedReviewSourceContext(candidate, targets, evidencePackage, request.analysisReferenceDate, retrievedKnowledge),
         targetNodes: targets.map(id => ({ id, node: targetNode(candidate, id) }))
       }).catch((error: unknown) => { throw error instanceof FocusedReviewCoverageRecoveryError ? error.cause : error; });
       if (!reviewed.ok) return reject(reviewed.reason);
       for (const receipt of reviewed.receipts) reviewAudit.record(original, 'p04',
         { ...receipt.response, stage: 'p04' }, receipt.results, receipt.requestedTargetIds);
-      const applied = applyModelAssessmentReview(original, reviewed.review, targets);
+      const dependencyEdits = new Map(reviewed.receipts.filter(receipt => receipt.recheckedHeldPremiseIds?.length)
+        .flatMap(receipt => receipt.results.filter(result => result.verdict === 'replace' && result.replacement)
+          .map(result => [result.targetId, { hash: stableHash(result.replacement), held: new Set(receipt.recheckedHeldPremiseIds) }] as const)));
+      const recheckedDependencies = (review: ClinicalFocusedReviewV1) => new Map(review.results.flatMap(result => {
+        const edit = dependencyEdits.get(result.targetId);
+        return edit && result.replacement && edit.hash === stableHash(result.replacement) ? [[result.targetId, edit.held] as const] : [];
+      }));
+      let applied = applyModelAssessmentReview(original, reviewed.review, targets, recheckedDependencies(reviewed.review));
+      const recovery = applied ? null : prepareModelAssessmentReviewRecovery(original, reviewed.review, targets, recheckedDependencies(reviewed.review));
+      if (recovery) {
+        const focused = await runCompleteReview({
+          request: { personId, inputSignature: request.inputSignature, targets: recovery.targetIds,
+            reviewPolicy: 'model_semantics_v1', finalDependencyGraph: true,
+            heldReviewRecovery: { previousHolds: recovery.previousHolds,
+              instruction: '只复核本组受影响的目标。只读前提是本轮已通过的最终结论与行动。原句证据不足或违背临床边界的叶子节点请直接维持 hold（绝不能把未获支持的原句判 pass），应用会自动安全剪除被 hold 的叶子；总述或系统摘要请通过 replace 移除对已 hold 节点的引用及相关表述，收窄到实际提供、可支持的主张和行动，并列全真正使用的依赖。若总述或系统摘要自身仍无法成立则明确 hold。' }
+          },
+          sourceContext: focusedReviewSourceContext(recovery.sourceCandidate, recovery.targetIds,
+            evidencePackage, request.analysisReferenceDate, retrievedKnowledge),
+          targetNodes: recovery.targetIds.map(id => ({ id, node: targetNode(original, id) }))
+        }).catch((error: unknown) => { throw error instanceof FocusedReviewCoverageRecoveryError ? error.cause : error; });
+        const exhausted = !focused.ok && recovery.targetIds.length === 1 ? focused.exhaustedDependencyRepair : undefined;
+        if (!focused.ok && !exhausted) return reject(focused.reason);
+        for (const receipt of focused.ok ? focused.receipts : [exhausted!]) reviewAudit.record(original, 'p04',
+          { ...receipt.response, stage: 'p04' }, receipt.results, receipt.requestedTargetIds);
+        if (exhausted) reviewAudit.localReasons(exhausted.requestedTargetIds, ['focused_review_dependency_outside_input']);
+        const recovered = applyModelAssessmentReviewRecovery(
+          original,
+          reviewed.review,
+          focused.ok ? recovery.targetIds : [],
+          focused.ok ? focused.review : null,
+          targets,
+          recovery.permanentlyPrunedIds,
+          recheckedDependencies(reviewed.review),
+          exhausted?.requestedTargetIds
+        );
+        if (!recovered && !focused.ok) return reject(focused.reason);
+        if (recovered) {
+          reviewed = { ...reviewed, review: recovered.effectiveReview };
+          applied = { candidate: recovered.candidate, heldTargetIds: recovered.heldTargetIds };
+          unavailableSystemIds = recovered.unavailableSystemIds;
+          rebuiltNodeIds = [...new Set([...rebuiltNodeIds, ...unavailableSystemIds])];
+          reviewAudit.localReasons(unavailableSystemIds, ['no_confirmed_system_interpretation']);
+        }
+      }
       if (!applied) return reject('model_review_result_incomplete');
+      const normalizedReviewCandidate = (value: MemberAssessmentCandidateV3) =>
+        canonicalizeAssessmentKnowledge(normalizeAssessmentStructuralFields(value), evidencePackage);
+      let normalizedApplied = normalizedReviewCandidate(applied.candidate);
+      const pendingFields = unresolvedRecordedResultFields(normalizedApplied, recordedBounds);
+      if (pendingFields.length && !recovery) {
+        const before = normalizedApplied;
+        const pendingIds = [...new Set(pendingFields.map(item => item.targetId))];
+        activeModelReviewCandidate = before;
+        // 先查收曾按原复核契约发送的断点。仅对尚未发送的步骤使用定点字段契约。
+        let supplement = await runCompleteReview({
+          request: { personId, inputSignature: request.inputSignature, targets: pendingIds,
+            reviewPolicy: 'model_semantics_v1', finalDependencyGraph: true,
+            recordedResultBoundsRecovery: { fields: pendingFields,
+              facts: recordedBounds.map(({ affected: _affected, ...bound }) => bound),
+              instruction: '仅为 fields 列出的字段写 replace。比较符、单位和原文是实测结果的边界。删除原报告未提供的合格、达标或分级断言。嵌套字段按 Schema 返回完整父对象，各兄弟字段、结构化引用和依赖逐字保留。未解决前不得 pass。若原事实仍不能支持，明确 hold。' } },
+          sourceContext: focusedReviewSourceContext(before, pendingIds, evidencePackage, request.analysisReferenceDate, retrievedKnowledge),
+          targetNodes: pendingIds.map(id => ({ id, node: targetNode(before, id) }))
+        }, true).catch((error: unknown) => { throw error instanceof FocusedReviewCoverageRecoveryError ? error.cause : error; });
+        if (!supplement.ok && supplement.reason === 'focused_review_checkpoint_missing') {
+          const fields = prepareRecordedResultFieldReview(before, pendingFields, recordedBounds, evidencePackage);
+          if (!fields) return reject('focused_review_schema_invalid');
+          if (this.tokenLimits && !requestFitsTokenBudget(requestTokenBudget(this.tokenLimits, 'P04'), fields.turn)) {
+            return reject('focused_review_capacity_incomplete');
+          }
+          let response;
+          try { response = await runCountedTurn('focused_review', fields.turn, false, true); }
+          catch (error) {
+            if (terminalStructuredFailureCode(error)) return reject('focused_review_schema_invalid');
+            throw error;
+          }
+          const review = fields.restore(response.output);
+          if (!review) return reject('focused_review_schema_invalid');
+          supplement = { ok: true, review, receipts: [{ response, results: review.results, requestedTargetIds: fields.targets }] };
+        }
+        if (!supplement.ok) return reject(supplement.reason);
+        if (!recordedResultEditsStayInScope(before, pendingFields, supplement.review)) {
+          return reject(`criteria_not_proven:${pendingIds[0]}`);
+        }
+        for (const receipt of supplement.receipts) reviewAudit.record(before, 'p04',
+          { ...receipt.response, stage: 'p04' }, receipt.results, receipt.requestedTargetIds);
+        const changes = new Map(supplement.review.results.map(decision => [decision.targetId, decision]));
+        const combined = { ...reviewed.review, results: reviewed.review.results.map(decision => {
+          const next = changes.get(decision.targetId);
+          return next && next.verdict !== 'pass' ? next : decision;
+        }) };
+        applied = applyModelAssessmentReview(original, combined, targets, recheckedDependencies(combined));
+        if (!applied) return reject('model_review_result_incomplete');
+        reviewed = { ...reviewed, review: combined };
+        normalizedApplied = normalizedReviewCandidate(applied.candidate);
+      }
+      const [remainingBoundary] = unresolvedRecordedResultFields(normalizedApplied, recordedBounds);
+      if (remainingBoundary) return reject(`criteria_not_proven:${remainingBoundary.targetId}`);
       const heldInstructionObsIds = new Set(
         original.actions
           .filter((act) => applied.heldTargetIds.includes(act.id) && Boolean(act.sourceInstructionObservationId))
           .map((act) => act.sourceInstructionObservationId!)
-      );
-      const normalizedApplied = canonicalizeAssessmentKnowledge(
-        normalizeAssessmentStructuralFields(applied.candidate),
-        evidencePackage
       );
       const finalIssues = validateModelReviewedAssessment(
         normalizedApplied,
@@ -1342,8 +1780,11 @@ export class MemberAssessmentPipeline {
       );
       if (finalIssues.length) return reject(finalIssues[0]!);
       candidate = normalizedApplied;
-      heldTargetIds = applied.heldTargetIds;
-      reviewedTargetIds = targets.filter(id => !original.knowledgeSources.some(source => source.id === id));
+      heldTargetIds = [...new Set([...heldTargetIds, ...applied.heldTargetIds])];
+      reviewAudit.localReasons(heldTargetIds.filter(id => reviewed.review.results.find(result => result.targetId === id)?.verdict !== 'hold'),
+        ['model_review_dependency_or_safety_hold']);
+      reviewedTargetIds = targets.filter(id => !unavailableSystemIds.includes(id)
+        && !original.knowledgeSources.some(source => source.id === id));
       validationMode = 'local_and_focused_review';
       for (const id of reviewedTargetIds) {
         const hash = assessmentReviewNodeHash(candidate, id);
@@ -1987,7 +2428,8 @@ export class MemberAssessmentPipeline {
       }
     }
     // 最终主张/行动已稳定，再给退化摘要一次有界撰写和独立复核；不重新生成叶子或循环补救。
-    const aggregateRecovery = prepareFinalAggregateRecovery(candidate, parsed.data, rebuiltNodeIds);
+    const aggregateRecovery = prepareFinalAggregateRecovery(candidate, parsed.data,
+      rebuiltNodeIds.filter(id => !unavailableSystemIds.includes(id)));
     if (aggregateRecovery.targetIds.length > 0) {
       const ids = aggregateRecovery.targetIds;
       try {
@@ -2064,6 +2506,17 @@ export class MemberAssessmentPipeline {
       }
     }
     }
+    if (this.reviewPolicy === 'model') {
+      const supported = projectAssessmentSourceSupport(candidate, evidencePackage.evidenceCatalog);
+      candidate = supported.candidate;
+      const affected = new Set([...supported.heldTargetIds, ...supported.rebuiltNodeIds]);
+      heldTargetIds = [...new Set([...heldTargetIds, ...supported.heldTargetIds])];
+      rebuiltNodeIds = [...new Set([...rebuiltNodeIds, ...supported.rebuiltNodeIds])];
+      unavailableSystemIds = [...new Set([...unavailableSystemIds, ...candidate.systems
+        .filter(system => affected.has(system.id) && !system.claimIds.length && !system.actionIds.length).map(system => system.id)])];
+      reviewedTargetIds = reviewedTargetIds.filter(id => !affected.has(id));
+      reviewAudit.localReasons([...affected], ['unproven_personal_source_dependency']);
+    }
     const publishCandidate = pruneUnusedCatalogKnowledge(canonicalizeAssessmentKnowledge(candidate, evidencePackage));
     const reviewAuditRecords = reviewAudit.finalize({ heldTargetIds, rebuiltNodeIds,
       evidenceCatalog: evidencePackage.evidenceCatalog });
@@ -2079,16 +2532,20 @@ export class MemberAssessmentPipeline {
       reviewScopeSignature: built.reviewScopeSignature,
       promptVersion: MEMBER_ASSESSMENT_PROMPT_VERSION, rulesVersion: MEMBER_ASSESSMENT_RULES_VERSION,
       modelId: this.modelId, reasoningEffort: this.reasoningEffort, validationMode,
+      generationContext: { analysisReferenceDate: request.analysisReferenceDate,
+        webSearchAllowed: request.webSearchAllowed, jobId: this.executionGuard?.jobId ?? null },
       reviewedTargetIds, heldTargetIds,
       ...(comparisonRequests.length ? { comparisonRequests } : {}),
-      comparisonCoverage: assessmentComparisonCoverage(publishCandidate, originalPriorityTopics),
+      comparisonCoverage: assessmentComparisonCoverage(publishCandidate, originalPriorityTopics,
+        new Set(missingComparisonRequests(publishCandidate, comparisonRequests, evidencePackage.evidenceCatalog)
+          .map(comparison => comparison.topicKey))),
       sourceInstructionCoverage, reviewAuditRecords,
       ...(rebuiltNodeIds.length ? { presentation: {
         version: ASSESSMENT_PRESENTATION_VERSION, rebuiltNodeIds
       } } : {}),
       // 未归类状态保留在输入 unresolvedScope 和档案统计中；不能在校验后追加成医学局限。
       // 模型给出的真实医疗范围限制仍完整留在 overview/systems 的 limitations。
-      limitations: [],
+      limitations: unavailableSystemIds.length ? [UNAVAILABLE_SYSTEM_ASSESSMENT_NOTICE] : [],
       evidenceCatalog: evidencePackage.evidenceCatalog,
       processingPlan: { strategy: 'full', trigger: 'none', partitionCount: 0, partitionHeldTargetCount: 0 },
       knowledgeVerifications: buildAssessmentKnowledgeVerifications(publishCandidate, evidencePackage, retrievedKnowledge)

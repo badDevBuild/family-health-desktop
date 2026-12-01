@@ -1,9 +1,16 @@
-import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { extname, join } from 'node:path';
+import type { ProxyEnvOverrides } from '@codex';
 import { resolveAntigravityCliModel, type AiPreferences } from '@contracts';
+import {
+  hasLocalCliAuthTrace,
+  probeCliSubscriptionStatus,
+  resolveCliExecutable,
+  spawnCrossPlatformCli,
+  type CliDiscoveryOptions
+} from './ai-providers/cli-subscription-adapter.js';
 import { HEALTH_MODEL_TURN_TIMEOUT_MS } from './ai-runtime-policy.js';
 import {
   compactReviewMaterial,
@@ -106,6 +113,7 @@ export interface AntigravityCliTurnInput {
   allowWebSearch?: boolean;
   timeoutMs?: number;
   signal?: AbortSignal;
+  proxyEnv?: ProxyEnvOverrides;
 }
 
 export interface AntigravityCliTurnResult {
@@ -132,13 +140,39 @@ interface AntigravityCliEnvelope {
   } | null;
 }
 
-export function resolveAntigravityExecutable(explicitPath?: string | null): string | null {
+export function resolveAntigravityExecutable(
+  explicitPath?: string | null,
+  discoveryOptions?: CliDiscoveryOptions
+): string | null {
   if (explicitPath !== undefined) {
-    return explicitPath && existsSync(explicitPath) ? explicitPath : null;
+    return explicitPath && (discoveryOptions?.fileExists ?? existsSync)(explicitPath) ? explicitPath : null;
   }
-  const envPath = process.env.FAMILY_HEALTH_AGY_EXECUTABLE;
-  if (envPath && existsSync(envPath)) return envPath;
-  return existsSync(DEFAULT_ANTIGRAVITY_EXECUTABLE) ? DEFAULT_ANTIGRAVITY_EXECUTABLE : null;
+  const detected = resolveCliExecutable('antigravity', discoveryOptions);
+  if (detected) return detected;
+  return (discoveryOptions?.fileExists ?? existsSync)(DEFAULT_ANTIGRAVITY_EXECUTABLE)
+    ? DEFAULT_ANTIGRAVITY_EXECUTABLE
+    : null;
+}
+
+export function hasAntigravityLocalAuth(options: { homeDir?: string; env?: NodeJS.ProcessEnv } = {}): boolean {
+  return hasLocalCliAuthTrace('antigravity', options);
+}
+
+export async function probeAntigravityCliAuth(
+  executable: string,
+  options: {
+    homeDir?: string;
+    env?: NodeJS.ProcessEnv;
+    workingDirectory?: string;
+    proxyEnv?: ProxyEnvOverrides;
+    runCommandProbe?: boolean;
+  } = {}
+): Promise<boolean> {
+  const status = await probeCliSubscriptionStatus('antigravity', {
+    explicitExecutable: executable,
+    ...options
+  });
+  return status.authenticated;
 }
 
 const MAX_INLINE_PROMPT_UTF8_BYTES = 165_000;
@@ -421,20 +455,37 @@ function parseAntigravityEnvelope(stdout: string): AntigravityCliEnvelope | null
 }
 
 const ANTIGRAVITY_ENV_ALLOWLIST = [
-  'HOME', 'PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'USER', 'LOGNAME', 'SHELL', 'TERM',
+  'HOME', 'PATH', 'Path', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'USER', 'LOGNAME', 'SHELL', 'TERM',
+  'SystemRoot', 'SYSTEMROOT', 'WINDIR', 'windir', 'COMSPEC', 'ComSpec',
+  'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'HOMEDRIVE', 'HOMEPATH',
+  'PATHEXT', 'ProgramData', 'ProgramFiles', 'ProgramFiles(x86)',
   'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS',
   'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
   'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
   'AGY_ACCOUNT'
 ] as const;
 
-export function buildAntigravitySafeEnv(sourceEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+export function buildAntigravitySafeEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+  proxyEnv?: ProxyEnvOverrides
+): NodeJS.ProcessEnv {
   const safe: NodeJS.ProcessEnv = { NO_COLOR: '1' };
   for (const key of ANTIGRAVITY_ENV_ALLOWLIST) {
     const value = sourceEnv[key];
     if (typeof value === 'string' && value.length > 0) {
       safe[key] = value;
     }
+  }
+  if (!safe.HOME) {
+    safe.HOME = sourceEnv.USERPROFILE || homedir();
+  }
+  if (proxyEnv) {
+    if (proxyEnv.HTTPS_PROXY) safe.HTTPS_PROXY = proxyEnv.HTTPS_PROXY;
+    if (proxyEnv.HTTP_PROXY) safe.HTTP_PROXY = proxyEnv.HTTP_PROXY;
+    if (proxyEnv.ALL_PROXY) safe.ALL_PROXY = proxyEnv.ALL_PROXY;
+    if (proxyEnv.NO_PROXY) safe.NO_PROXY = proxyEnv.NO_PROXY;
+    if (proxyEnv.SSL_CERT_FILE) safe.SSL_CERT_FILE = proxyEnv.SSL_CERT_FILE;
+    if (proxyEnv.NODE_EXTRA_CA_CERTS) safe.NODE_EXTRA_CA_CERTS = proxyEnv.NODE_EXTRA_CA_CERTS;
   }
   return safe;
 }
@@ -700,10 +751,11 @@ async function runSingleAntigravityCliTurn(input: AntigravityCliTurnInput): Prom
       return;
     }
 
-    const child = spawn(input.executable, args, {
+    const child = spawnCrossPlatformCli({
+      executable: input.executable,
+      args,
       cwd: turnTempDir,
-      env: buildAntigravitySafeEnv(),
-      stdio: ['pipe', 'pipe', 'pipe']
+      env: buildAntigravitySafeEnv(process.env, input.proxyEnv)
     });
 
     const stdinPayload = `${JSON.stringify({

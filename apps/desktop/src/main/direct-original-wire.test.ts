@@ -4,15 +4,52 @@ import { directOriginalReadingResultSchema, directOriginalReadingRepairSchema,
   type DirectOriginalReadingResult, type DirectOriginalReadingRepair, type ObservationCandidate,
   type ReportMetadataCandidate } from '@contracts';
 import { stableHash } from '@core';
-import { decodeDirectOriginalReading, decodeDirectOriginalRepair, encodeDirectOriginalReading,
+import { decodeDirectOriginalReading, decodeDirectOriginalRepair, decodePartialFixedPdfBandReview, encodeDirectOriginalReading,
   encodeDirectOriginalRepair, directOriginalReadingWireSchema, directOriginalRepairWireSchema,
   DIRECT_ORIGINAL_WIRE_KEY_MAP, DIRECT_ORIGINAL_WIRE_PROMPT_GUIDE, DIRECT_ORIGINAL_WIRE_VERSION,
-  directOriginalStructureFailureReason, type DirectOriginalWireEnvelope } from './direct-original-wire.js';
+  bindDirectOriginalApiRequest, directOriginalFixedReviewWire, DIRECT_ORIGINAL_FIXED_REVIEW_GUIDE, DIRECT_ORIGINAL_SCOPED_P01_FORMAT_RECOVERY,
+  compactFixedReviewItemSchemas, directOriginalStructureFailureReason, type DirectOriginalWireEnvelope } from './direct-original-wire.js';
 import { restoreCodexOptionalFields, toCodexOutputSchema } from './structured-output-schema.js';
+import { prepareDirectApiRequest } from './ai-providers/structured-review-request.js';
+import { buildDirectOriginalRepairPrompt } from './prompts/direct-original.js';
 
 type JsonObject = Record<string, unknown>;
 const pageKey = (index: number) => `synthetic-page-${index + 1}`;
 const ref = (sourceSpanId: string, quote: string | null = null) => ({ sourceSpanId, quote });
+
+describe('固定原页复核的共用数组项', () => {
+  it('只少发送重复定义，展开后逐字等于原授权 schema', () => {
+    const page = pageKey(0);
+    const schema = directOriginalFixedReviewWire({ documentId: 'synthetic-doc', originalReadingHash: 'a'.repeat(64),
+      targets: [{ targetId: 'subject', nodeType: 'subject' }, { targetId: 'metadata', nodeType: 'metadata' },
+        { targetId: page, nodeType: 'page' }, { targetId: 'e_a', nodeType: 'excerpt' }, { targetId: 'c_a', nodeType: 'candidate' }],
+      allowedPageSourceSpanIds: [page] });
+    const compact = compactFixedReviewItemSchemas(schema);
+    expect(JSON.stringify(compact).length).toBeLessThan(JSON.stringify(schema).length);
+    const wire = (make: JsonObject) => prepareDirectApiRequest('openai_compatible',
+      { prompt: '# DIRECT_ORIGINAL_P03\n' + DIRECT_ORIGINAL_FIXED_REVIEW_GUIDE, outputSchema: make });
+    const ordinary = wire(schema);
+    const proposed = wire(compact);
+    expect(proposed.prompt).toBe(ordinary.prompt);
+    const definitions = proposed.outputSchema.definitions as JsonObject;
+    const shared = Object.keys(definitions).filter(id => /^directOriginalReviewItem\d+$/u.test(id));
+    expect(shared.length).toBeGreaterThan(0);
+    const expand = (value: unknown): unknown => {
+      if (Array.isArray(value)) return value.map(expand);
+      if (!value || typeof value !== 'object') return value;
+      const node = value as JsonObject;
+      const id = typeof node.$ref === 'string' ? node.$ref.split('/').at(-1) : undefined;
+      if (id && shared.includes(id)) return expand(definitions[id]);
+      return Object.fromEntries(Object.entries(node).map(([key, child]) => [key, expand(child)]));
+    };
+    const compactRoot = { ...proposed.outputSchema, definitions: Object.fromEntries(Object.entries(definitions)
+      .filter(([id]) => !shared.includes(id))) };
+    expect(JSON.stringify(expand(compactRoot))).toBe(JSON.stringify(ordinary.outputSchema));
+    const malformed = { wireVersion: DIRECT_ORIGINAL_WIRE_VERSION, contract: 'repair',
+      payload: { sv: 1, byTarget: { unauthorized: null } } };
+    expect(proposed.restore(malformed)).toEqual(ordinary.restore(malformed));
+  });
+});
 
 function metadata(): ReportMetadataCandidate {
   const field = (value: string) => ({ value, evidence: [ref('e_meta', '合成标题与来源编号')] });
@@ -127,6 +164,437 @@ function assertAllWireObjectsRequired(schema: JsonObject) {
 }
 
 describe('direct original lossless wire codec', () => {
+  it('直连 P01 由应用绑定文档 ID，保留完整结果和独立页清单', () => {
+    const original = reading(1, 1);
+    original.pageReadings[0]!.resultInventory = [{ sourceSpanId: 'e_0', candidateKeys: ['c_0'] }];
+    const { documentId, extraction, ...payload } = original;
+    const { documentId: _nested, ...facts } = extraction;
+    const direct = bindDirectOriginalApiRequest(DIRECT_ORIGINAL_WIRE_PROMPT_GUIDE, directOriginalReadingWireSchema, documentId);
+    expect(direct.outputSchema.properties).not.toHaveProperty('documentId');
+    expect(Object.keys(direct.outputSchema.properties as JsonObject))
+      .toEqual(['schemaVersion', 'extraction', 'sourceExcerpts', 'pageReadings']);
+    expect(direct.prompt).toContain('candidateKeys 只能引用已输出的候选');
+    expect(direct.prompt).toContain('分别盘点独立的“所见”和“提示／印象／结论”');
+    expect(direct.prompt).toContain('存在未读全的结果段时，页面 status 为 partial');
+    const reply = { ...payload, extraction: facts };
+    expect(decodeDirectOriginalReading(direct.restore(reply))).toStrictEqual(directOriginalReadingResultSchema.parse(original));
+    const { campus: _campus, ...remaining } = facts.reportMetadata!;
+    const padding = { ...reply, extraction: { ...facts,
+      reportMetadata: { ...remaining, campus: { value: null, evidence: [] as ReturnType<typeof ref>[] } } } };
+    expect(decodeDirectOriginalReading(direct.restore(padding)).extraction).toMatchObject({
+      candidates: original.extraction.candidates, reportMetadata: { ...remaining, campus: null }
+    });
+    padding.extraction.reportMetadata.campus.evidence.push(ref('e_meta'));
+    expect(() => decodeDirectOriginalReading(direct.restore(padding))).toThrow();
+    const [firstExcerpt, ...otherExcerpts] = reply.sourceExcerpts;
+    const echoed = { ...reply, sourceExcerpts: [{ ...firstExcerpt!, clarity: 'clear' }, ...otherExcerpts],
+      pageReadings: [{ ...reply.pageReadings[0]!, resultInventory: [{
+        sourceSpanId: 'e_0', candidateKeys: ['c_0'],
+        classification: { disposition: 'results', duplicateSourceSpanId: null, evidence: [ref('e_0', '否定')] }
+      }] }] };
+    expect(decodeDirectOriginalReading(direct.restore(echoed)).pageReadings[0]!.resultInventory)
+      .toEqual([{ sourceSpanId: 'e_0', candidateKeys: ['c_0'] }]);
+    echoed.pageReadings[0]!.resultInventory[0]!.classification.evidence = [ref('e_meta', '合成标题')];
+    expect(() => decodeDirectOriginalReading(direct.restore(echoed))).toThrow();
+    expect(() => decodeDirectOriginalReading(direct.restore({ ...reply, documentId: 'different-document' }))).toThrow();
+  });
+
+  it('直连初读恢复空槽位并保留登记流水号的原文，不把它当作检查结果', () => {
+    const original = reading(1, 1);
+    const page = original.pageReadings[0]!;
+    const [first] = original.extraction.candidates;
+    const reportId = { ...first!, localKey: 'c_reg', originalName: '登记流水号', standardNameCandidate: null,
+      value: { kind: 'text', rawText: '10001234' }, unitRaw: null, referenceRangeRaw: null, reportedAbnormalFlag: null,
+      specimen: null, bodySite: null, method: null, clinicalDate: null, evidence: [ref('e_reg')],
+      sourceBinding: { headingEvidence: [ref('e_reg')], findingEvidence: [], structuredSlot: null } };
+    const withId = { ...original, pageReadings: [{ ...page, resultInventory: [
+      ...(page.resultInventory ?? []), { sourceSpanId: 'e_reg_date', candidateKeys: ['c_reg'] }] }],
+    sourceExcerpts: [...original.sourceExcerpts,
+      { localKey: 'e_reg', pageSourceSpanId: page.sourceSpanId, clarity: 'clear', role: 'identity', quote: '登记流水号：10001234' },
+      { localKey: 'e_reg_date', pageSourceSpanId: page.sourceSpanId, clarity: 'clear', role: 'date', quote: '日期：2026-01-02' }],
+    extraction: { ...original.extraction, candidates: [
+      { ...first!, sourceBinding: { ...first!.sourceBinding, structuredSlot: null } }, reportId] } };
+    const direct = bindDirectOriginalApiRequest('', directOriginalReadingWireSchema, original.documentId);
+    const checked = decodeDirectOriginalReading(direct.restore(withId));
+    expect(checked.extraction.candidates).toHaveLength(1);
+    expect(checked.extraction.candidates[0]?.sourceBinding?.structuredSlot).toBeUndefined();
+    expect(checked.pageReadings[0]?.resultInventory).toEqual(page.resultInventory ?? []);
+    expect(checked.sourceExcerpts.find(excerpt => excerpt.localKey === 'e_reg')?.role).toBe('identity');
+    withId.sourceExcerpts.at(-1)!.role = 'finding';
+    expect(() => decodeDirectOriginalReading(direct.restore(withId))).toThrow();
+  });
+
+  it('直连初读把缺少引用的报告级检查名称留给原页复核，保留已引用的名称和实际候选', () => {
+    const original = reading(1, 1);
+    const examItems = [{ value: '合成未引检查', evidence: [] }, { value: '合成已引检查', evidence: [ref('e_meta')] }];
+    const reportMetadata = { ...original.extraction.reportMetadata, examItems };
+    const input = { ...original, extraction: { ...original.extraction, reportMetadata } };
+    const direct = bindDirectOriginalApiRequest('', directOriginalReadingWireSchema, original.documentId);
+    const checked = decodeDirectOriginalReading(direct.restore(input));
+    expect(checked.extraction.reportMetadata?.examItems).toEqual([examItems[1]]);
+    expect(checked.extraction.candidates).toEqual(original.extraction.candidates);
+    expect(input.extraction.reportMetadata.examItems).toHaveLength(2);
+  });
+
+  it('仅在单页容量恢复时省去初读的清单输出，原结果和页面身份完整保留', () => {
+    const original = reading(1, 1);
+    const { documentId, extraction, ...rest } = original;
+    const { documentId: _nested, ...facts } = extraction;
+    const direct = bindDirectOriginalApiRequest(`# DIRECT_ORIGINAL_P01\n${DIRECT_ORIGINAL_SCOPED_P01_FORMAT_RECOVERY}\n`,
+      directOriginalReadingWireSchema, documentId);
+    expect(direct.outputSchema.properties).not.toHaveProperty('pageReadings.items.properties.resultInventory');
+    expect(direct.outputSchema.properties).toHaveProperty('pageReadings.items.properties.sourceSpanId');
+    expect(direct.outputSchema.properties).toHaveProperty('extraction.properties.candidates');
+    expect(decodeDirectOriginalReading(direct.restore({ ...rest, extraction: facts })))
+      .toStrictEqual(directOriginalReadingResultSchema.parse(original));
+  });
+
+  it('直连初读仅移除不带日期、证据或索引的空时间占位', () => {
+    const original = reading(1, 1);
+    const { extraction } = original;
+    const candidate = { ...extraction.candidates[0]!, clinicalDate: null };
+    const time = { value: '', precision: 'day', role: 'report_issued', evidence: [] };
+    const reportMetadata = { ...extraction.reportMetadata!, times: [time] };
+    const input = { ...original, extraction: { ...extraction, candidates: [candidate], reportMetadata } };
+    const direct = bindDirectOriginalApiRequest('', directOriginalReadingWireSchema, original.documentId);
+    expect(decodeDirectOriginalReading(direct.restore(input)).extraction)
+      .toMatchObject({ candidates: [candidate], reportMetadata: { ...reportMetadata, times: [] } });
+    expect(input.extraction.reportMetadata.times).toEqual([time]);
+    for (const metadata of [
+      { ...reportMetadata, times: [{ ...time, evidence: [ref('e_date')] }] },
+      { ...reportMetadata, times: [{ ...time, value: '2026-02-04' }] },
+      { ...reportMetadata, primaryClinicalTimeIndex: 0 }
+    ]) {
+      expect(() => decodeDirectOriginalReading(direct.restore({ ...input,
+        extraction: { ...input.extraction, reportMetadata: metadata }
+      }))).toThrow();
+    }
+    expect(() => decodeDirectOriginalReading(direct.restore({ ...input,
+      extraction: { ...input.extraction, candidates: [{ ...candidate, clinicalDate: '2026-02-03' }] }
+    }))).toThrow();
+  });
+
+  it('直连初读把纯叙述枚举还原为文本，保留原句并拒绝带未授权字段的结果', () => {
+    const original = reading(1, 1);
+    const candidate = original.extraction.candidates[0]!;
+    const value = { kind: 'narrative', rawText: '合成原句。' };
+    const input = { ...original, extraction: { ...original.extraction, candidates: [{ ...candidate, value }] } };
+    const direct = bindDirectOriginalApiRequest('', directOriginalReadingWireSchema, original.documentId);
+    expect(decodeDirectOriginalReading(direct.restore(input)).extraction.candidates[0]?.value)
+      .toEqual({ kind: 'text', rawText: value.rawText });
+    expect(value.kind).toBe('narrative');
+    Object.assign(value, { decimal: '2' });
+    expect(() => decodeDirectOriginalReading(direct.restore(input))).toThrow();
+  });
+
+  it('直连 P03 绑定原请求哈希，只有可确定的可选标记由程序恢复', () => {
+    const original = reading(1, 1);
+    const patch = repair(original);
+    const replacement = patch.results.find(result => result.targetId === 'c_0')!.replacement;
+    if (replacement?.nodeType !== 'candidate') throw new Error('SYNTHETIC_CANDIDATE_REPLACEMENT_REQUIRED');
+    replacement.value.value = { kind: 'qualitative', rawText: '未见异常', category: null };
+    const wire = encodeDirectOriginalRepair(patch);
+    const { sv, rs } = wire.payload;
+    const decisions = rs as Array<{ ta: string; rp: unknown }>;
+    const byTarget = Object.fromEntries(decisions.map(item => [item.ta, item.rp]));
+    const item = byTarget.c_0 as { va: { sb: JsonObject; va: JsonObject; _p: string[] } };
+    item.va._p = item.va._p.filter(key => key !== 'sb');
+    delete item.va.va.ct;
+    const metadata = byTarget.metadata as { va: JsonObject };
+    metadata.va.ei = { va: null, _p: [] };
+    const direct = bindDirectOriginalApiRequest('P03', directOriginalFixedReviewWire({
+      documentId: original.documentId, originalReadingHash: patch.originalReadingHash,
+      allowedPageSourceSpanIds: [pageKey(0)],
+      targets: patch.results.map(result => ({ targetId: result.targetId, nodeType: result.replacement?.nodeType ?? 'page' }))
+    }));
+    const reply = { ...wire, payload: { sv, byTarget } };
+    expect(decodeDirectOriginalRepair(direct.restore(reply))).toStrictEqual(directOriginalReadingRepairSchema.parse(patch));
+    const conflict = { ...reply, payload: { sv, byTarget, oh: 'b'.repeat(64) } };
+    expect(() => decodeDirectOriginalRepair(direct.restore(conflict))).toThrow();
+  });
+
+  it.each([['ct', 'normal'], ['cm', 'lt']] as const)('直连复核只去除文字原值中的无内容 %s 填位', (field, nonempty) => {
+    const original = reading(1, 1);
+    const patch = repair(original);
+    const candidate = patch.results.find(result => result.targetId === 'c_0')?.replacement;
+    if (candidate?.nodeType !== 'candidate') throw new Error('SYNTHETIC_CANDIDATE_REPLACEMENT_REQUIRED');
+    candidate.value.value = { kind: 'text', rawText: '尚未排除异常' };
+    const wire = encodeDirectOriginalRepair(patch);
+    const { sv, d, oh, rs } = wire.payload;
+    const byTarget = Object.fromEntries((rs as Array<{ ta: string; rp: { va: JsonObject } | null }>)
+      .map(({ ta, rp }) => [ta, rp]));
+    const value = byTarget.c_0!.va.va as JsonObject;
+    const reply = { ...wire, payload: { sv, d, oh, byTarget } };
+    value[field] = null;
+    expect(decodeDirectOriginalRepair(reply, true)).toStrictEqual(directOriginalReadingRepairSchema.parse(patch));
+    expect(() => decodeDirectOriginalRepair(reply)).toThrow();
+    value[field] = nonempty;
+    expect(() => decodeDirectOriginalRepair(reply, true)).toThrow();
+    value[field] = null;
+    value.comparator = 'eq';
+    expect(() => decodeDirectOriginalRepair(reply, true)).toThrow();
+  });
+
+  it('仅在直连 P03 的字段、出处与日期角色均和初读一致时解开误套的文字候选包装', () => {
+    const original = reading(1, 1);
+    const patch = repair(original);
+    const previous = original.extraction.reportMetadata!;
+    const wire = encodeDirectOriginalRepair(patch);
+    const { sv, d, oh, rs } = wire.payload;
+    const byTarget = Object.fromEntries((rs as Array<{ ta: string; rp: { va: JsonObject } | null }>)
+      .map(({ ta, rp }) => [ta, rp]));
+    const metadata = byTarget.metadata!.va;
+    const wrap = (field: JsonObject, date?: string) => ({ nt: 'candidate', va: {
+      n: '合成字段', va: { ty: 'text', rt: field.va }, ev: field.ev, sb: null, is: [], _p: [], dt: date ?? null
+    } });
+    const [day, ...others] = metadata.ts as JsonObject[];
+    metadata.rn = wrap(metadata.rn as JsonObject);
+    metadata.em = (metadata.em as JsonObject[]).map(field => wrap(field));
+    metadata.ts = [{ ...wrap(day!, day!.va as string), pr: day!.pr, ro: day!.ro }, ...others];
+    const reply = { ...wire, payload: { sv, d, oh, byTarget } };
+    expect(() => decodeDirectOriginalRepair(reply, true)).toThrow();
+    expect(() => decodeDirectOriginalRepair(reply, false, previous)).toThrow();
+    expect(decodeDirectOriginalRepair(reply, true, previous)).toStrictEqual(patch);
+
+    const changed = structuredClone(reply);
+    const altered = changed.payload.byTarget.metadata!.va;
+    const alteredDay = (altered.ts as JsonObject[])[0]!;
+    const negatives: Array<() => void> = [
+      () => { alteredDay.ro = 'report_issued'; },
+      () => { alteredDay.pr = 'month'; },
+      () => { (alteredDay.va as JsonObject).dt = '2026-02-04'; },
+      () => { (((altered.rn as JsonObject).va as JsonObject).ev as JsonObject[])[0]!.s = 'e_other_page'; },
+      () => { (((altered.rn as JsonObject).va as JsonObject).ev as JsonObject[])[0]!.q = '另一条同页引文'; },
+      () => { (((altered.rn as JsonObject).va as JsonObject).va as JsonObject).rt = '另一条证件号'; },
+      () => { ((altered.rn as JsonObject).va as JsonObject).sb = { he: [], fe: [], ss: null }; },
+    ];
+    for (const mutate of negatives) {
+      Object.assign(altered, structuredClone(reply.payload.byTarget.metadata!.va));
+      // 日期对象随快照一起恢复。
+      Object.assign(alteredDay, (altered.ts as JsonObject[])[0]);
+      (altered.ts as JsonObject[])[0] = alteredDay;
+      mutate();
+      expect(() => decodeDirectOriginalRepair(changed, true, previous)).toThrow();
+    }
+    expect(decodeDirectOriginalRepair(reply, true, previous)).toStrictEqual(patch);
+  });
+
+  it('错套的元数据候选只可引用自身原字段及已知同页栏目', () => {
+    const original = reading(1, 1);
+    const previous = original.extraction.reportMetadata!;
+    previous.title!.evidence = [ref('e_heading', '合成栏目')];
+    const patch = repair(original);
+    const wire = encodeDirectOriginalRepair(patch);
+    const { sv, d, oh, rs } = wire.payload;
+    const byTarget = Object.fromEntries((rs as Array<{ ta: string; rp: { va: JsonObject } | null }>)
+      .map(({ ta, rp }) => [ta, rp]));
+    const items = byTarget.metadata!.va.em as JsonObject[];
+    const field = items[0]!;
+    const evidence = field.ev as JsonObject[];
+    const heading = { ...evidence[0]!, s: 'e_heading', q: '合成栏目' };
+    const binding = { he: [heading], fe: structuredClone(evidence), ss: null, _p: ['ss'] };
+    items[0] = { n: '检查项目', va: { ty: 'text', rt: field.va }, ev: evidence, dt: null, sb: binding, is: [], _p: ['sb'] };
+    const reply = { ...wire, payload: { sv, d, oh, byTarget } };
+    expect(decodeDirectOriginalRepair(reply, true, previous)).toStrictEqual(patch);
+    heading.s = 'e_0';
+    expect(() => decodeDirectOriginalRepair(reply, true, previous)).toThrow();
+    heading.s = 'e_heading';
+    binding.fe[0]!.q = '另一个字段的原文';
+    expect(() => decodeDirectOriginalRepair(reply, true, previous)).toThrow();
+    binding.fe = structuredClone(evidence);
+    items[0]!.bs = '错套的部位字段';
+    expect(() => decodeDirectOriginalRepair(reply, true, previous)).toThrow();
+  });
+
+  it('已绑定的 PDF 行段可保留局部决策，错误日期角色、外来目标和越界引文各自止步', () => {
+    const original = reading(1, 1);
+    const patch = repair(original);
+    const wire = encodeDirectOriginalRepair(patch);
+    const { sv, d, oh, rs } = wire.payload;
+    const byTarget = Object.fromEntries((rs as Array<{ ta: string; rp: { nt: string; va: JsonObject } | null }>)
+      .map(({ ta, rp }) => [ta, rp]));
+    const date = (byTarget.metadata!.va.ts as JsonObject[])[0]!;
+    const echo = { nt: 'candidate', pr: date.pr, ro: date.ro,
+      va: { n: '检查日期', va: { ty: 'text', rt: date.va }, ev: date.ev, dt: date.va } };
+    byTarget.metadata!.va.ts = [echo];
+    byTarget.metadata!.va.rn = { nt: 'candidate', va: { n: '报告编号', va: { ty: 'text', rt: '未能确认的编号' },
+      ev: [{ s: 'e_meta', q: null }] } };
+    const response = { ...wire, payload: { sv, d, oh, byTarget } };
+    const request = { documentId: patch.documentId, originalReadingHash: patch.originalReadingHash,
+      targets: patch.results.map(item => ({ targetId: item.targetId, nodeType: item.replacement?.nodeType ?? 'excerpt' as const })) };
+    const sources = new Set([...original.sourceExcerpts.map(source => source.localKey), pageKey(0)]);
+    const decode = () => decodePartialFixedPdfBandReview(response, request, sources, original);
+    expect(() => decodeDirectOriginalRepair(response, true)).toThrow();
+    const result = decode();
+    expect(result?.discarded).toEqual(new Set(['metadata']));
+    expect(result?.repair.results.filter(item => item.targetId !== 'metadata')).toStrictEqual(patch.results.filter(item => item.targetId !== 'metadata'));
+    expect(result?.repeatedTimes).toStrictEqual([original.extraction.reportMetadata!.times[0]]);
+    echo.ro = 'sampled';
+    // 初读另有同日采集条目，但不同日期角色的并列输出必须各自有独立来源。
+    echo.pr = 'month';
+    expect(decode()?.repeatedTimes).toEqual([]);
+    const heldNumber = byTarget.metadata!.va.rn as { va: { ev: Array<{ s: string }> } };
+    heldNumber.va.ev[0]!.s = '另一原页';
+    expect(decode()).toBeUndefined();
+    heldNumber.va.ev[0]!.s = 'e_meta';
+    response.payload.oh = 'f'.repeat(64);
+    expect(decode()).toBeUndefined();
+  });
+
+  it('直连 P03 只用同一候选中唯一的完整引用还原来源绑定的短编号', () => {
+    const original = reading(1, 1);
+    const patch = repair(original);
+    const replacement = patch.results.find(result => result.targetId === 'c_0')!.replacement;
+    if (replacement?.nodeType !== 'candidate') throw new Error('SYNTHETIC_CANDIDATE_REPLACEMENT_REQUIRED');
+    replacement.value.sourceBinding = { headingEvidence: [], findingEvidence: [replacement.value.evidence[0]!] };
+    const wire = encodeDirectOriginalRepair(patch);
+    const { sv, d, oh, rs } = wire.payload;
+    const byTarget = Object.fromEntries((rs as Array<{ ta: string; rp: { va: JsonObject } | null }>)
+      .map(({ ta, rp }) => [ta, rp]));
+    const candidate = byTarget.c_0!.va;
+    const binding = candidate.sb as JsonObject;
+    const refs = candidate.ev as JsonObject[];
+    binding.fe = [refs[0]!.s];
+    const reply = { ...wire, payload: { sv, d, oh, byTarget } };
+    const frozen = structuredClone(reply);
+    expect(decodeDirectOriginalRepair(reply, true)).toStrictEqual(patch);
+    expect(reply).toStrictEqual(frozen);
+    expect(() => decodeDirectOriginalRepair(reply)).toThrow('DIRECT_ORIGINAL_WIRE_INVALID');
+    refs.push({ ...refs[0], q: '另一段合成引文' });
+    expect(() => decodeDirectOriginalRepair(reply, true)).toThrow('DIRECT_ORIGINAL_WIRE_INVALID');
+    refs.pop();
+    binding.fe = ['e_not_in_candidate'];
+    expect(() => decodeDirectOriginalRepair(reply, true)).toThrow('DIRECT_ORIGINAL_WIRE_INVALID');
+  });
+
+  it('兼容 API 由外层授权目标绑定已有节点编号，冲突和未授权编号仍拒绝', () => {
+    const original = reading(1, 2);
+    const patch = repair(original);
+    const page = pageKey(0);
+    const pagePatch = patch.results.find(result => result.targetId === page)!.replacement!;
+    if (pagePatch.nodeType !== 'page') throw new Error('SYNTHETIC_PAGE_EXPECTED');
+    pagePatch.value.newExcerpts = [{ localKey: 'e_new', pageSourceSpanId: page,
+      quote: '合成原句', role: 'context', clarity: 'clear' }];
+    const canonical = encodeDirectOriginalRepair(patch);
+    const { sv, rs } = canonical.payload;
+    const targets = patch.results.map(result => ({ targetId: result.targetId, nodeType: result.replacement?.nodeType ?? 'candidate' }));
+    const schema = directOriginalFixedReviewWire({ documentId: original.documentId, originalReadingHash: patch.originalReadingHash,
+      allowedPageSourceSpanIds: [page], targets }, page);
+    const direct = bindDirectOriginalApiRequest('P03', schema, undefined, true);
+    const byTarget = Object.fromEntries((rs as Array<{ ta: string; rp: { nt: string; va: JsonObject } | null }>)
+      .map(({ ta, rp }) => {
+        if (rp?.nt === 'candidate' || rp?.nt === 'excerpt') delete rp.va.k;
+        if (rp?.nt === 'page') delete rp.va.s;
+        return [ta, rp];
+      }));
+    const reply = { ...canonical, payload: { sv, byTarget } };
+    const frozen = structuredClone(reply);
+    expect(decodeDirectOriginalRepair(direct.restore(reply))).toEqual(directOriginalReadingRepairSchema.parse(patch));
+    expect(reply).toEqual(frozen);
+    const { payload } = direct.outputSchema.properties as Record<'payload', { properties: {
+      byTarget: { properties: Record<string, { properties: { va: { required: string[] } } }> }
+    } }>;
+    const pageSchema = payload.properties.byTarget.properties[page]!;
+    expect(pageSchema.properties.va.required).not.toContain('s');
+    expect(JSON.stringify(pageSchema)).toContain('"k"');
+    const conflict = structuredClone(reply);
+    conflict.payload.byTarget.c_0!.va.k = 'c_1';
+    expect(() => decodeDirectOriginalRepair(direct.restore(conflict))).toThrow();
+    expect(() => decodeDirectOriginalRepair(direct.restore({ ...reply, payload: { sv,
+      byTarget: { ...byTarget, foreign: null } } }))).toThrow();
+  });
+
+  it('直连固定目标提示只使用按键回包，不再要求回传旧协议 ID 或对照映射', () => {
+    const original = reading(1, 2);
+    const patch = repair(original);
+    const request = { documentId: original.documentId, originalReadingHash: patch.originalReadingHash,
+      allowedPageSourceSpanIds: [pageKey(0)], reviewPolicy: 'model_semantics_v1',
+      targets: patch.results.map(result => ({ targetId: result.targetId, nodeType: result.replacement?.nodeType ?? 'candidate' as const })) };
+    const prompt = buildDirectOriginalRepairPrompt(request, {}, []) + '\n' + DIRECT_ORIGINAL_FIXED_REVIEW_GUIDE;
+    const direct = bindDirectOriginalApiRequest(prompt, directOriginalFixedReviewWire(request), undefined, true);
+    expect(direct.prompt).toContain('payload 只返回 sv 和 byTarget');
+    expect(direct.prompt).toContain('不输出 rs、smp、payload._p 或额外目标');
+    expect(direct.prompt).not.toContain('documentId、originalReadingHash和目标类型保持绑定');
+    expect(direct.prompt).not.toContain('sourceMappings显式声明');
+    expect(direct.prompt).toContain('原图结果列原字为准');
+    expect(direct.prompt).toContain('存在未读全的结果段时，页面 va.st 为 partial');
+    expect(direct.prompt).toContain('复核为 null 时，原来的缺口继续保留');
+  });
+
+  it('格式恢复按目标类型共用 schema，拒绝把候选放在 metadata 键下', () => {
+    const original = reading(1, 2);
+    const patch = repair(original);
+    const page = pageKey(0);
+    const request = { documentId: original.documentId, originalReadingHash: patch.originalReadingHash,
+      allowedPageSourceSpanIds: [page],
+      targets: patch.results.map(result => ({ targetId: result.targetId, nodeType: result.replacement?.nodeType ?? 'candidate' as const })) };
+    const direct = bindDirectOriginalApiRequest('P03', directOriginalFixedReviewWire(request, undefined, true), undefined, true);
+    const { payload } = direct.outputSchema.properties as Record<'payload', { properties: {
+      byTarget: { required: string[]; properties: Record<string, { $ref: string }> }
+    } }>;
+    const byTargetSchema = payload.properties.byTarget;
+    expect(byTargetSchema.required).toEqual(request.targets.map(target => target.targetId));
+    expect(byTargetSchema.properties.c_0).toEqual(byTargetSchema.properties.c_1);
+    for (const { targetId, nodeType } of request.targets) {
+      const definition = byTargetSchema.properties[targetId]!.$ref.split('/').at(-1)!;
+      const schema = (direct.outputSchema.definitions as JsonObject)[definition];
+      expect(schema).toMatchObject({ anyOf: [{ properties: { nt: { const: nodeType } } }, { type: 'null' }] });
+    }
+    const canonical = encodeDirectOriginalRepair(patch);
+    const { sv, rs } = canonical.payload;
+    const byTarget = Object.fromEntries((rs as Array<{ ta: string; rp: unknown }>).map(({ ta, rp }) => [ta, rp]));
+    const reply = { ...canonical, payload: { sv, byTarget } };
+    expect(decodeDirectOriginalRepair(direct.restore(reply), true)).toEqual(directOriginalReadingRepairSchema.parse(patch));
+    byTarget.metadata = byTarget.c_0;
+    expect(() => decodeDirectOriginalRepair(direct.restore(reply), true)).toThrow('DIRECT_ORIGINAL_WIRE_INVALID');
+  });
+
+  it.each(['identical', 'sibling', 'value', 'source', 'role', 'quote', 'duplicate_reference'] as const)(
+    '复核元数据重复封套仅在兄弟字段及原出处一致时解包 %s', variant => {
+      const original = reading(1, 2);
+      const patch = repair(original);
+      const wire = encodeDirectOriginalRepair(patch);
+      const { sv, d, oh, rs } = wire.payload;
+      const byTarget = Object.fromEntries((rs as Array<{ ta: string; rp: { nt: string; va: JsonObject } | null }>).map(({ ta, rp }) => [ta, rp]));
+      const outer = byTarget.metadata!.va;
+      const echo = structuredClone(outer);
+      const field = echo.rn as { va: string; ev: Array<{ s: string; sr: string | null; q: string | null }> };
+      const recordRef = field.ev[0]!;
+      const previous = original.extraction.reportMetadata!;
+      recordRef.q = null;
+      if (variant === 'sibling') echo.ti = null;
+      if (variant === 'value') field.va = '另一来源编号';
+      if (variant === 'source') recordRef.s = 'e_date';
+      if (variant === 'role') recordRef.sr = 'duplicate_source';
+      if (variant === 'quote') recordRef.q = '另一段引文';
+      if (variant === 'duplicate_reference') field.ev.push({ ...recordRef });
+      outer.rn = { nt: 'metadata', va: echo };
+      const reply = { ...wire, payload: { sv, d, oh, byTarget } };
+      expect(() => decodeDirectOriginalRepair(reply, true)).toThrow('DIRECT_ORIGINAL_WIRE_INVALID');
+      if (variant !== 'identical') {
+        expect(() => decodeDirectOriginalRepair(reply, true, previous)).toThrow('DIRECT_ORIGINAL_WIRE_INVALID');
+        return;
+      }
+      const resolved = decodeDirectOriginalRepair(reply, true, previous);
+      expect(resolved.results.find(item => item.targetId === 'metadata')!.replacement).toEqual({ nodeType: 'metadata', value: {
+        ...previous, reportNumber: { value: previous.reportNumber!.value, evidence: [{ ...previous.reportNumber!.evidence[0]!, quote: null }] }
+      } });
+      expect((outer.rn as JsonObject).va).toBe(echo);
+    });
+
+  it('固定目标回包可移除多报的必填标记，未知标记和领域字段仍按原契约校验', () => {
+    const canonical = repair(reading(1, 2));
+    const wire = encodeDirectOriginalRepair(canonical);
+    const { sv, d, oh, rs } = wire.payload;
+    const byTarget = Object.fromEntries((rs as Array<{ ta: string; rp: unknown }>).map(item => [item.ta, item.rp]));
+    const binding = (byTarget.c_0 as { va: { sb: JsonObject } }).va.sb;
+    binding._p = ['fe'];
+    expect(decodeDirectOriginalRepair({ ...wire, payload: { sv, d, oh, byTarget } })).toStrictEqual(canonical);
+    expect(() => decodeDirectOriginalRepair(wire)).toThrow('DIRECT_ORIGINAL_WIRE_INVALID');
+    binding._p = ['fe', 'unknown_key'];
+    expect(() => decodeDirectOriginalRepair({ ...wire, payload: { sv, d, oh, byTarget } })).toThrow('DIRECT_ORIGINAL_WIRE_INVALID');
+  });
+
   it('行列/轴/分量引用无损往返，旧缺省槽位不被补成已验证对象', () => {
     const canonical = reading(1, 2);
     canonical.extraction.candidates[0]!.sourceBinding = { headingEvidence: [], findingEvidence: [ref('e_0')],
@@ -140,6 +608,23 @@ describe('direct original lossless wire codec', () => {
     expect(Object.hasOwn(decoded.extraction.candidates[1]!.sourceBinding!, 'structuredSlot')).toBe(false);
     expect((wireCandidate(wire, 0).sb as JsonObject)._p).toContain('ss');
     expect((wireCandidate(wire, 1).sb as JsonObject)._p).not.toContain('ss');
+  });
+
+  it('直连回包的空条件引文只从同页的清晰原摘录恢复', () => {
+    const original = reading(2, 1);
+    const candidate = original.extraction.candidates[0]!;
+    candidate.sourceBinding = { headingEvidence: [], findingEvidence: [ref('e_0')] };
+    const originalCondition = original.sourceExcerpts.find(source => source.localKey === 'e_condition')!;
+    const { documentId, ...wire } = original;
+    const { documentId: _extractionId, ...extraction } = original.extraction;
+    const output = { ...wire, extraction: { ...extraction, candidates: [{ ...candidate,
+      clinicalContext: { version: 1, status: 'complete', conditions: [{ sourceSpanId: 'e_condition', quote: null }] }
+    }] } };
+    const adapter = bindDirectOriginalApiRequest('', directOriginalReadingWireSchema, documentId);
+    expect(decodeDirectOriginalReading(adapter.restore(output)).extraction.candidates[0]?.clinicalContext?.conditions)
+      .toEqual([{ sourceSpanId: 'e_condition', quote: originalCondition.quote }]);
+    originalCondition.pageSourceSpanId = pageKey(1);
+    expect(() => decodeDirectOriginalReading(adapter.restore(output))).toThrow('DIRECT_ORIGINAL_WIRE_INVALID');
   });
   it.each(['absent', 'empty', 'same_original_field', 'uncertain'] as const)('P03来源映射%s仅按可选契约无损往返', (state) => {
     const canonical = repair(reading(1, 1));

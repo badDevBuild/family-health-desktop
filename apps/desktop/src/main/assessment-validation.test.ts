@@ -70,6 +70,32 @@ function contentInput(quote = 'LDL-C 4.2 mmol/L，参考上限3.4。'): Assessme
   return { ...input, requestedSystemIds: ['cardiovascular'], evidenceCatalog: [reportSource(quote)] };
 }
 
+it('待核范围只限制依赖它的分级和风险，保留原值、比较符和真实测量对照', () => {
+  const value = visibleContentCandidate();
+  const catalog = contentInput('<4');
+  catalog.evidenceCatalog[0] = { ...catalog.evidenceCatalog[0]!, observationId: 'pending-observation' };
+  catalog.pendingReferenceRangeFacts = [{ observationId: 'pending-observation', originalName: '合成数量' }];
+  const claim = value.claims[0]!;
+  const checked = () => validateAssessmentCandidate(value, catalog).issues
+    .filter((issue) => issue.startsWith('pending_reference_range_inference:'));
+  claim.text = '合成数量 <4，参考范围待核。';
+  claim.rationale = '保留报告记录的比较符和单位。';
+  expect(checked()).toEqual([]);
+  claim.text = '合成数量在正常范围内。';
+  value.actions[0]!.why = '已有结果说明风险降低。';
+  value.systems[0]!.status = 'no_signal_in_scope';
+  expect(checked()).toEqual(expect.arrayContaining(['pending_reference_range_inference:claim:result',
+    'pending_reference_range_inference:action:report-plan', 'pending_reference_range_inference:system:cardiovascular']));
+  value.actions[0]!.why = '就诊时可携带报告。';
+  value.systems[0]!.status = 'monitor';
+  claim.text = '合成数量有两次测量记录。';
+  claim.changeAssessment = { direction: 'stable', basis: 'reference_status', summary: '记录限值', reason: '测量结果',
+    currentEvidenceIds: ['plan-source'], previousEvidenceIds: [] };
+  expect(checked()).toEqual(['pending_reference_range_inference:claim:result']);
+  claim.changeAssessment.basis = 'comparable_measurements';
+  expect(checked()).toEqual([]);
+});
+
 it('背景表格不能单独冒充已接纳的个人结果或比较任意一侧', () => {
   const value = visibleContentCandidate(), catalog = contentInput();
   const ref = catalog.evidenceCatalog[0]!;

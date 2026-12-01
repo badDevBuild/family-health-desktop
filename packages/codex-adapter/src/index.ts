@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { homedir } from 'node:os';
 import type { Readable, Writable } from 'node:stream';
 
 export interface JsonRpcErrorShape {
@@ -294,15 +295,90 @@ export class CodexRpcClient extends EventEmitter {
   }
 }
 
+export const CROSS_PLATFORM_SAFE_ENV_ALLOWLIST = [
+  // POSIX 基础环境
+  'HOME', 'PATH', 'Path', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'USER', 'LOGNAME', 'SHELL', 'TERM',
+  // Windows 子进程、套接字与加密存储必需系统环境
+  'SystemRoot', 'SYSTEMROOT', 'WINDIR', 'windir', 'COMSPEC', 'ComSpec',
+  'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'HOMEDRIVE', 'HOMEPATH',
+  'PATHEXT', 'ProgramData', 'ProgramFiles', 'ProgramFiles(x86)',
+  // 企业与个人网络代理 / TLS 根证书白名单
+  'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+  'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
+  'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS'
+] as const;
+
+export type ProxyEnvOverrides = Partial<Record<
+  'HTTP_PROXY' | 'HTTPS_PROXY' | 'ALL_PROXY' | 'NO_PROXY' | 'SSL_CERT_FILE' | 'SSL_CERT_DIR' | 'NODE_EXTRA_CA_CERTS',
+  string
+>>;
+
+export function buildCrossPlatformSafeEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+  options: {
+    extraAllowlist?: readonly string[];
+    proxyEnv?: ProxyEnvOverrides;
+    overrides?: Record<string, string | undefined>;
+    defaultLang?: string;
+  } = {}
+): NodeJS.ProcessEnv {
+  const safe: NodeJS.ProcessEnv = { NO_COLOR: '1' };
+  const allowlist = options.extraAllowlist
+    ? [...CROSS_PLATFORM_SAFE_ENV_ALLOWLIST, ...options.extraAllowlist]
+    : CROSS_PLATFORM_SAFE_ENV_ALLOWLIST;
+  for (const key of allowlist) {
+    const value = sourceEnv[key];
+    if (typeof value === 'string' && value.length > 0) {
+      safe[key] = value;
+    }
+  }
+  const fallbackHome = safe.HOME || sourceEnv.USERPROFILE || homedir();
+  if (fallbackHome) {
+    safe.HOME = fallbackHome;
+  }
+  if (!safe.PATH && typeof safe.Path === 'string' && safe.Path.length > 0) {
+    safe.PATH = safe.Path;
+  }
+  if (options.defaultLang && !safe.LANG) {
+    safe.LANG = options.defaultLang;
+  }
+  if (options.proxyEnv) {
+    for (const [key, value] of Object.entries(options.proxyEnv)) {
+      if (typeof value === 'string' && value.trim().length > 0) {
+        safe[key] = value.trim();
+      }
+    }
+  }
+  if (options.overrides) {
+    for (const [key, value] of Object.entries(options.overrides)) {
+      if (typeof value === 'string' && value.length > 0) {
+        safe[key] = value;
+      }
+    }
+  }
+  return safe;
+}
+
 export function spawnCodexAppServer(options: {
   executable: string;
   codexHome: string;
   cwd: string;
   inheritedPath?: string;
+  sourceEnv?: NodeJS.ProcessEnv;
+  proxyEnv?: ProxyEnvOverrides;
   /** 仅供使用已有用户配置的合成评测；正式应用始终使用严格配置。 */
   strictConfig?: boolean;
 }): { client: CodexRpcClient; process: ChildProcessWithoutNullStreams } {
-  const child = spawn(options.executable, [
+  const sourceEnv = options.sourceEnv ?? process.env;
+  const env = buildCrossPlatformSafeEnv(sourceEnv, {
+    ...(options.proxyEnv ? { proxyEnv: options.proxyEnv } : {}),
+    defaultLang: 'zh_CN.UTF-8',
+    overrides: {
+      CODEX_HOME: options.codexHome,
+      ...(options.inheritedPath ? { PATH: options.inheritedPath } : {})
+    }
+  });
+  const args = [
     'app-server',
     '--stdio',
     ...(options.strictConfig === false ? [] : ['--strict-config']),
@@ -318,16 +394,18 @@ export function spawnCodexAppServer(options: {
     '--disable', 'workspace_dependencies',
     '--disable', 'apps',
     '--disable', 'plugins'
-  ], {
+  ];
+  const isWindowsBatch = process.platform === 'win32' && /\.(?:cmd|bat)$/iu.test(options.executable);
+  const spawnCmd = isWindowsBatch ? (env.COMSPEC || env.ComSpec || 'cmd.exe') : options.executable;
+  const spawnArgs = isWindowsBatch
+    ? ['/d', '/s', '/c', `"${[options.executable, ...args].map((arg) => (arg.includes(' ') || arg.includes('"') ? `"${arg.replace(/"/gu, '\\"')}"` : arg)).join(' ')}"`]
+    : args;
+  const child = spawn(spawnCmd, spawnArgs, {
     shell: false,
+    windowsHide: true,
+    windowsVerbatimArguments: isWindowsBatch,
     cwd: options.cwd,
-    env: {
-      HOME: process.env.HOME,
-      PATH: options.inheritedPath ?? process.env.PATH,
-      CODEX_HOME: options.codexHome,
-      LANG: process.env.LANG ?? 'zh_CN.UTF-8',
-      NO_COLOR: '1'
-    }
+    env
   });
   const transport: JsonRpcTransport = {
     input: child.stdin,
@@ -354,7 +432,9 @@ export async function defaultDenyServerRequest(method: string): Promise<unknown>
 
 export function redactSensitiveLog(input: string): string {
   return input
-    .replace(/https:\/\/[^\s"']+[?&](?:code|token|state)=[^\s"']+/gi, '[REDACTED_AUTH_URL]')
+    .replace(/https:\/\/[^\s"']+[?&](?:code|token|state|key)=[^\s"']+/gi, '[REDACTED_AUTH_URL]')
     .replace(/(?:access|refresh|id)[_-]?token["'\s:=]+[^\s,"']+/gi, '[REDACTED_TOKEN]')
+    .replace(/(?:x-api-key|x-goog-api-key|api[_-]?key)["'\s:=]+[^\s,"']+/gi, '[REDACTED_API_KEY]')
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,})\b/g, '[REDACTED_KEY]')
     .replace(/Bearer\s+[A-Za-z0-9._~-]+/gi, 'Bearer [REDACTED]');
 }

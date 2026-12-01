@@ -1,5 +1,5 @@
 import { extractionResultSchema, sourceManifestSchema } from '@contracts';
-import type { ClinicalContext, ExtractionResult, ObservationCandidate, ReportMetadataCandidate, SourceManifest, SourceSpan } from '@contracts';
+import type { ClinicalContext, ExtractionResult, ObservationCandidate, PdfTextLocation, ReportMetadataCandidate, SourceManifest, SourceSpan } from '@contracts';
 import type { AcceptanceOutcome } from './index.js';
 import { createHash } from 'node:crypto';
 import type { ReportSourceBindingResolution, ReportSourceUnit, ResolvedReportSourceBinding } from './report-reconciliation.js';
@@ -23,6 +23,7 @@ interface DirectOriginalSourceSlot {
   start: number;
   end: number;
   narrow: boolean;
+  pdfTextLocation?: PdfTextLocation;
 }
 interface DirectOriginalHeadingProof {
   parent: string;
@@ -124,6 +125,10 @@ function referenceRanges(source: string, quote: string): DirectOriginalReference
       compactStart: start, compactEnd: end });
   }
   return ranges;
+}
+
+export function hasUniqueDirectOriginalReference(source: string, quote: string): boolean {
+  return referenceRanges(source, quote).length === 1;
 }
 
 /** 数值分量允许原值紧邻已声明的完整单位；不改变通用引文的 token 边界。 */
@@ -319,15 +324,25 @@ function primaryClinicalTimeProblems(metadata: ReportMetadataCandidate, manifest
   return [];
 }
 
+/** 结果格可同时印刷数值和阴阳性。只分离明确的单值写法，原字仍完整保存。 */
+export function parseDirectOriginalPrintedNumber(text: string) {
+  const normalized = text.normalize('NFKC').trim().replace(/[−–]/gu, '-');
+  const suffix = /^(.*?)\s*\(\s*(阴性|阳性|弱阳性)\s*\)$/u.exec(normalized);
+  const prefix = /^(阴性|阳性|弱阳性)\s*\(([^()]+)\)$/u.exec(normalized);
+  const value = suffix?.[1] ?? prefix?.[2] ?? normalized;
+  // 不拼接两个独立数值，只允许比较符、正负号和指数周围的排版空格。
+  const match = /^(<=|>=|≤|≥|<|>|=)?\s*([+-]?\s*(?:\d+(?:\.\d*)?|\.\d+))(?:\s*[eE]\s*([+-]?\d+))?\s*$/u.exec(value);
+  if (!match) return;
+  const printed = suffix?.[2] ?? prefix?.[1];
+  const polarity = printed === undefined ? null : printed === '阴性' ? 'negative' : 'positive';
+  return { comparator: match[1], coefficient: match[2]!, exponent: match[3], polarity };
+}
+
 /** 数值的 JSON 表达自洽检查；数值属于哪个项目、单位和左右侧由模型直接读原件判断。 */
-function numericValueConsistent(candidate: ObservationCandidate): boolean {
+export function numericValueConsistent(candidate: ObservationCandidate): boolean {
   if (candidate.value.kind !== 'numeric') return true;
   const normalizedRaw = candidate.value.rawText.normalize('NFKC').trim();
-  const normalizeNumber = (value: string): string => value.trim().replace(/[−–]/gu, '-');
-  // 只允许比较符、指数符附近的排版空格；不能把两个独立数字 token “1 2”拼成12。
-  const parseNumber = (value: string): RegExpExecArray | null =>
-    /^(<=|>=|≤|≥|<|>|=)?\s*([+-]?\s*(?:\d+(?:\.\d*)?|\.\d+))(?:\s*[eE]\s*([+-]?\d+))?$/u.exec(normalizeNumber(value));
-  let match = parseNumber(normalizedRaw);
+  let match = parseDirectOriginalPrintedNumber(normalizedRaw);
   // 原串本来已是一个完整数值时，后面的数学/比较符校验必须直接决定结果；
   // 不能因 decimal 不符，再把 unit="2" 当尾缀将“12”改读成“1”。
   if (!match) {
@@ -336,23 +351,31 @@ function numericValueConsistent(candidate: ObservationCandidate): boolean {
     // 这里只许可通用单位表达式的字面字符，不按项目或单位词典猜含义。
     // 近似、范围等结果限定符即使被放进 unitRaw，也不能随单位一起被隔离。
     const punctuation = unit.replace(/[\p{L}\p{N}\p{M}\s]/gu, '');
-    if ([...punctuation].some((character) => !'%‰°/*^().[]{}·⋅×+−–-'.includes(character))
+    // 部分血常规原件用 10~9/L 和 10~12/L 印刷计数单位。只识别这个明确的单位字面写法，不重写原字。
+    const printedCountUnit = /^10~(?:9|12)\/L$/u.test(unit);
+    if ((!printedCountUnit && [...punctuation].some((character) => !'%‰°/*^().[]{}·⋅×+−–-'.includes(character)))
       || !/[\p{L}%‰°]/u.test(unit)
       || /\.{2,}/u.test(unit)
       || /[<>=!≠≤≥±]/u.test(unit)
       || /(?:不|无|未|非|否|正|负|阴性|阳性|异常)|\b(?:not|no|none|negative|positive|normal|undetectable)\b/iu.test(unit)
       || /^[+\-.−–]/u.test(unit)
       || /[+\-−–]\s*$/u.test(unit)
-      || /^[eE](?:\s*[+-]?\s*\d|\s*$)/u.test(unit)
-      || !normalizedRaw.endsWith(unit)) return false;
-    const prefix = normalizedRaw.slice(0, -unit.length);
+      || /^[eE](?:\s*[+-]?\s*\d|\s*$)/u.test(unit)) return false;
+    // 原表可用一对括号标明单位；括号内必须逐字等于候选声明的整个单位。
+    const beforeClosing = normalizedRaw.endsWith(')') ? normalizedRaw.slice(0, -1).trimEnd() : '';
+    const beforeUnit = beforeClosing.endsWith(unit) ? beforeClosing.slice(0, -unit.length).trimEnd() : '';
+    const wrapped = beforeUnit.endsWith('(');
+    if (!wrapped && !normalizedRaw.endsWith(unit)) return false;
+    const prefix = wrapped ? beforeUnit.slice(0, -1) : normalizedRaw.slice(0, -unit.length);
     // 数字开头的单位表达式只接受清晰分隔的完整表达式；不吞独立数字或指数片段。
-    if (/^\d/u.test(unit) && (!/\s$/u.test(prefix) || /\s/u.test(unit) || !/[*/^×·⋅]/u.test(unit))) return false;
-    match = parseNumber(prefix);
+    if (/^\d/u.test(unit) && ((!wrapped && !/\s$/u.test(prefix)) || /\s/u.test(unit) || !/[*/^×·⋅]/u.test(unit))) return false;
+    match = parseDirectOriginalPrintedNumber(prefix);
   }
   if (!match) return false;
+  const reported = normalizedDirectOriginalAbnormalFlag(candidate.reportedAbnormalFlag);
+  if (match.polarity && (reported === 'positive' || reported === 'negative') && reported !== match.polarity) return false;
   const comparators = { '<': 'lt', '<=': 'lte', '≤': 'lte', '>': 'gt', '>=': 'gte', '≥': 'gte', '=': 'eq' } as const;
-  const comparator = comparators[match[1] as keyof typeof comparators] ?? 'eq';
+  const comparator = comparators[match.comparator as keyof typeof comparators] ?? 'eq';
   const canonical = (coefficient: string, exponent = '0'): string => {
     const negative = coefficient.startsWith('-');
     const absolute = coefficient.replace(/^[+-]/u, '');
@@ -362,7 +385,7 @@ function numericValueConsistent(candidate: ObservationCandidate): boolean {
     const trailingZeros = digits.length - digits.replace(/0+$/u, '').length;
     return `${negative ? '-' : ''}${digits.replace(/0+$/u, '')}:${BigInt(fractionLength) - BigInt(exponent) - BigInt(trailingZeros)}`;
   };
-  return canonical(match[2]!.replace(/^([+-])\s+/u, '$1'), match[3]) === canonical(candidate.value.decimal)
+  return canonical(match.coefficient.replace(/^([+-])\s+/u, '$1'), match.exponent) === canonical(candidate.value.decimal)
     && comparator === candidate.value.comparator;
 }
 
@@ -459,16 +482,42 @@ export type DirectOriginalFieldAdmissionReview =
   | { kind: 'candidate'; original: ObservationCandidate; fields: DirectOriginalFieldReview[] }
   | { kind: 'metadata'; original: ReportMetadataCandidate; fields: DirectOriginalFieldReview[] };
 
+export const DIRECT_ORIGINAL_RANGE_REVIEW_REASON = 'direct_original_reference_range_unverified';
+export const DIRECT_ORIGINAL_RANGE_REVIEW_BLOCK = 'blocking_reference_range_unverified';
+
+/** 参考栏目依据必须与这项结果的 finding 同在唯一物理页，且指向已绑定的原件摘录。 */
+export function directOriginalSameResultPageEvidence(candidate: ObservationCandidate, references: EvidenceRef[],
+  manifest: SourceManifest): boolean {
+  if (!references.length || evidenceProblems(references, manifest).length) return false;
+  const pageFor = (ref: EvidenceRef) => manifest.spans.find((item) => item.id === ref.sourceSpanId)?.page;
+  const pages = new Set(primaryFindingRefs(candidate, manifest).map(pageFor));
+  const page = pages.values().next().value;
+  return pages.size === 1 && typeof page === 'number'
+    && references.every((ref) => ref.sourceRole !== 'duplicate_source' && pageFor(ref) === page);
+}
+
 /**
  * 正式字段级验收投影：原候选不变；调用方必须把 reviews 与原候选一起持久保存。
- * 只隔离未证实的日期字段及独立 role=date 引用，结果、栏目、槽位和条件从不降级。
+ * 按独立字段隔离日期或参考范围，保留实际结果及其结构依据。
  */
-export function projectDirectOriginalCandidateFields(candidate: ObservationCandidate, manifest: SourceManifest,
-  options: DirectOriginalAcceptanceOptions): { candidate: ObservationCandidate; reviews: DirectOriginalFieldReview[] } {
-  if (candidate.clinicalDate === null) return { candidate, reviews: [] };
+export function projectDirectOriginalCandidateFields(original: ObservationCandidate, manifest: SourceManifest,
+  options: DirectOriginalAcceptanceOptions & { referenceRangeReview?: DirectOriginalFieldReview }):
+  { candidate: ObservationCandidate; reviews: DirectOriginalFieldReview[] } {
+  const range = options.referenceRangeReview;
+  const holdsRange = range?.fieldPath === 'referenceRangeRaw'
+    && range.reasonCodes.length === 1 && range.reasonCodes[0] === DIRECT_ORIGINAL_RANGE_REVIEW_REASON
+    && original.value.kind === 'numeric'
+    && original.issues.some((issue) => issue.code === DIRECT_ORIGINAL_RANGE_REVIEW_BLOCK)
+    && directOriginalSameResultPageEvidence(original, range.evidence, manifest);
+  const candidate = holdsRange ? {
+    ...original, referenceRangeRaw: null, reportedAbnormalFlag: null,
+    issues: original.issues.filter((issue) => issue.code !== DIRECT_ORIGINAL_RANGE_REVIEW_BLOCK)
+  } : original;
+  const rangeReviews = holdsRange ? [range] : [];
+  if (candidate.clinicalDate === null) return { candidate, reviews: rangeReviews };
   const initial = evaluateDirectOriginalObservationCandidate(candidate, manifest, options);
   if (initial.decision !== 'reject' || !initial.reasons.includes('direct_original_clinical_date_source_required')) {
-    return { candidate, reviews: [] };
+    return { candidate, reviews: rangeReviews };
   }
   const coreReferences = [...(candidate.sourceBinding?.findingEvidence ?? primaryFindingRefs(candidate, manifest)),
     ...(candidate.sourceBinding?.headingEvidence ?? []), ...(candidate.clinicalContext?.conditions ?? []),
@@ -485,11 +534,11 @@ export function projectDirectOriginalCandidateFields(candidate: ObservationCandi
       && !coreReferences.some((core) => core.sourceSpanId === ref.sourceSpanId);
   });
   const projected = { ...candidate, clinicalDate: null, evidence: candidate.evidence.filter((ref) => !dateRefs.includes(ref)) };
-  if (!projected.evidence.length) return { candidate, reviews: [] };
+  if (!projected.evidence.length) return { candidate, reviews: rangeReviews };
   const outcome = evaluateDirectOriginalObservationCandidate(projected, manifest, options);
-  if (outcome.decision !== 'accept' && outcome.decision !== 'accept_with_warnings') return { candidate, reviews: [] };
+  if (outcome.decision !== 'accept' && outcome.decision !== 'accept_with_warnings') return { candidate, reviews: rangeReviews };
   return { candidate: projected, reviews: [{ fieldPath: 'clinicalDate',
-    reasonCodes: ['direct_original_clinical_date_unverified'], evidence: dateRefs.length ? dateRefs : candidate.evidence }] };
+    reasonCodes: ['direct_original_clinical_date_unverified'], evidence: dateRefs.length ? dateRefs : candidate.evidence }, ...rangeReviews] };
 }
 
 /** 报告标题/机构与时间单独验收，坏辅助字段不能抹去其余有效元数据；原 metadata 另存审计。 */
@@ -704,6 +753,13 @@ function uniqueReferenceRange(source: string, quote: string | null): DirectOrigi
  * 原件模型明示表格坐标；本机只验证同页来源、完整上下文与锚点的关系，不识别医学内容。
  * 数字本身可在不同单元格重复，字段身份由真实行/列/轴引用形成，而不是数值或自造编号。
  */
+export function diagnoseDirectOriginalStructuredSlot(candidate: ObservationCandidate,
+  manifest: SourceManifest): DirectOriginalCandidateDiagnostic[] {
+  const diagnostics: DirectOriginalCandidateDiagnostic[] = [];
+  resolveGroundedSlot(candidate, manifest, diagnostics);
+  return diagnostics;
+}
+
 function resolveGroundedSlot(candidate: ObservationCandidate, manifest: SourceManifest,
   diagnostics?: DirectOriginalCandidateDiagnostic[]): DirectOriginalGroundedSlot | null {
   const slot = candidate.sourceBinding?.structuredSlot;
@@ -1063,6 +1119,7 @@ function verifiedSameOriginal(left: ResolvedReportSourceBinding, right: Resolved
 
 export function sameDirectOriginalField(left: ResolvedReportSourceBinding, right: ResolvedReportSourceBinding): boolean {
   if (!verifiedSameOriginal(left, right)) return false;
+  if (verifiedPdfFindingRowsDisjoint(left, right)) return false;
   const a = verifiedDirectBindings.get(left)!.structuredSlot;
   const b = verifiedDirectBindings.get(right)!.structuredSlot;
   if (a && b) {
@@ -1207,13 +1264,31 @@ export function directOriginalContainedSourceProvesDuplicateSlot(incoming: Resol
   const next = verifiedDirectBindings.get(incoming)!; const old = verifiedDirectBindings.get(existing)!;
   // 旧整行的 quote=null 是已核验整段引用，不是未知来源；仍须满足下面完整单行及唯一包含证明。
   if (next.structuredSlot || old.structuredSlot || !next.strictFindingSources || !old.trustedFindingSources
-    || !next.explicitHeadings || !old.explicitHeadings || next.headings.length !== 1 || old.headings.length !== 1
+    || !next.explicitHeadings || next.headings.length !== 1
     || next.slots.length !== 1 || old.slots.length !== 1) return false;
   const finding = next.slots[0]!; const previous = old.slots[0]!;
-  const heading = next.headings[0]!; const previousHeading = old.headings[0]!;
+  const heading = next.headings[0]!;
   if (!finding.narrow || finding.parent !== previous.parent || finding.role !== previous.role
-    || !heading.trusted || !previousHeading.trusted || heading.parent !== finding.parent
-    || previousHeading.parent !== finding.parent || !heading.text) return false;
+    || !heading.trusted || heading.parent !== finding.parent || !heading.text) return false;
+  if (!old.headings.length && !old.explicitHeadings) {
+    // 老版仅保留了两格整行时，必须由本机 PDF 表的实际坐标和全页唯一性证明位置。
+    // 调用方还须验证医疗字段逐字一致，不能只凭同行名称和原值合并。
+    const location = finding.pdfTextLocation;
+    if (location?.uniqueNameResultCells !== true || location.top !== location.bottom
+      || previous.start !== 0 || previous.end !== previous.sourceText.length
+      || heading.sourceText !== finding.sourceText || heading.start !== 0
+      || /[\r\n]/u.test(finding.rawSourceText) || /[\r\n]/u.test(previous.rawSourceText)) return false;
+    const [name, result, ...placeholders] = finding.rawSourceText.split('\t');
+    if (!name || !result || (placeholders.length !== 0
+      && (placeholders.length !== 2 || placeholders.some(text => text !== '-')))) return false;
+    const cellPair = compact(`${name}\t${result}`);
+    return heading.end === compact(name).length
+      && finding.start === heading.end + 1 && finding.end === cellPair.length
+      && (previous.sourceText === cellPair || previous.sourceText === finding.sourceText);
+  }
+  if (!old.explicitHeadings || old.headings.length !== 1) return false;
+  const previousHeading = old.headings[0]!;
+  if (!previousHeading.trusted || previousHeading.parent !== finding.parent) return false;
   const requiredFrames = [finding.sourceText, previous.sourceText, heading.sourceText, previousHeading.sourceText];
   let common: string | null = finding.sourceText;
   for (const source of requiredFrames.slice(1)) {
@@ -1463,9 +1538,41 @@ function directOriginalSourceSlotsProvenDisjoint(left: ResolvedReportSourceBindi
   }));
 }
 
+/** 只用应用核对后附在原 PDF 摘录上的行坐标。同行及缺位置的旧出处仍按原有规则对账。 */
+function verifiedPdfFindingRowsDisjoint(left: ResolvedReportSourceBinding, right: ResolvedReportSourceBinding): boolean {
+  const a = verifiedDirectBindings.get(left)!.slots;
+  const b = verifiedDirectBindings.get(right)!.slots;
+  return a.length > 0 && b.length > 0 && a.every(first => {
+    const x = first.pdfTextLocation;
+    return x && !x.rasterBand && b.every(second => {
+      const y = second.pdfTextLocation;
+      return y && !y.rasterBand && (first.parent !== second.parent || x.bottom < y.top || y.bottom < x.top);
+    });
+  });
+}
+
+/** 原裁区间只能在同一物理原页、同一渲染图和不同已核行标签间比较。 */
+function verifiedRasterTableBandsDisjoint(left: ResolvedReportSourceBinding, right: ResolvedReportSourceBinding): boolean {
+  const a = verifiedDirectBindings.get(left)!.slots;
+  const b = verifiedDirectBindings.get(right)!.slots;
+  if (a.length !== 1 || b.length !== 1 || a[0]!.parent !== b[0]!.parent) return false;
+  const x = a[0]!.pdfTextLocation;
+  const y = b[0]!.pdfTextLocation;
+  return Boolean(x?.rasterBand && y?.rasterBand
+    && x.rasterBand.pageImageSha256 === y.rasterBand.pageImageSha256
+    && x.rasterBand.pageImageHeight === y.rasterBand.pageImageHeight
+    && x.rasterBand.rowLabelHash !== y.rasterBand.rowLabelHash
+    && (x.bottom <= y.top || y.bottom <= x.top));
+}
+
+export function directOriginalPdfFindingRowsProvenDistinct(left: ResolvedReportSourceBinding, right: ResolvedReportSourceBinding): boolean {
+  return verifiedSameOriginal(left, right) && verifiedPdfFindingRowsDisjoint(left, right);
+}
+
 /** 同一清晰摘录可承载多个模型已明示的不同字段；不以数值、日期或localKey分字段。 */
 export function directOriginalFieldsProvenDistinct(left: ResolvedReportSourceBinding, right: ResolvedReportSourceBinding): boolean {
   if (!verifiedSameOriginal(left, right)) return false;
+  if (verifiedPdfFindingRowsDisjoint(left, right) || verifiedRasterTableBandsDisjoint(left, right)) return true;
   const leftSlot = verifiedDirectBindings.get(left)!.structuredSlot;
   const rightSlot = verifiedDirectBindings.get(right)!.structuredSlot;
   if (leftSlot && rightSlot) {
@@ -1481,8 +1588,12 @@ export function directOriginalFieldsProvenDistinct(left: ResolvedReportSourceBin
   if (left.directOriginalField!.fieldKey === right.directOriginalField!.fieldKey) return false;
   const a = verifiedDirectBindings.get(left)!;
   const b = verifiedDirectBindings.get(right)!;
-  if (a.fieldName !== b.fieldName) return true;
   if (a.parents.every((parent) => !b.parents.includes(parent))) return true;
+  if (a.fieldName !== b.fieldName) {
+    // 同一原页的括号和空格差异不证明是两个项目；也不据此自动合并。
+    const withoutLayout = (name: string) => name.replace(/[()\s]/gu, '');
+    return withoutLayout(a.fieldName) !== withoutLayout(b.fieldName);
+  }
   // 已有完整frame的包含或重叠关系时，标题文字长短不同不是两个位置的证明。
   // 多次出现的frame同样不选occurrence；保留为需要唯一来源映射，而不是退回新增。
   if (a.slots.some((first) => first.narrow && b.slots.some((second) => second.narrow
@@ -1555,9 +1666,14 @@ function resolveDirectOriginalSourceBindingWithRoles(candidate: ObservationCandi
     parentKeys.add(parent);
     const sourceText = compact(span.quote!);
     identities.push([parent, provenance.role, sourceText, range.compactStart, range.compactEnd]);
-    slots.push({ parent, role: provenance.role, sourceText, rawSourceText: span.quote!, start: range.compactStart, end: range.compactEnd,
-      narrow: range.compactStart > 0 || range.compactEnd < sourceText.length });
     const trustedFinding = resolveDirectOriginalWholeExcerptQuote(manifest, documentId, ref.sourceSpanId) !== null;
+    const location = provenance.pdfTextLocation;
+    const verifiedLocation = trustedFinding && manifest.mediaType === 'application/pdf' && provenance.inputKind === 'image'
+      && location?.version === 1 && Number.isFinite(location.top) && Number.isFinite(location.bottom)
+      && location.top >= 0 && location.bottom >= location.top ? { ...location } : undefined;
+    slots.push({ parent, role: provenance.role, sourceText, rawSourceText: span.quote!, start: range.compactStart, end: range.compactEnd,
+      narrow: range.compactStart > 0 || range.compactEnd < sourceText.length,
+      ...(verifiedLocation ? { pdfTextLocation: verifiedLocation } : {}) });
     trustedFindingSources &&= trustedFinding;
     strictFindingSources &&= typeof ref.quote === 'string' && ref.quote.trim().length > 0 && trustedFinding;
   }

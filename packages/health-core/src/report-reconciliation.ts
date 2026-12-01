@@ -1,6 +1,6 @@
 import type { ClinicalContext, ObservationCandidate, SourceManifest, SourceSpan } from '@contracts';
 import { createHash } from 'node:crypto';
-import { directOriginalFieldsProvenDistinct, isVerifiedDirectOriginalSourceBinding,
+import { directOriginalFieldsProvenDistinct, directOriginalPdfFindingRowsProvenDistinct, isVerifiedDirectOriginalSourceBinding,
   sameDirectOriginalField, directOriginalHeadingAdditionProvesDuplicateSlot,
   directOriginalContainedSourceProvesDuplicateSlot,
   directOriginalExpandedFindingProvesSourceRefinement, directOriginalLegacyFieldCanUpgradeToGroundedSlot,
@@ -530,6 +530,7 @@ export function reconcileReportFact(incoming: BoundReportFact, existing: Readonl
       .every((field) => incoming.fact[field] === record.fact[field])
     && JSON.stringify(incoming.fact.clinicalContext) === JSON.stringify(record.fact.clinicalContext));
   const matches = existing.filter((record) => record.binding && sameOrigin(binding, record.binding)
+    && !directOriginalPdfFindingRowsProvenDistinct(binding, record.binding)
     && (binding.key === record.binding.key
         && !(binding.directOriginalField?.structuredSlot && record.binding.directOriginalField?.structuredSlot)
       || sameDirectOriginalField(binding, record.binding) || identicalHeadingAddition(record)

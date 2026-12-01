@@ -61,6 +61,32 @@ describe('原件直读与受控定点修复契约', () => {
       results: [{ ...input.repair.results[0]!, replacement: { nodeType: 'page', value: {
         ...input.repair.results[0]!.replacement.value, newCandidates: [{ ...newCandidate, evidence: original.extraction.candidates[0]!.evidence }] } } }] } }))
       .toThrow('ADDITION_SOURCE_MISMATCH');
+    const pagePatch = input.repair.results[0]!.replacement.value;
+    const pageRef = { ...newCandidate, evidence: [{ sourceSpanId: 'page-b', quote: newExcerpt.quote }] };
+    const withInventory = (candidateKeys: string[]) => assembleDirectOriginalReadingRepair({ ...input, repair: { ...input.repair,
+      results: [{ ...input.repair.results[0]!, replacement: { nodeType: 'page', value: { ...pagePatch,
+        newCandidates: [pageRef], resultInventory: [{ sourceSpanId: 'e-b', candidateKeys }] } } }] } });
+    expect(withInventory(['c-b']).extraction.candidates.at(-1)).toEqual(newCandidate);
+    expect(() => withInventory(['c-a'])).toThrow('ADDITION_SOURCE_MISMATCH');
+    expect(pageRef.evidence[0]?.sourceSpanId).toBe('page-b');
+  });
+  it('清单只重绑已有候选的明确摘录，保持原候选与原回包', () => {
+    const original = fixture();
+    const candidate = original.extraction.candidates[0]!;
+    candidate.evidence[0]!.quote = null;
+    const page = original.pageReadings[0]!;
+    page.resultInventory = [{ sourceSpanId: page.sourceSpanId, candidateKeys: [candidate.localKey] }];
+    const repair = { schemaVersion: 1 as const, documentId: original.documentId, originalReadingHash: hash,
+      results: [{ targetId: page.sourceSpanId, action: 'unchanged' as const, replacement: null }] };
+    const apply = () => assembleDirectOriginalReadingRepair({ original, repair, originalReadingHash: hash,
+      targets: [{ targetId: page.sourceSpanId, nodeType: 'page' }], allowedPageSourceSpanIds: [page.sourceSpanId] });
+    const result = apply();
+    expect(result.pageReadings[0]?.resultInventory).toEqual([{ sourceSpanId: 'e-a', candidateKeys: ['c-a'] }]);
+    expect(result.extraction.candidates).toEqual(original.extraction.candidates);
+    original.sourceExcerpts.push({ ...original.sourceExcerpts[0]!, localKey: 'e-other' });
+    candidate.evidence.push({ sourceSpanId: 'e-other', quote: null });
+    expect(apply().pageReadings[0]?.resultInventory).toEqual(page.resultInventory);
+    expect(page.resultInventory[0]?.sourceSpanId).toBe('page-a');
   });
   it('保留科学计数法原值，不让模型声明运行收据', () => {
     expect(directOriginalReadingResultSchema.parse(fixture()).extraction.candidates[0]?.value)

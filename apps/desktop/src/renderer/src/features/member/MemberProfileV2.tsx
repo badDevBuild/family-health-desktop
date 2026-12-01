@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { useAiRecipient } from '../../ai-recipient';
-import { Activity, AlertTriangle, Archive, CalendarClock, Check, ChevronDown, ChevronRight, FileCheck2, FileText, LoaderCircle, Plus, RefreshCw, Search, ShieldCheck, Upload } from 'lucide-react';
-import type { AdoptLifestyleProposalInput, BodySystemDetailV2, BodySystemId, BodySystemSummaryV2, ConceptReviewBundle, DashboardSnapshot, HealthAction, HealthEventDetailV2, HealthEventV2, InboxItem, LifestylePlanV2, MemberAssessmentSnapshotV3, MemberEvidenceRef, MemberOverviewV2, MetricSeriesDetailV2, PersonSummary, Result, SetConceptMappingInput, UpdateReportMetadataInput } from '@contracts';
+import { Activity, AlertTriangle, Archive, CalendarClock, Check, ChevronDown, ChevronRight, FileCheck2, FileText, LoaderCircle, Pencil, Plus, RefreshCw, Search, ShieldCheck, Trash2, Upload } from 'lucide-react';
+import type { AdoptLifestyleProposalInput, BodySystemDetailV2, BodySystemId, BodySystemSummaryV2, ConceptReviewBundle, DashboardSnapshot, HealthAction, HealthEventDetailV2, HealthEventV2, InboxItem, LifestylePlanV2, ManualNote, MemberAssessmentSnapshotV3, MemberEvidenceRef, MemberOverviewV2, MetricSeriesDetailV2, PersonSummary, Result, ReviewIssue, SetConceptMappingInput, UpdateReportMetadataInput } from '@contracts';
 import { assessmentChangeLabel } from '@contracts';
 import { StatusBadge } from '../../components/StatusBadge.js';
 import { scrollToReadingSection } from '../../components/reading-navigation.js';
@@ -16,7 +16,7 @@ import { HealthImprovementRoute } from './HealthImprovementRoute.js';
 import { dailyLifeContent, type DailyLifeItem } from './daily-life-content.js';
 import { assessmentOverviewText } from './assessment-overview-text.js';
 import { sortSystemsByAttention, systemReadingStatus } from './system-reading-status.js';
-import { groupMetricSeries, isUnprovidedResult } from './metric-presentation.js';
+import { groupMetricSeries, isUnprovidedResult, referenceRangeStatusLabel } from './metric-presentation.js';
 import { actionStatusLabel, additionalMemberText, adoptedActionTitle, bodySystemNames, eventSourceGroups, isReportAdviceName, memberActionFirstStep, memberEventSummary, memberText, reportDateLabel, reportDates, reportPlanSource, savedActionTitle, uniqueMemberTexts, type MemberQuestionPrompt } from './member-content.js';
 
 type EvidenceRequest = {
@@ -46,6 +46,29 @@ const eventTypeLabels: Record<HealthEventV2['type'], string> = {
   checkup: '体检', laboratory: '检验', imaging: '影像', outpatient: '门诊', inpatient: '住院',
   self_measurement: '本人测量', manual_note: '本人补充', other: '检查'
 };
+
+const manualNoteKindLabels: Record<ManualNote['kind'], string> = {
+  history: '既往病史',
+  allergy: '过敏情况',
+  medication: '用药情况',
+  self_measurement: '居家测量',
+  goal: '健康目标',
+  constraint: '行动限制',
+  free_text: '症状与补充'
+};
+
+function manualNoteTitle(note: ManualNote): string {
+  if (note.kind === 'self_measurement' && note.structuredFields?.measurementName?.trim()) {
+    const val = note.structuredFields.value?.trim() ?? '';
+    const unit = note.structuredFields.unit?.trim() ? ` ${note.structuredFields.unit.trim()}` : '';
+    return `${note.structuredFields.measurementName.trim()}${val ? `：${val}${unit}` : ''}`;
+  }
+  return note.structuredFields?.title?.trim() || manualNoteKindLabels[note.kind] || '本人补充';
+}
+
+function manualNoteDateLabel(note: ManualNote): string {
+  return note.effectiveDate ?? note.recordedAt.slice(0, 10);
+}
 
 export function systemStatusLabel(system: BodySystemSummaryV2): string {
   return systemReadingStatus(system).label;
@@ -379,6 +402,15 @@ function SystemDetail({ detail, assessment, sourceDates, search, onSearch, selec
   </section>;
 }
 
+function ReportReferenceDetails({ referenceRangeStatus, detectionLimitRaw }: {
+  referenceRangeStatus?: HealthEventDetailV2['findings'][number]['referenceRangeStatus'];
+  detectionLimitRaw?: string | undefined;
+}) {
+  const label = referenceRangeStatusLabel(referenceRangeStatus);
+  return <>{label && <small>{label}</small>}{detectionLimitRaw !== undefined
+    && <small>报告检测下限 {detectionLimitRaw}</small>}</>;
+}
+
 function AdoptedActionCard({ action }: { action: LifestylePlanV2['adoptedActions'][number] }) {
   const title = adoptedActionTitle(action);
   // 具体做法已由服务区分 AI 派生正文和本人输入；目标、负责人、备注及进度原样显示。
@@ -507,7 +539,7 @@ function LifestyleProposalCard({ proposal: originalProposal, index, busy, canAdo
   </article>;
 }
 
-export function MemberProfileV2({ snapshot, person, onSelectPerson, onOpenEvidence, onAddPerson, onEditPerson, onArchivedPeople, onUploadReports, onAddNote, onExport, onRefreshAssessment, onCorrectDocumentDate, onExcludeDocument, onReincludeDocument, onDeleteDocument, onDeletedDocuments }: {
+export function MemberProfileV2({ snapshot, person, onSelectPerson, onOpenEvidence, onAddPerson, onEditPerson, onArchivedPeople, onUploadReports, onAddNote, onEditNote, onDeleteNote, onConfirmIdentity, onReassignIdentity, onExport, onRefreshAssessment, onCorrectDocumentDate, onExcludeDocument, onReincludeDocument, onDeleteDocument, onDeletedDocuments }: {
   snapshot: DashboardSnapshot;
   person: PersonSummary;
   onSelectPerson(id: string): void;
@@ -517,6 +549,10 @@ export function MemberProfileV2({ snapshot, person, onSelectPerson, onOpenEviden
   onArchivedPeople(): void;
   onUploadReports(personId: string): void;
   onAddNote(question?: MemberQuestionPrompt): void;
+  onEditNote?(note: ManualNote): void;
+  onDeleteNote?(note: ManualNote): void;
+  onConfirmIdentity?(review: ReviewIssue): void;
+  onReassignIdentity?(review: ReviewIssue): void;
   onExport(): void;
   onRefreshAssessment(): void;
   onCorrectDocumentDate?(document: InboxItem): void;
@@ -900,6 +936,16 @@ export function MemberProfileV2({ snapshot, person, onSelectPerson, onOpenEviden
     return { ...action, title, status: saved?.status ?? adopted?.status ?? action.status };
   });
   const personDocuments = snapshot.inbox.filter((document) => document.personId === person.id);
+  const personNotes = (snapshot.notes ?? []).filter((note) => note.personId === person.id);
+  const personDocumentIds = new Set(personDocuments.map((document) => document.id));
+  const openIdentityReviews = (snapshot.reviews ?? []).filter((review) =>
+    review.resolutionStatus === 'open'
+    && (review.kind === 'person_conflict' || (review.reasonCodes ?? []).some((code) => code.includes('person') || code.includes('identity') || code.includes('name_mismatch')))
+    && (
+      review.personId === person.id
+      || Boolean(review.documentId && personDocumentIds.has(review.documentId))
+    )
+  );
   const filteredEvents = events.filter((event) => (
     (eventType === 'all' || event.type === eventType)
     && (eventSystem === 'all' || event.systemIds.includes(eventSystem))
@@ -964,6 +1010,20 @@ export function MemberProfileV2({ snapshot, person, onSelectPerson, onOpenEviden
 
   return <div className="page-stack member-profile-v2">
     <MemberHeader snapshot={snapshot} person={person} onSelectPerson={onSelectPerson} onAddPerson={onAddPerson} onEditPerson={onEditPerson} onArchivedPeople={onArchivedPeople} onUploadReports={onUploadReports} onAddNote={onAddNote} onExport={onExport} onRefreshAssessment={onRefreshAssessment} />
+    <div className="medical-disclaimer-banner" role="note" aria-label="医疗参考说明">
+      <ShieldCheck size={18} aria-hidden="true" />
+      <span>以下内容由 AI 辅助整理自您的检查原件，仅供家庭健康参考，不构成医疗诊断、处方或调药依据；如有胸痛、呼吸困难等急症请立即就医。</span>
+    </div>
+    {openIdentityReviews.map((review) => <section className="identity-mismatch-banner" key={review.id} role="region" aria-label="报告身份核对提醒">
+      <div className="identity-mismatch-banner__body">
+        <strong>发现报告上的姓名与「{person.displayName}」不一致，请确认归属</strong>
+        <p>{review.title}{review.reportedName ? `（报告姓名：${review.reportedName}）` : ''}。为避免不同家人的检查记录混在一起，确认后才会纳入健康档案。</p>
+      </div>
+      {(onConfirmIdentity || onReassignIdentity) && <div className="identity-mismatch-banner__actions">
+        {onConfirmIdentity && <button className="primary-button" onClick={() => onConfirmIdentity(review)}>确认是同一人（记住此报告姓名）</button>}
+        {onReassignIdentity && <button className="secondary-button" onClick={() => onReassignIdentity(review)}>改归给其他家庭成员</button>}
+      </div>}
+    </section>)}
     {person.acceptedFactCount > 0 && person.derivedStatus !== 'current'
       && !snapshot.jobs.some((job) => (job.personId ? job.personId === person.id : job.personLabel === person.displayName)
         && ['queued', 'running', 'waiting_auth', 'waiting_quota', 'waiting_user', 'retry_wait'].includes(job.status))
@@ -1001,7 +1061,9 @@ export function MemberProfileV2({ snapshot, person, onSelectPerson, onOpenEviden
         {!overallExpanded && assessmentOverviewText(overview.overview).length > 320 && <ReadingPriorityPreview issues={priorityIssues} onSelectSystem={openPrioritySystem} />}
         {(overallExpanded || assessmentOverviewText(overview.overview).length <= 320) && <p className="overall-health-summary">{assessmentOverviewText(overview.overview)}</p>}
         {assessmentOverviewText(overview.overview).length > 320 && <button className="overall-health-expand" aria-expanded={overallExpanded} onClick={() => setOverallExpanded((value) => !value)}>{overallExpanded ? '收起完整整体情况' : '展开完整整体情况'}<ChevronDown size={16} /></button>}
-      </>}{!assessment && systems.some((system) => system.analysisStatus === 'stale') && <p>此前的解读可在“身体与指标”中回看，请结合资料日期理解。</p>}<small>{overview.latestClinicalDate ? `有明确检查日期的资料截至 ${overview.latestClinicalDate}` : '报告时间见各份资料'}</small></div></section>
+      </>}{!assessment && systems.some((system) => system.analysisStatus === 'stale') && <p>此前的解读可在“身体与指标”中回看，请结合资料日期理解。</p>}
+        {Boolean(overview.unresolvedReportCount) && <p className="muted-copy">有 {overview.unresolvedReportCount} 份资料包含待确认内容。{assessment && '健康解读基于已确认的内容。'}</p>}
+        <small>{overview.latestClinicalDate ? `有明确检查日期的资料截至 ${overview.latestClinicalDate}` : '报告时间见各份资料'}</small></div></section>
       {systems.length > 0 && <div className="panel wide-panel reading-map-panel"><ReadingHealthMap systems={systems} onSelectSystem={openPrioritySystem} /></div>}
       {priorityIssues.length > 0 && <section className="panel result-first-section"><div className="panel__heading"><div><span className="eyebrow">最值得先看</span><h2>优先关注</h2></div></div><div className="priority-issue-list">{visiblePriorityIssues.map((issue) => <PriorityIssueCard key={issue.id} issue={issue} onSelectSystem={openPrioritySystem} />)}</div>{remainingPriorityIssues.length > 0 && <details className="priority-issue-overflow"><summary>查看其他关注事项（{remainingPriorityIssues.length}项）</summary><div className="priority-issue-list">{remainingPriorityIssues.map((issue) => <PriorityIssueCard key={issue.id} issue={issue} onSelectSystem={openPrioritySystem} />)}</div></details>}</section>}
       {overview.importantChanges.some((change) => memberText(change.title)) && <section className="panel result-first-section"><div className="panel__heading"><div><span className="eyebrow">和以前相比</span><h2>有意义的变化</h2></div></div><div className="important-change-list">{overview.importantChanges.filter((change) => memberText(change.title)).map((change) => <button key={change.id} onClick={() => { chooseSystem(change.systemId); setTab('body'); }}><span><strong>{memberText(change.title)}</strong>{additionalMemberText(change.meaning, [memberText(change.title)]) && <p>{additionalMemberText(change.meaning, [memberText(change.title)])}</p>}</span><ChevronRight size={18} /></button>)}</div></section>}
@@ -1020,6 +1082,31 @@ export function MemberProfileV2({ snapshot, person, onSelectPerson, onOpenEviden
             <button key={system.id} onClick={() => { chooseSystem(system.id); setTab('body'); }}>{system.shortName}<ChevronRight size={16} /></button>)}</div>
         </details>}
       </section>}
+      <section className="panel manual-notes-section" aria-label="本人补充情况">
+        <div className="panel__heading">
+          <div><span className="eyebrow">本人记录</span><h3>本人补充情况（用药 / 过敏 / 既往史 / 居家测量）</h3></div>
+          <button className="secondary-button" onClick={() => onAddNote()}><Plus size={16} aria-hidden="true" /> 新增补充</button>
+        </div>
+        {personNotes.length > 0 ? <div className="manual-notes-list">
+          {personNotes.map((note) => {
+            const title = manualNoteTitle(note);
+            return <div className="manual-note-card" key={note.id}>
+            <div className="manual-note-card__main">
+              <div className="manual-note-card__meta">
+                <StatusBadge tone="neutral">{manualNoteKindLabels[note.kind] ?? '本人补充'}</StatusBadge>
+                <span>{manualNoteDateLabel(note)}</span>
+              </div>
+              <strong>{title}</strong>
+              <p>{note.immutableText}</p>
+            </div>
+            {(onEditNote || onDeleteNote) && <div className="manual-note-card__actions">
+              {onEditNote && <button className="secondary-button" aria-label={`编辑补充记录：${title}`} onClick={() => onEditNote(note)}><Pencil size={15} aria-hidden="true" /> 编辑更正</button>}
+              {onDeleteNote && <button className="text-button is-danger" aria-label={`删除补充记录：${title}`} onClick={() => onDeleteNote(note)}><Trash2 size={15} aria-hidden="true" /> 删除</button>}
+            </div>}
+          </div>;
+          })}
+        </div> : <p className="muted-copy">还没有本人补充记录。可记录正在服用的药物、过敏史、既往病史或居家自测血压血糖，方便综合参考。</p>}
+      </section>
       <section className="panel"><div className="panel__heading"><h3>最近检查事件</h3><button className="text-button" onClick={() => setTab('timeline')}>查看全部</button></div>{overview.recentChanges.length > 0 ? <div className="recent-event-list">{overview.recentChanges.map((change) => <button key={change.id} onClick={() => setTab('timeline')}><CalendarClock size={18} /><span><strong>{change.title}</strong><small>{reportDateLabel(eventsById.get(change.id)?.time.displayLabel ?? change.date)} · {memberEventSummary(change.detail)}</small></span><ChevronRight size={16} /></button>)}</div> : <p className="muted-copy">还没有可归入时间线的检查事件。</p>}</section>
       <section className="panel"><div className="panel__heading"><h3>接下来</h3><button className="text-button" onClick={() => setTab('guidance')}>日常生活与安排</button></div>{nextActions.length > 0 ? <div className="recent-event-list">{nextActions.map((action) => <div key={action.id}><Check size={17} /><span><strong>{action.title}</strong><small>{actionStatusLabel(action.status)}</small></span></div>)}</div> : <p className="muted-copy">目前没有待办事项。</p>}</section>
     </div>}
@@ -1038,6 +1125,16 @@ export function MemberProfileV2({ snapshot, person, onSelectPerson, onOpenEviden
       {memberEventSummary(selectedEvent.summary) && <p className="body-copy">{memberEventSummary(selectedEvent.summary)}</p>}
       {selectedEvent.systemIds.length > 0 && <div className="event-system-links"><span><strong>这次检查涉及</strong></span><div>{selectedEvent.systemIds.map((systemId) => <button key={systemId} className="secondary-button" onClick={() => { chooseSystem(systemId); setTab('body'); }}>{systems.find((system) => system.id === systemId)?.shortName ?? bodySystemNames[systemId]}<ChevronRight size={15} /></button>)}</div></div>}
       {selectedEvent.reportId && <div className="event-metadata-actions"><button className="secondary-button" onClick={() => { setEditingEventMetadata((value) => !value); setEventMetadataError(false); }} disabled={eventMetadataBusy}>{editingEventMetadata ? '收起修正' : '修正报告信息'}</button>{selectedEvent.metadataCanUndo && <button className="text-button" onClick={undoEventMetadata} disabled={eventMetadataBusy}>撤销上次修正</button>}</div>}
+      {(() => {
+        const matchedNote = selectedEvent.id.startsWith('event-manual-note-')
+          ? personNotes.find((note) => `event-manual-note-${note.id}` === selectedEvent.id)
+          : null;
+        if (!matchedNote || (!onEditNote && !onDeleteNote)) return null;
+        return <div className="event-metadata-actions">
+          {onEditNote && <button className="secondary-button" onClick={() => onEditNote(matchedNote)}><Pencil size={15} aria-hidden="true" /> 编辑这条补充</button>}
+          {onDeleteNote && <button className="text-button is-danger" onClick={() => onDeleteNote(matchedNote)}><Trash2 size={15} aria-hidden="true" /> 删除这条补充</button>}
+        </div>;
+      })()}
       {editingEventMetadata && <ReportMetadataEditor event={selectedEvent} busy={eventMetadataBusy} failed={eventMetadataError} onCancel={() => setEditingEventMetadata(false)} onSave={saveEventMetadata} />}
       {canOrganizeEvent && <details className="event-organizer">
         <summary>整理这次检查的报告（可选）</summary>
@@ -1053,11 +1150,11 @@ export function MemberProfileV2({ snapshot, person, onSelectPerson, onOpenEviden
         <div className="system-section-heading"><div><h3>检查结果</h3><p>{selectedEvent.findings.length > eventFindingPreviewLimit && !showAllEventFindings ? `先显示 ${visibleEventFindings.length} 条，已包含全部原报告留意项。` : '按项目各自的检查日期列出，保留原始结果和单位。'}</p></div><StatusBadge tone="neutral">{selectedEvent.findings.length} 条</StatusBadge></div>
         {eventFindingDateGroups.map((group) => <section key={group.key} aria-label={`检查结果 · ${reportDateLabel(group.label)}`}>
           <div className="system-section-heading"><h4>{reportDateLabel(group.label)}</h4><StatusBadge tone="neutral">{group.findings.length} 条</StatusBadge></div>
-          <div className="event-detail__facts">{group.findings.map((finding) => <div key={finding.id} className={['high', 'low', 'positive'].includes(finding.abnormalFlag) ? 'is-attention' : ''}><span>{finding.label}</span><strong>{finding.value}</strong>{isReportAdviceName(finding.label) && <small>报告中的医生建议 · {reportDateLabel(group.label)}</small>}{['high', 'low', 'positive'].includes(finding.abnormalFlag) && <small>原报告标记需留意</small>}<FindingSourceLinks label={finding.label} sources={selectedEvent.evidence.filter((source) => source.observationId === finding.id)} onOpenEvidence={onOpenEvidence} /></div>)}</div>
+          <div className="event-detail__facts">{group.findings.map((finding) => <div key={finding.id} className={['high', 'low', 'positive'].includes(finding.abnormalFlag) ? 'is-attention' : ''}><span>{finding.label}</span><strong>{finding.value}</strong><ReportReferenceDetails {...finding} />{isReportAdviceName(finding.label) && <small>报告中的医生建议 · {reportDateLabel(group.label)}</small>}{['high', 'low', 'positive'].includes(finding.abnormalFlag) && <small>原报告标记需留意</small>}<FindingSourceLinks label={finding.label} sources={selectedEvent.evidence.filter((source) => source.observationId === finding.id)} onOpenEvidence={onOpenEvidence} /></div>)}</div>
         </section>)}
         {selectedEvent.findings.length > previewEventFindings.length && <button className="secondary-button event-findings-toggle" onClick={() => setShowAllEventFindings((value) => !value)}>{showAllEventFindings ? '收起完整结果' : `查看全部 ${selectedEvent.findings.length} 条结果`}</button>}
       </section>}
-      {selectedEvent.historicalReferences.length > 0 && <section className="historical-reference-section"><div className="system-section-heading"><div><h3>本报告引用的历史结果</h3><p>这些数值来自当前报告的历史对比栏，不表示当时在当前机构完成检查。</p></div><StatusBadge tone="info">历史引用</StatusBadge></div>{selectedEvent.historicalReferences.map((reference) => <article key={`${reference.sourceReportTitle}-${reference.time.value}`}><header><strong>{reportDateLabel(reference.time.displayLabel)}</strong><small>由《{reference.sourceReportTitle}》引用</small></header><div className="event-detail__facts">{reference.findings.map((finding) => <div key={finding.id}><span>{finding.label}</span><strong>{finding.value}</strong><button className="evidence-link" onClick={() => onOpenEvidence(evidenceRequest(`${finding.label}历史依据`, finding.evidence))}>查看依据</button></div>)}</div></article>)}</section>}
+      {selectedEvent.historicalReferences.length > 0 && <section className="historical-reference-section"><div className="system-section-heading"><div><h3>本报告引用的历史结果</h3><p>这些数值来自当前报告的历史对比栏，不表示当时在当前机构完成检查。</p></div><StatusBadge tone="info">历史引用</StatusBadge></div>{selectedEvent.historicalReferences.map((reference) => <article key={`${reference.sourceReportTitle}-${reference.time.value}`}><header><strong>{reportDateLabel(reference.time.displayLabel)}</strong><small>由《{reference.sourceReportTitle}》引用</small></header><div className="event-detail__facts">{reference.findings.map((finding) => <div key={finding.id}><span>{finding.label}</span><strong>{finding.value}</strong><ReportReferenceDetails {...finding} /><button className="evidence-link" onClick={() => onOpenEvidence(evidenceRequest(`${finding.label}历史依据`, finding.evidence))}>查看依据</button></div>)}</div></article>)}</section>}
       <div className="system-section-heading"><div><h3>来源与附件</h3></div><StatusBadge tone="neutral">{sourceGroups.length} 处</StatusBadge></div>
       <div className="evidence-source-list">{sourceGroups.map((group) => {
         const source = group.sources[0]!;
@@ -1100,5 +1197,6 @@ export function MemberProfileV2({ snapshot, person, onSelectPerson, onOpenEviden
       <div className="dialog-actions"><button className="secondary-button" onClick={onDeletedDocuments}>查看已删除资料记录</button></div>
     </section>}
     </div>
+    {snapshot.privacyNotice && <footer className="member-privacy-footnote">{snapshot.privacyNotice}</footer>}
   </div>;
 }

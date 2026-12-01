@@ -1,29 +1,44 @@
 appId: com.familyhealth.desktop
 productName: 家庭健康看板
 afterPack: scripts/after-pack.mjs
+afterSign: scripts/notarize.mjs
 npmRebuild: false
+electronLanguages:
+  - zh-CN
+  - en-US
 directories:
   output: release
 files:
   - out/**/*
   - package.json
+  - LICENSE
   - docs/THIRD_PARTY_NOTICES.md
+  - docs/LEGAL_NOTICES.md
 extraResources:
-  - from: .runtime-stage/vision
-    to: runtime/vision
   - from: .runtime-stage/codex
     to: runtime/codex
   - from: .runtime-stage/libreoffice
     to: runtime/libreoffice
+  - from: node_modules/pdfjs-dist/cmaps
+    to: pdfjs-cmaps
+  - from: LICENSE
+    to: LICENSE
+  - from: docs/THIRD_PARTY_NOTICES.md
+    to: THIRD_PARTY_NOTICES.md
+  - from: docs/LEGAL_NOTICES.md
+    to: LEGAL_NOTICES.md
 asarUnpack:
   - node_modules/better-sqlite3/**/*
   - node_modules/@napi-rs/canvas*/**/*
+  - node_modules/libheif-js/**/*
 mac:
   icon: build/icon.png
   category: public.app-category.healthcare-fitness
+  hardenedRuntime: true
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.inherit.plist
   target:
     - target: dmg
-  hardenedRuntime: true
 win:
   icon: build/icon.png
   target:

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ANTIGRAVITY_MODEL_OPTIONS,
   isAntigravityModelId,
@@ -22,6 +22,8 @@ import { encodeDirectOriginalReading, encodeDirectOriginalRepair } from './direc
 import { ProcessingJobRunner } from './job-runner.js';
 import { expandMemberEvidence } from './member-evidence-transport.js';
 import { PersonalWorkspaceService } from './workspace-service.js';
+import { healthAccountFingerprint, stableHash } from '@core';
+import { CodexTurnFailure } from './codex-turn-failure.js';
 
 const directories: string[] = [];
 const services: PersonalWorkspaceService[] = [];
@@ -33,10 +35,14 @@ afterEach(() => {
 
 class FakeCodexClient extends EventEmitter {
   authenticated = true;
+  usedPercent = 10;
+  requests: string[] = [];
   async initialize() {
     return {};
   }
   async request<T>(method: string): Promise<T> {
+    this.requests.push(method);
+    if (method === 'account/logout') { this.authenticated = false; return {} as T; }
     if (method === 'account/read') {
       return {
         account: this.authenticated ? { type: 'chatgpt', email: 'masked@example.com', planType: 'plus' } : null,
@@ -44,7 +50,7 @@ class FakeCodexClient extends EventEmitter {
       } as T;
     }
     if (method === 'account/rateLimits/read') {
-      return { rateLimits: { primary: { usedPercent: 10, resetsAt: 2_000_000_000 }, secondary: null } } as T;
+      return { rateLimits: { primary: { usedPercent: this.usedPercent, resetsAt: 2_000_000_000 }, secondary: null } } as T;
     }
     if (method === 'model/list') {
       return {
@@ -70,6 +76,24 @@ class FakeCodexClient extends EventEmitter {
     return {} as T;
   }
   shutdown() {}
+}
+
+const agyModel = 'gemini-3.8-flash';
+const agyResult = { threadId: 'synthetic-agy', turnId: 'one', rawOutput: '{"ok":true}', parsedOutput: { ok: true },
+  inputTokens: 1, outputTokens: 1, cachedInputTokens: 0 };
+const agyTurn = { prompt: '合成测试，不含真实健康数据', aiPreferences: { modelId: agyModel, reasoningEffort: 'high' as const },
+  outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'], additionalProperties: false } };
+function providerRuntime(overrides: Partial<ConstructorParameters<typeof CodexRuntimeManager>[0]> = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'agy-provider-regression-'));
+  directories.push(root);
+  const executable = join(root, 'codex');
+  writeFileSync(executable, '#!/bin/sh\n', { mode: 0o700 });
+  const client = new FakeCodexClient();
+  const runner = vi.fn(async () => agyResult);
+  const manager = new CodexRuntimeManager({ executable, runtimeVersion: 'synthetic-codex-version',
+    codexHome: join(root, 'codex-home'), workingDirectory: join(root, 'work'),
+    createClient: () => client as never, runAntigravityTurn: runner, ...overrides });
+  return { manager, client, runner };
 }
 
 function promptValue<T>(prompt: string, key: string, nextKey?: string): T {
@@ -371,7 +395,7 @@ describe('Antigravity 全链路双 Provider 运行时与契约', () => {
     expect(completedResponses).toHaveLength(1);
   });
 
-  it('当用户选择 Antigravity 模型时，原件提取(P01/P03)与成员综合(P02/P04)全链路均通过 Antigravity 模型入库并发布', async () => {
+  it.each([100, 10, null])('Codex 额度=%s 时，Antigravity 独立授权后完成 P01/P03/P02/P04 入库发布', async (codexQuota) => {
     const root = mkdtempSync(join(tmpdir(), 'family-health-agy-e2e-'));
     directories.push(root);
     const service = new PersonalWorkspaceService(root, 'Antigravity全链路工作区', () => new Date('2026-10-14T00:00:00Z'),
@@ -380,6 +404,7 @@ describe('Antigravity 全链路双 Provider 运行时与契约', () => {
     const personId = service.ensurePrimaryMember({ displayName: '测试成员', relation: '本人' });
 
     const account: AccountState = {
+      provider: 'antigravity',
       status: 'connected',
       displayLabel: 'Antigravity CLI',
       quota: { status: 'unknown', primaryUsedPercent: null, secondaryUsedPercent: null, resetsAt: null },
@@ -452,11 +477,22 @@ describe('Antigravity 全链路双 Provider 运行时与契约', () => {
       }
     } as unknown as CodexRuntimeManager;
 
-    await new ProcessingJobRunner(runtime, () => ({
+    const { manager, client } = providerRuntime({ runAntigravityTurn: async input => {
+      const { imagePaths, ...rest } = input;
+      const result = await runtime.runStructuredTurn({ ...rest, ...(imagePaths ? { imagePaths: [...imagePaths] } : {}) });
+      return { ...agyResult, threadId: result.threadId, turnId: result.turnId,
+        parsedOutput: result.output, rawOutput: JSON.stringify(result.output) };
+    } });
+    client.authenticated = codexQuota !== null;
+    client.usedPercent = codexQuota ?? 0;
+    await manager.start();
+    expect(manager.getState(agyModel)).toMatchObject({ provider: 'antigravity', status: 'connected', quota: { status: 'unknown' } });
+    await new ProcessingJobRunner(manager, () => ({
       modelId: 'gemini-3.8-flash',
       reasoningEffort: 'high',
       webSearchEnabled: false
     })).runAvailableJobs(service.store);
+    manager.shutdown();
 
     expect(stages).toEqual([
       { stage: 'P01', modelId: 'gemini-3.8-flash', reasoningEffort: 'high' },
@@ -499,6 +535,7 @@ describe('Antigravity 全链路双 Provider 运行时与契约', () => {
     services.push(service);
     const personId = service.ensurePrimaryMember({ displayName: '测试成员', relation: '本人' });
     const account: AccountState = {
+      provider: 'antigravity',
       status: 'connected', displayLabel: 'Antigravity CLI',
       quota: { status: 'unknown', primaryUsedPercent: null, secondaryUsedPercent: null, resetsAt: null },
       runtimeVersion: 'antigravity-cli', lastCheckedAt: '2026-10-14T00:00:00Z'
@@ -516,5 +553,93 @@ describe('Antigravity 全链路双 Provider 运行时与契约', () => {
       const attempts = db.prepare('SELECT error_code FROM job_attempts').all() as Array<{ error_code: string | null }>;
       expect(attempts.map((attempt) => attempt.error_code)).toContain('CONSENT_RECIPIENT_MISMATCH');
     } finally { db.close(); }
+  });
+});
+
+
+describe('服务方账户与操作隔离', () => {
+  it('授权指纹区分服务方，并保留旧 Codex 指纹兼容性', () => {
+    const { manager } = providerRuntime();
+    const agy = manager.getState(agyModel);
+    const codex = { ...agy, provider: 'codex' as const };
+    expect(healthAccountFingerprint(agy)).not.toBe(healthAccountFingerprint(codex));
+    expect(healthAccountFingerprint(codex)).toBe(stableHash({ provider: 'codex-chatgpt', displayLabel: codex.displayLabel }));
+    const { provider: _provider, ...legacy } = codex;
+    expect(healthAccountFingerprint(legacy)).toBe(healthAccountFingerprint(codex));
+    manager.shutdown();
+  });
+
+  it('没有 Codex 运行时也可调用 Antigravity；不能伪造 Codex 登录或剩余额度', async () => {
+    const { manager, runner, client } = providerRuntime({ executable: null });
+    expect(manager.getState()).toMatchObject({ provider: 'codex', status: 'error' });
+    expect(await manager.refreshAccount(agyModel)).toMatchObject({ provider: 'antigravity', status: 'connected', quota: { status: 'unknown' } });
+    await expect(manager.runStructuredTurn(agyTurn)).resolves.toMatchObject({ output: { ok: true } });
+    expect(runner).toHaveBeenCalledTimes(1);
+    expect(client.requests).toEqual([]);
+    manager.shutdown();
+  });
+
+  it('暂停、刷新及重新启用 Antigravity 均不调用 Codex 登录/退出接口', async () => {
+    const { manager, client, runner } = providerRuntime();
+    await manager.start();
+    const codex = manager.getState();
+    client.requests = [];
+    expect(await manager.logout(agyModel)).toMatchObject({ status: 'disconnected', provider: 'antigravity' });
+    expect(await manager.refreshAccount(agyModel)).toMatchObject({ status: 'disconnected' });
+    await expect(manager.runStructuredTurn(agyTurn)).rejects.toThrow('CODEX_AUTH_REQUIRED');
+    expect(runner).not.toHaveBeenCalled();
+    expect(await manager.startLogin(agyModel)).toBeNull();
+    await expect(manager.runStructuredTurn(agyTurn)).resolves.toMatchObject({ output: { ok: true } });
+    expect(manager.getState()).toEqual(codex);
+    expect(client.requests).toEqual([]);
+    manager.shutdown();
+  });
+
+  it('已持久化的本应用暂停状态在下次启动仍然生效', async () => {
+    const { manager, runner } = providerRuntime({ antigravityEnabled: false });
+    expect(await manager.refreshAccount(agyModel)).toMatchObject({ status: 'disconnected' });
+    await expect(manager.runStructuredTurn(agyTurn)).rejects.toThrow('CODEX_AUTH_REQUIRED');
+    expect(runner).not.toHaveBeenCalled();
+    manager.shutdown();
+  });
+
+  it.each(['logout', 'closed'] as const)('Codex %s 不取消正在运行的 Antigravity 请求', async event => {
+    let complete!: (value: typeof agyResult) => void;
+    const runner = vi.fn(() => new Promise<typeof agyResult>(resolve => { complete = resolve; }));
+    const { manager, client } = providerRuntime({ runAntigravityTurn: runner });
+    await manager.start();
+    const pending = manager.runStructuredTurn(agyTurn);
+    await vi.waitFor(() => expect(runner).toHaveBeenCalledTimes(1));
+    if (event === 'closed') client.emit('closed', new Error('CODEX_RUNTIME_EXITED'));
+    else await manager.logout();
+    complete(agyResult);
+    await expect(pending).resolves.toMatchObject({ output: { ok: true } });
+    expect(manager.getState(agyModel)).toMatchObject({ status: 'connected', quota: { status: 'unknown' } });
+    manager.shutdown();
+  });
+
+  it.each([
+    { code: 'CODEX_TURN_FAILED', serviceCode: 'authentication_error', httpStatus: 401, status: 'expired', quota: 'unknown' },
+    { code: 'CODEX_QUOTA_EXHAUSTED', serviceCode: 'quota_exceeded', httpStatus: 429, status: 'connected', quota: 'exhausted' },
+    { code: 'CODEX_RATE_LIMITED', serviceCode: 'rate_limit_exceeded', httpStatus: 429, status: 'connected', quota: 'unknown' }
+  ])('Antigravity $serviceCode 只更新自己的状态，刷新不能伪造恢复', async failure => {
+    const { manager, client } = providerRuntime({ runAntigravityTurn: async () => { throw new CodexTurnFailure(failure); } });
+    await manager.start();
+    const codex = manager.getState();
+    await expect(manager.runStructuredTurn(agyTurn)).rejects.toMatchObject({ message: failure.code });
+    client.requests = [];
+    expect(await manager.refreshAccount(agyModel)).toMatchObject({ status: failure.status, quota: { status: failure.quota } });
+    expect(manager.getState()).toEqual(codex);
+    expect(client.requests).toEqual([]);
+    manager.shutdown();
+  });
+
+  it('Antigravity 拒绝带有 Codex 授权指纹的请求', async () => {
+    const { manager, runner } = providerRuntime();
+    await manager.start();
+    await expect(manager.runStructuredTurn({ ...agyTurn, expectedAccountFingerprint: healthAccountFingerprint(manager.getState()) }))
+      .rejects.toThrow('JOB_AUTH_ACCOUNT_CHANGED');
+    expect(runner).not.toHaveBeenCalled();
+    manager.shutdown();
   });
 });

@@ -1,10 +1,30 @@
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { createCanvas } from '@napi-rs/canvas';
+import iconv from 'iconv-lite';
 import { afterEach, describe, expect, it } from 'vitest';
 import JSZip from 'jszip';
-import { assertImagePixelLimit, assertPathWithinRoot, assertSafeInboxDirectory, buildDocxManifest, buildHeicManifest, buildImageManifest, buildPdfManifest, buildTextManifest, decodeText, detectInput, isStableFile, readRasterDimensions, renderDocxImagesToFiles, renderHeicImagesToPngs, renderPdfPagesToPngs } from './index.js';
+import {
+  assertImagePixelLimit,
+  assertPathWithinRoot,
+  assertSafeInboxDirectory,
+  buildDocxManifest,
+  buildHeicManifest,
+  buildImageManifest,
+  buildPdfManifest,
+  buildTextManifest,
+  decodeText,
+  detectInput,
+  isStableFile,
+  openPdfDocument,
+  readRasterDimensions,
+  renderDocxImagesToFiles,
+  renderHeicImagesToPngs,
+  renderPdfPagesToPngs,
+  resolvePdfJsAssetPaths
+} from './index.js';
 
 const temporary: string[] = [];
 const require = createRequire(import.meta.url);
@@ -244,6 +264,95 @@ describe('格式和证据预处理', () => {
   it('文件稳定性要求大小和修改时间均不再变化', () => {
     expect(isStableFile({ size: 10, mtimeMs: 1 }, { size: 10, mtimeMs: 1 }, 5_000)).toBe(true);
     expect(isStableFile({ size: 10, mtimeMs: 1 }, { size: 11, mtimeMs: 2 }, 5_000)).toBe(false);
+  });
+
+  it('PDF 资源路径自动指向本地 cmaps 与 standard_fonts 且兼容打包 resourcesPath 回退', () => {
+    const resolved = resolvePdfJsAssetPaths();
+    expect(resolved.cMapUrl.endsWith('/cmaps/')).toBe(true);
+    expect(resolved.standardFontDataUrl.endsWith('/standard_fonts/')).toBe(true);
+    expect(existsSync(resolved.cMapUrl)).toBe(true);
+    expect(existsSync(resolved.standardFontDataUrl)).toBe(true);
+
+    const fakeResources = mkdtempSync(join(tmpdir(), 'family-health-pdfjs-res-'));
+    temporary.push(fakeResources);
+    const unpackedCmaps = join(fakeResources, 'app.asar.unpacked', 'node_modules', 'pdfjs-dist', 'cmaps');
+    mkdirSync(unpackedCmaps, { recursive: true });
+    writeFileSync(join(unpackedCmaps, 'UniGB-UCS2-H.bcmap'), 'stub');
+    const withOverride = resolvePdfJsAssetPaths(fakeResources);
+    expect(withOverride.cMapUrl.endsWith('/cmaps/')).toBe(true);
+
+    const packagedExtraResources = mkdtempSync(join(tmpdir(), 'family-health-pdfjs-extra-'));
+    temporary.push(packagedExtraResources);
+    const directCmaps = join(packagedExtraResources, 'pdfjs-cmaps');
+    mkdirSync(directCmaps, { recursive: true });
+    writeFileSync(join(directCmaps, 'UniGB-UCS2-H.bcmap'), 'stub');
+    const withPackagedExtra = resolvePdfJsAssetPaths(packagedExtraResources);
+    expect(withPackagedExtra.cMapUrl.endsWith('/pdfjs-cmaps/')).toBe(true);
+  });
+
+  it('加密 PDF 明确抛出 PDF_PASSWORD_REQUIRED，避免笼统崩溃', async () => {
+    const objects = [
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 160] >>',
+      '<< /Filter /Standard /V 1 /R 2 /O (00000000000000000000000000000000) /U (00000000000000000000000000000000) /P -4 >>'
+    ];
+    let body = '%PDF-1.4\n';
+    const offsets = [0];
+    objects.forEach((object, index) => {
+      offsets.push(Buffer.byteLength(body));
+      body += `${index + 1} 0 obj\n${object}\nendobj\n`;
+    });
+    const xrefOffset = Buffer.byteLength(body);
+    body += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+    body += offsets.slice(1).map((offset) => `${String(offset).padStart(10, '0')} 00000 n \n`).join('');
+    body += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R /Encrypt 4 0 R /ID [(0123456789abcdef) (0123456789abcdef)] >>\nstartxref\n${xrefOffset}\n%%EOF`;
+    const encryptedPdf = Buffer.from(body, 'latin1');
+
+    await expect(openPdfDocument(encryptedPdf)).rejects.toThrow('PDF_PASSWORD_REQUIRED');
+    await expect(buildPdfManifest({
+      sourceObjectId: 'src-enc', documentId: 'doc-enc', sha256: '1'.repeat(64),
+      displayName: '加密报告.pdf', bytes: encryptedPdf, createdAt: '2026-09-18T00:00:00Z'
+    })).rejects.toThrow('PDF_PASSWORD_REQUIRED');
+    const root = mkdtempSync(join(tmpdir(), 'family-health-enc-render-'));
+    temporary.push(root);
+    await expect(renderPdfPagesToPngs({
+      bytes: encryptedPdf, outputDirectory: join(root, 'pages'), pageNumbers: [1]
+    })).rejects.toThrow('PDF_PASSWORD_REQUIRED');
+  });
+
+  it('兼容微信桌面端改后缀图片（PNG/JPEG 互串及 WebP），仍拒绝跨类伪装', async () => {
+    const canvas = createCanvas(64, 96);
+    const pngBytes = canvas.toBuffer('image/png');
+    const jpegBytes = canvas.toBuffer('image/jpeg');
+    const webpBytes = canvas.toBuffer('image/webp');
+
+    await expect(detectInput('微信保存.jpg', pngBytes)).resolves.toMatchObject({ kind: 'png', mediaType: 'image/png' });
+    await expect(detectInput('微信保存.png', jpegBytes)).resolves.toMatchObject({ kind: 'jpeg', mediaType: 'image/jpeg' });
+    await expect(detectInput('微信保存.jpg', webpBytes)).resolves.toMatchObject({ kind: 'png', mediaType: 'image/webp' });
+    await expect(detectInput('原生截图.webp', webpBytes)).resolves.toMatchObject({ kind: 'png', mediaType: 'image/webp' });
+    expect(readRasterDimensions('jpeg', webpBytes)).toEqual({ width: 64, height: 96 });
+
+    await expect(detectInput('伪装图片.jpg', createMinimalPdf('nope'))).rejects.toThrow('FILE_TYPE_MISMATCH');
+  });
+
+  it('手机超长截图放宽总像素门禁，仍拦截方形解压炸弹', async () => {
+    const tallWechat = createPngHeader(1_080, 120_000); // 1.296 亿像素长截图
+    expect(assertImagePixelLimit('png', tallWechat)).toEqual({ width: 1_080, height: 120_000 });
+
+    const bomb = createPngHeader(12_000, 12_000);
+    expect(() => assertImagePixelLimit('png', bomb)).toThrow('IMAGE_PIXEL_LIMIT_EXCEEDED');
+  });
+
+  it('TXT 自动无损解码 GB18030 / GBK 中文文本并标注来源警告', () => {
+    const gbkSample = '检验项目：丙氨酸氨基转移酶\r\n结果：36 U/L（参考区间 9-50）';
+    const gbkBytes = iconv.encode(gbkSample, 'gb18030');
+    const decoded = decodeText(gbkBytes);
+    expect(decoded).toEqual({
+      text: gbkSample,
+      encoding: 'gb18030',
+      warning: 'encoding_auto_detected_gb18030'
+    });
   });
 });
 

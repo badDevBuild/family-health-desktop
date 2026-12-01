@@ -66,6 +66,17 @@ describe('综合中的报告年龄背景', () => {
     expect(result).not.toHaveProperty('birthYear');
   });
 
+  it('保留报告明确记载的受检者性别背景（含中英文与单行身份摘录），但仍拦截纯姓名或说明文字', () => {
+    const femaleReport = fixture('synthetic-gender-cn', '性别：女');
+    const englishReport = fixture('synthetic-gender-en', 'Sex: Male');
+    englishReport.manifest!.spans[1]!.modelEvidence!.role = 'context';
+    const compactIdentity = fixture('synthetic-gender-cell', '女');
+    const nameOnly = fixture('synthetic-name-only', '姓名：测试甲');
+
+    const result = buildMemberReportBackground([femaleReport, englishReport, compactIdentity, nameOnly]);
+    expect(result.reportBackground.map((item) => item.quote)).toEqual(['性别：女', 'Sex: Male', '女']);
+  });
+
   it('有日期没有年龄不构造年龄，科普说明角色不冒充本人背景', () => {
     const source = fixture('synthetic-no-age', '姓名：合成成员');
     expect(buildMemberReportBackground([source]).reportBackground).toEqual([]);

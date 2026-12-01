@@ -1,21 +1,78 @@
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { ANTIGRAVITY_MODEL_OPTIONS, aiModelOptionSchema, aiReasoningEffortSchema, isAntigravityModelId, runtimeTurnRecoverySchema,
-  type RuntimeTurnRecovery, type RuntimeRecoveryDiagnostic, type AccountState, type AiModelOption, type AiPreferences } from '@contracts';
-import { spawnCodexAppServer, type CodexRpcClient, type RpcRecoveryOptions } from '@codex';
-import { stableHash } from '@core';
+  type RuntimeTurnRecovery, type RuntimeRecoveryDiagnostic, type AccountState, type AiModelOption } from '@contracts';
+import { spawnCodexAppServer, type CodexRpcClient, type ProxyEnvOverrides, type RpcRecoveryOptions } from '@codex';
+import { healthAccountFingerprint, stableHash } from '@core';
+import {
+  CLI_RECOMMENDED_MODELS,
+  resolveAiDataRecipient,
+  resolveDefaultApiBaseUrl,
+  resolveEffectiveCliProvider,
+  resolveEffectiveConnectionMode,
+  resolveEffectiveModelId,
+  resolveVaultProviderKey,
+  type AiApiProvider,
+  type AiCliProvider,
+  type AiConnectionTestResult,
+  type CliProviderRecommendedModel,
+  type CliProviderStatus,
+  type ExtendedAiPreferences
+} from '../../../../packages/contracts/src/ai-connection.js';
+import {
+  ApiKeyVault,
+  hasLocalCliAuthTrace,
+  probeCliSubscriptionStatus,
+  readDirectApiModelLimits,
+  resolveCliExecutable,
+  runCliSubscriptionTurn,
+  runDirectMultimodalTurn,
+  testDirectApiConnection,
+  type CliSubscriptionTurnInput,
+  type CliSubscriptionTurnResult,
+  type DirectApiTurnInput,
+  type DirectApiTurnResult,
+  type JsonHttpTransport
+} from './ai-providers/index.js';
 import { createHealthThreadStartParams } from './codex-thread-config.js';
-import { HEALTH_MODEL_TURN_MAX_DURATION_MS, HEALTH_MODEL_TURN_TIMEOUT_MS,
+import { DEVICE_SLEEP_BEFORE_SEND, DEVICE_SLEEP_DIRECT_API_ABORTED, DEVICE_SLEEP_INTERRUPTED,
+  HEALTH_MODEL_TURN_MAX_DURATION_MS, HEALTH_MODEL_TURN_TIMEOUT_MS,
   HEALTH_CONNECTION_RECOVERY_TIMEOUT_MS, HEALTH_CONNECTION_RECOVERY_RETRY_LIMIT, HEALTH_STARTUP_RECEIPT_GRACE_MS } from './ai-runtime-policy.js';
 import { restoreCodexOptionalFields, toCodexOutputSchema } from './structured-output-schema.js';
-import { CodexTurnFailure, createCodexTurnFailure, getCodexTurnFailureDetails } from './codex-turn-failure.js';
+import { CodexTurnFailure, createCodexTurnFailure, getCodexTurnFailureDetails, isGatewayQueueRejection } from './codex-turn-failure.js';
 import { StructuredOutputBudget } from './codex-output-budget.js';
+import type { ModelTokenLimits } from './ai-request-budget.js';
+import { estimateDirectApiReviewInputBytes, prepareDirectApiRequest } from './ai-providers/structured-review-request.js';
 import { recordRuntimeLifecycle, safeRuntimeCloseCode } from './codex-runtime-diagnostics.js';
 import { FairModelTurnScheduler, MAX_MODEL_TURN_CONCURRENCY, type ModelTurnRelease } from './model-turn-scheduler.js';
-import { resolveAntigravityExecutable, runAntigravityCliTurn,
-  type AntigravityCliTurnInput, type AntigravityCliTurnResult } from './antigravity-runtime.js';
+import {
+  hasAntigravityLocalAuth,
+  probeAntigravityCliAuth,
+  resolveAntigravityExecutable,
+  runAntigravityCliTurn,
+  type AntigravityCliTurnInput,
+  type AntigravityCliTurnResult
+} from './antigravity-runtime.js';
 import type { ReasoningTextDeltaNotification } from '../../../../schemas/codex/0.145.0/ts/v2/ReasoningTextDeltaNotification.js';
 import type { ReasoningSummaryTextDeltaNotification } from '../../../../schemas/codex/0.145.0/ts/v2/ReasoningSummaryTextDeltaNotification.js';
+
+type ResolvedRuntimeChannel =
+  | {
+      kind: 'direct_api';
+      channelKey: string;
+      apiProvider: AiApiProvider;
+      baseUrl: string;
+      modelId: string;
+      vaultKey: string;
+      preferences: ExtendedAiPreferences;
+    }
+  | {
+      kind: 'cli';
+      channelKey: AiCliProvider;
+      cliProvider: AiCliProvider;
+      modelId?: string;
+    };
 
 interface RuntimeClient extends EventEmitter {
   initialize(): Promise<unknown>;
@@ -24,7 +81,7 @@ interface RuntimeClient extends EventEmitter {
   shutdown(): void;
 }
 
-interface RuntimeOptions {
+export interface RuntimeOptions {
   executable: string | null;
   runtimeVersion: string | null;
   codexHome: string;
@@ -32,10 +89,24 @@ interface RuntimeOptions {
   now?: () => Date;
   requestTimeoutMs?: number;
   startupRequestTimeoutMs?: number;
-  createClient?: (options: { executable: string; codexHome: string; cwd: string }) => RuntimeClient;
+  createClient?: (options: { executable: string; codexHome: string; cwd: string; proxyEnv?: ProxyEnvOverrides }) => RuntimeClient;
   /** 可选官方 Antigravity CLI (agy) 路径与执行器，启用后支持 Gemini/Claude 全链路模型。 */
   antigravityExecutable?: string | null;
+  antigravityEnabled?: boolean;
+  antigravityHomeDir?: string;
+  checkAntigravityAuth?: (executable: string) => Promise<boolean>;
   runAntigravityTurn?: (input: AntigravityCliTurnInput) => Promise<AntigravityCliTurnResult>;
+  /** 双轨多兼容扩展：加密密钥库、默认偏好读取器、代理与自定义 CLI/API 执行器 */
+  apiKeyVault?: ApiKeyVault;
+  getAiPreferences?: () => ExtendedAiPreferences;
+  claudeExecutable?: string | null;
+  geminiExecutable?: string | null;
+  cliHomeDir?: string;
+  proxyEnv?: ProxyEnvOverrides | (() => ProxyEnvOverrides | undefined);
+  resolveSystemProxy?: (targetUrl: string) => Promise<string | null>;
+  directApiTransport?: JsonHttpTransport;
+  runDirectApiTurn?: (input: DirectApiTurnInput) => Promise<DirectApiTurnResult>;
+  runClaudeOrGeminiCliTurn?: (input: CliSubscriptionTurnInput) => Promise<CliSubscriptionTurnResult>;
   /** 可降低上限用于受限设备/隔离测试；生产默认自动从 4 路逐步提升到 10 路。 */
   maximumConcurrentTurns?: number;
 }
@@ -101,6 +172,8 @@ interface CompletedTurnCapture {
 }
 
 interface ActiveStructuredRun {
+  channelKey: string;
+  modelId: string;
   client: RuntimeClient | null;
   threadId: string | null;
   turn: { threadId: string; turnId: string } | null;
@@ -181,6 +254,7 @@ interface ModelListResponse {
 
 function initialState(runtimeVersion: string | null, available: boolean): AccountState {
   return {
+    provider: 'codex',
     status: available ? 'disconnected' : 'error',
     displayLabel: available ? null : 'Codex 运行时未安装',
     quota: { status: 'unknown', primaryUsedPercent: null, secondaryUsedPercent: null, resetsAt: null },
@@ -221,6 +295,20 @@ export class CodexRuntimeManager extends EventEmitter {
   private client: RuntimeClient | null = null;
   private startPromise: Promise<void> | null = null;
   private state: AccountState;
+  private antigravityState: AccountState;
+  private antigravityEnabled: boolean;
+  private antigravityAuthenticated: boolean;
+  private vault: ApiKeyVault | null;
+  private readonly cliChannelStates = new Map<'claude_code' | 'gemini_cli', AccountState>();
+  private readonly cliChannelEnabled = new Map<'claude_code' | 'gemini_cli', boolean>([
+    ['claude_code', true],
+    ['gemini_cli', true]
+  ]);
+  private readonly directApiRuntimeFailures = new Map<
+    string,
+    { status?: 'expired'; quotaExhausted?: boolean }
+  >();
+  private readonly modelLimits = new Map<string, { expires: number; result: Promise<ModelTokenLimits> }>();
   private readonly now: () => Date;
   private readonly createClient: NonNullable<RuntimeOptions['createClient']>;
   // 在初始化前占位；每次操作只删除自己的 token，旧回执不能释放另一份资料的并行名额。
@@ -235,31 +323,357 @@ export class CodexRuntimeManager extends EventEmitter {
   constructor(private readonly options: RuntimeOptions) {
     super();
     this.now = options.now ?? (() => new Date());
+    this.vault = options.apiKeyVault ?? null;
     this.turnScheduler = new FairModelTurnScheduler(options.maximumConcurrentTurns ?? CODEX_MAX_CONCURRENT_STRUCTURED_TURNS);
     this.createClient = options.createClient ?? ((input) => spawnCodexAppServer(input).client);
     const codexAvailable = Boolean(options.executable && existsSync(options.executable));
-    this.state = initialState(options.runtimeVersion, codexAvailable || this.hasAntigravityRuntime());
+    this.state = initialState(options.runtimeVersion, codexAvailable);
+    this.antigravityEnabled = options.antigravityEnabled !== false;
+    this.antigravityAuthenticated = Boolean(options.runAntigravityTurn)
+      || hasAntigravityLocalAuth(options.antigravityHomeDir ? { homeDir: options.antigravityHomeDir } : {});
+    this.antigravityState = this.initialAntigravityState();
+  }
+
+  getApiKeyVault(): ApiKeyVault {
+    if (!this.vault) {
+      this.vault = new ApiKeyVault({ storageDir: join(this.options.codexHome, 'vault') });
+    }
+    return this.vault;
+  }
+
+  private resolveProxyEnv(): ProxyEnvOverrides | undefined {
+    return typeof this.options.proxyEnv === 'function' ? this.options.proxyEnv() : this.options.proxyEnv;
+  }
+
+  private resolveAntigravityBin(): string | null {
+    return this.options.antigravityExecutable !== undefined
+      ? (this.options.antigravityExecutable && existsSync(this.options.antigravityExecutable) ? this.options.antigravityExecutable : null)
+      : resolveAntigravityExecutable();
+  }
+
+  private resolveCliBin(provider: 'claude_code' | 'gemini_cli'): string | null {
+    const explicit = provider === 'claude_code' ? this.options.claudeExecutable : this.options.geminiExecutable;
+    if (explicit !== undefined) {
+      return explicit && existsSync(explicit) ? explicit : null;
+    }
+    return resolveCliExecutable(provider, this.options.cliHomeDir ? { homeDir: this.options.cliHomeDir } : {});
   }
 
   private hasAntigravityRuntime(): boolean {
     return Boolean(
-      this.options.runAntigravityTurn
-      || (this.options.antigravityExecutable && existsSync(this.options.antigravityExecutable))
+      this.options.runAntigravityTurn ||
+      (this.options.antigravityExecutable && existsSync(this.options.antigravityExecutable))
     );
   }
 
-  private antigravityFallbackAccountState(): AccountState {
+  private initialAntigravityState(): AccountState {
+    const available = this.hasAntigravityRuntime();
+    const canConnect = available && this.antigravityEnabled && this.antigravityAuthenticated;
     return {
-      status: 'connected',
-      displayLabel: 'Antigravity CLI',
-      quota: { status: 'available', primaryUsedPercent: null, secondaryUsedPercent: null, resetsAt: null },
-      runtimeVersion: this.options.runtimeVersion ?? 'antigravity-cli',
+      provider: 'antigravity',
+      status: !available ? 'error' : canConnect ? 'connected' : 'disconnected',
+      displayLabel: !available
+        ? 'Antigravity CLI 未安装'
+        : !this.antigravityAuthenticated && this.antigravityEnabled
+          ? 'Antigravity CLI 未登录'
+          : 'Antigravity CLI',
+      quota: quotaState(null),
+      runtimeVersion: available ? 'antigravity-cli' : null,
       lastCheckedAt: this.now().toISOString()
     };
   }
 
-  getState(): AccountState {
+  private initialCliChannelState(provider: 'claude_code' | 'gemini_cli', authedOverride?: boolean): AccountState {
+    const labelBase = provider === 'claude_code' ? 'Claude Code CLI' : 'Gemini CLI';
+    const available = Boolean(this.options.runClaudeOrGeminiCliTurn || this.resolveCliBin(provider));
+    const enabled = this.cliChannelEnabled.get(provider) !== false;
+    const authed = authedOverride ?? (Boolean(this.options.runClaudeOrGeminiCliTurn)
+      || hasLocalCliAuthTrace(provider, this.options.cliHomeDir ? { homeDir: this.options.cliHomeDir } : {}));
+    const connected = available && enabled && authed;
+    return {
+      provider: provider as AccountState['provider'],
+      status: !available ? 'error' : connected ? 'connected' : 'disconnected',
+      displayLabel: !available
+        ? `${labelBase} 未安装`
+        : !authed && enabled
+          ? `${labelBase} 未登录`
+          : labelBase,
+      quota: quotaState(null),
+      runtimeVersion: available ? provider : null,
+      lastCheckedAt: this.now().toISOString()
+    };
+  }
+
+  private getOrInitCliChannelState(provider: 'claude_code' | 'gemini_cli'): AccountState {
+    let existing = this.cliChannelStates.get(provider);
+    if (!existing) {
+      existing = this.initialCliChannelState(provider);
+      this.cliChannelStates.set(provider, existing);
+    }
+    return existing;
+  }
+
+  private setCliChannelState(provider: 'claude_code' | 'gemini_cli', next: AccountState): void {
+    this.cliChannelStates.set(provider, next);
+    for (const run of this.activeRuns.values()) {
+      if (
+        run.channelKey === provider &&
+        run.fingerprint &&
+        (next.status !== 'connected' || healthAccountFingerprint(next) !== run.fingerprint)
+      ) {
+        run.cancel(new Error('CODEX_AUTH_REQUIRED'));
+      }
+    }
+    this.emit('stateChanged', structuredClone(next));
+  }
+
+  private computeDirectApiState(channel: Extract<ResolvedRuntimeChannel, { kind: 'direct_api' }>): AccountState {
+    const hasKey = this.getApiKeyVault().hasApiKey(channel.vaultKey);
+    const failure = this.directApiRuntimeFailures.get(channel.vaultKey);
+    const recipient = resolveAiDataRecipient(channel.preferences);
+    return {
+      provider: 'direct_api' as AccountState['provider'],
+      status: !hasKey ? 'disconnected' : failure?.status === 'expired' ? 'expired' : 'connected',
+      displayLabel: !hasKey ? '尚未填写 API 密钥' : `${recipient} · 已配置密钥`,
+      quota: failure?.quotaExhausted ? { ...quotaState(null), status: 'exhausted' } : quotaState(null),
+      runtimeVersion: 'https-direct',
+      lastCheckedAt: this.now().toISOString()
+    };
+  }
+
+  private resolveChannel(target?: string | ExtendedAiPreferences): ResolvedRuntimeChannel {
+    if (target && typeof target === 'object') {
+      if (resolveEffectiveConnectionMode(target) === 'direct_api') {
+        const vaultKey = resolveVaultProviderKey(target);
+        return {
+          kind: 'direct_api',
+          channelKey: `direct_api:${vaultKey}`,
+          apiProvider: target.apiProvider ?? 'openai',
+          baseUrl:
+            target.apiBaseUrl?.trim() ||
+            resolveDefaultApiBaseUrl(target.apiProvider ?? 'openai', target.apiPresetId),
+          modelId: resolveEffectiveModelId(target),
+          vaultKey,
+          preferences: target
+        };
+      }
+      const cliProvider = resolveEffectiveCliProvider(target);
+      return {
+        kind: 'cli',
+        channelKey: cliProvider,
+        cliProvider,
+        modelId: resolveEffectiveModelId(target)
+      };
+    }
+
+    if (typeof target === 'string') {
+      if (isAntigravityModelId(target)) {
+        return { kind: 'cli', channelKey: 'antigravity', cliProvider: 'antigravity', modelId: target };
+      }
+      if (this.options.getAiPreferences) {
+        const currentPrefs = this.options.getAiPreferences();
+        if (resolveEffectiveConnectionMode(currentPrefs) === 'direct_api') {
+          return this.resolveChannel({ ...currentPrefs, modelId: target, model: target });
+        }
+        const cliProvider = resolveEffectiveCliProvider(currentPrefs);
+        if (cliProvider !== 'codex') {
+          return { kind: 'cli', channelKey: cliProvider, cliProvider, modelId: target };
+        }
+      }
+      return { kind: 'cli', channelKey: 'codex', cliProvider: 'codex', modelId: target };
+    }
+
+    if (this.options.getAiPreferences) {
+      const currentPrefs = this.options.getAiPreferences();
+      if (
+        resolveEffectiveConnectionMode(currentPrefs) === 'direct_api' ||
+        resolveEffectiveCliProvider(currentPrefs) !== 'codex'
+      ) {
+        return this.resolveChannel(currentPrefs);
+      }
+    }
+    return { kind: 'cli', channelKey: 'codex', cliProvider: 'codex' };
+  }
+
+  getState(target?: string | ExtendedAiPreferences): AccountState {
+    const channel = this.resolveChannel(target);
+    if (channel.kind === 'direct_api') {
+      return structuredClone(this.computeDirectApiState(channel));
+    }
+    if (channel.cliProvider === 'antigravity') {
+      return structuredClone(this.antigravityState);
+    }
+    if (channel.cliProvider === 'claude_code' || channel.cliProvider === 'gemini_cli') {
+      return structuredClone(this.getOrInitCliChannelState(channel.cliProvider));
+    }
     return structuredClone(this.state);
+  }
+
+  hasApiKey(target: string | ExtendedAiPreferences): boolean {
+    const vaultKey = typeof target === 'string' ? target : resolveVaultProviderKey(target);
+    return this.getApiKeyVault().hasApiKey(vaultKey);
+  }
+
+  saveApiKey(target: string | ExtendedAiPreferences, apiKey: string): AccountState {
+    const vaultKey = typeof target === 'string' ? target : resolveVaultProviderKey(target);
+    this.getApiKeyVault().setApiKey(vaultKey, apiKey);
+    this.directApiRuntimeFailures.delete(vaultKey);
+    const nextState = typeof target === 'object' ? this.getState(target) : this.getState();
+    this.emit('stateChanged', structuredClone(nextState));
+    return nextState;
+  }
+
+  clearApiKey(target: string | ExtendedAiPreferences): AccountState {
+    const vaultKey = typeof target === 'string' ? target : resolveVaultProviderKey(target);
+    this.getApiKeyVault().deleteApiKey(vaultKey);
+    this.directApiRuntimeFailures.delete(vaultKey);
+    const channelKey = `direct_api:${vaultKey}`;
+    for (const run of this.activeRuns.values()) {
+      if (run.channelKey === channelKey) {
+        run.cancel(new Error('CODEX_AUTH_REQUIRED'));
+      }
+    }
+    const nextState = typeof target === 'object' ? this.getState(target) : this.getState();
+    this.emit('stateChanged', structuredClone(nextState));
+    return nextState;
+  }
+
+  async listCliProviderStatuses(): Promise<CliProviderStatus[]> {
+    const codexInstalled = Boolean(this.options.executable && existsSync(this.options.executable));
+    const codexAuthed = this.state.status === 'connected';
+    const codexStatus: CliProviderStatus = {
+      provider: 'codex',
+      label: 'OpenAI Codex（ChatGPT 会员）',
+      executableName: 'codex',
+      installed: codexInstalled,
+      authenticated: codexAuthed,
+      displayLabel: this.state.displayLabel,
+      statusHint: !codexInstalled
+        ? '内置 Codex 运行时未就绪（可切换至填写 API 接口）'
+        : codexAuthed
+          ? `已连接 ${this.state.displayLabel ?? 'ChatGPT 会员账号'}`
+          : '点击登录即可连接您的 ChatGPT Plus / Pro 订阅账号'
+    };
+
+    const proxyEnv = this.resolveProxyEnv();
+    const [claudeStatus, geminiStatus, agyStatus] = await Promise.all([
+      probeCliSubscriptionStatus('claude_code', {
+        ...(this.options.claudeExecutable !== undefined ? { explicitExecutable: this.options.claudeExecutable } : {}),
+        ...(this.options.cliHomeDir ? { homeDir: this.options.cliHomeDir } : {}),
+        workingDirectory: this.options.workingDirectory,
+        ...(proxyEnv ? { proxyEnv } : {}),
+        runCommandProbe: false
+      }),
+      probeCliSubscriptionStatus('gemini_cli', {
+        ...(this.options.geminiExecutable !== undefined ? { explicitExecutable: this.options.geminiExecutable } : {}),
+        ...(this.options.cliHomeDir ? { homeDir: this.options.cliHomeDir } : {}),
+        workingDirectory: this.options.workingDirectory,
+        ...(proxyEnv ? { proxyEnv } : {}),
+        runCommandProbe: false
+      }),
+      probeCliSubscriptionStatus('antigravity', {
+        ...(this.options.antigravityExecutable !== undefined ? { explicitExecutable: this.options.antigravityExecutable } : {}),
+        ...(this.options.antigravityHomeDir ? { homeDir: this.options.antigravityHomeDir } : {}),
+        workingDirectory: this.options.workingDirectory,
+        ...(proxyEnv ? { proxyEnv } : {}),
+        runCommandProbe: false
+      })
+    ]);
+
+    return [codexStatus, claudeStatus, geminiStatus, agyStatus];
+  }
+
+  async testConnection(
+    preferences: ExtendedAiPreferences,
+    transientApiKey?: string
+  ): Promise<AiConnectionTestResult> {
+    const recipient = resolveAiDataRecipient(preferences);
+    const modelId = resolveEffectiveModelId(preferences);
+    const channel = this.resolveChannel(preferences);
+    if (channel.kind === 'direct_api') {
+      const effectiveKey = transientApiKey?.trim() || this.getApiKeyVault().getApiKey(channel.vaultKey);
+      if (!effectiveKey) {
+        return {
+          ok: false,
+          latencyMs: 0,
+          recipient,
+          modelId,
+          message: '请先填写 API Key 后再点击测试连接。',
+          errorCode: 'MISSING_API_KEY'
+        };
+      }
+      const result = await testDirectApiConnection({
+        preferences,
+        apiKey: effectiveKey,
+        ...(this.options.directApiTransport ? { transport: this.options.directApiTransport } : {}),
+        ...(this.options.resolveSystemProxy ? { resolveSystemProxy: this.options.resolveSystemProxy } : {})
+      });
+      if (result.ok && !transientApiKey) {
+        this.directApiRuntimeFailures.delete(channel.vaultKey);
+      }
+      return result;
+    }
+
+    const startedAt = Date.now();
+    try {
+      const state = await this.refreshAccount(preferences);
+      const latencyMs = Math.max(1, Date.now() - startedAt);
+      if (state.status === 'connected') {
+        return {
+          ok: true,
+          latencyMs,
+          recipient,
+          modelId,
+          message: `已就绪（${state.displayLabel ?? recipient}）`
+        };
+      }
+      return {
+        ok: false,
+        latencyMs,
+        recipient,
+        modelId,
+        message:
+          state.status === 'error'
+            ? '尚未检测到该命令行工具，请先安装或改用「直接填写 API 接口」。'
+            : '尚未完成账号登录，请先完成授权登录。',
+        errorCode: state.status === 'error' ? 'CLI_NOT_INSTALLED' : 'CLI_NOT_AUTHENTICATED'
+      };
+    } catch {
+      return {
+        ok: false,
+        latencyMs: Math.max(1, Date.now() - startedAt),
+        recipient,
+        modelId,
+        message: '未能连接该订阅工具，请确认工具已安装并登录。',
+        errorCode: 'CLI_PROBE_FAILED'
+      };
+    }
+  }
+
+  /** 用户在官方 CLI 完成登录/处理额度后，显式允许本应用再次尝试。 */
+  enableAntigravity(): AccountState {
+    if (!this.hasAntigravityRuntime()) throw new Error('CODEX_RUNTIME_UNAVAILABLE');
+    this.antigravityEnabled = true;
+    if (this.options.runAntigravityTurn) {
+      this.antigravityAuthenticated = true;
+    } else {
+      this.antigravityAuthenticated = hasAntigravityLocalAuth(
+        this.options.antigravityHomeDir ? { homeDir: this.options.antigravityHomeDir } : {}
+      );
+    }
+    this.setAntigravityState(this.initialAntigravityState());
+    return structuredClone(this.antigravityState);
+  }
+
+  private setAntigravityState(next: AccountState): void {
+    this.antigravityState = next;
+    for (const run of this.activeRuns.values()) {
+      if (run.channelKey === 'antigravity' && run.fingerprint
+        && (next.status !== 'connected' || healthAccountFingerprint(next) !== run.fingerprint)) {
+        run.cancel(new Error('CODEX_AUTH_REQUIRED'));
+      }
+    }
+    this.emit('stateChanged', structuredClone(next));
   }
 
   getModelConcurrencyState(): ReturnType<FairModelTurnScheduler['getState']> {
@@ -278,12 +692,72 @@ export class CodexRuntimeManager extends EventEmitter {
     }
   }
 
-  async refreshAccount(): Promise<AccountState> {
-    await this.start();
-    if (!this.client) {
-      if (this.hasAntigravityRuntime()) return this.getState();
-      throw new Error('CODEX_RUNTIME_UNAVAILABLE');
+  async refreshAccount(target?: string | ExtendedAiPreferences): Promise<AccountState> {
+    const channel = this.resolveChannel(target);
+    if (channel.kind === 'direct_api') {
+      const state = this.computeDirectApiState(channel);
+      this.emit('stateChanged', structuredClone(state));
+      return structuredClone(state);
     }
+    if (channel.cliProvider === 'antigravity') {
+      const executable = this.resolveAntigravityBin();
+      if (!this.options.runAntigravityTurn && executable && this.antigravityEnabled) {
+        const hadExplicitFailure =
+          this.antigravityState.status === 'expired' || this.antigravityState.quota.status === 'exhausted';
+        if (!hadExplicitFailure) {
+          const proxyEnv = this.resolveProxyEnv();
+          this.antigravityAuthenticated = this.options.checkAntigravityAuth
+            ? await this.options.checkAntigravityAuth(executable)
+            : await probeAntigravityCliAuth(executable, {
+                ...(this.options.antigravityHomeDir ? { homeDir: this.options.antigravityHomeDir } : {}),
+                workingDirectory: this.options.workingDirectory,
+                ...(proxyEnv ? { proxyEnv } : {})
+              });
+        }
+      }
+      const next = this.initialAntigravityState();
+      // 文件存在不能证明登录/额度恢复；只有显式重试才清除真实调用得到的失败。
+      if (next.status === 'connected' && this.antigravityState.status !== 'error') {
+        if (this.antigravityState.status === 'expired') {
+          next.status = 'expired';
+        }
+        if (this.antigravityState.quota.status === 'exhausted') {
+          next.quota = this.antigravityState.quota;
+        }
+      }
+      this.setAntigravityState(next);
+      return this.getState(target);
+    }
+    if (channel.cliProvider === 'claude_code' || channel.cliProvider === 'gemini_cli') {
+      const prev = this.getOrInitCliChannelState(channel.cliProvider);
+      let authed: boolean | undefined;
+      if (!this.options.runClaudeOrGeminiCliTurn && this.cliChannelEnabled.get(channel.cliProvider) !== false) {
+        const proxyEnv = this.resolveProxyEnv();
+        const probed = await probeCliSubscriptionStatus(channel.cliProvider, {
+          ...(channel.cliProvider === 'claude_code' && this.options.claudeExecutable !== undefined
+            ? { explicitExecutable: this.options.claudeExecutable }
+            : {}),
+          ...(channel.cliProvider === 'gemini_cli' && this.options.geminiExecutable !== undefined
+            ? { explicitExecutable: this.options.geminiExecutable }
+            : {}),
+          ...(this.options.cliHomeDir ? { homeDir: this.options.cliHomeDir } : {}),
+          workingDirectory: this.options.workingDirectory,
+          ...(proxyEnv ? { proxyEnv } : {})
+        });
+        authed = probed.authenticated;
+      }
+      const next = this.initialCliChannelState(channel.cliProvider, authed);
+      if (next.status === 'connected' && prev.status === 'expired') {
+        next.status = 'expired';
+      }
+      if (next.status === 'connected' && prev.quota.status === 'exhausted') {
+        next.quota = prev.quota;
+      }
+      this.setCliChannelState(channel.cliProvider, next);
+      return this.getState(target);
+    }
+    await this.start();
+    if (!this.client) throw new Error('CODEX_RUNTIME_UNAVAILABLE');
     return this.readAccountForClient(this.client);
   }
 
@@ -316,14 +790,11 @@ export class CodexRuntimeManager extends EventEmitter {
       }
     }
     if (this.client !== client) throw new Error('CODEX_RUNTIME_EXITED');
-    if (!account.account && this.hasAntigravityRuntime()) {
-      this.setState(this.antigravityFallbackAccountState());
-      return this.getState();
-    }
     const displayLabel = account.account?.type === 'chatgpt'
       ? account.account.email ?? `ChatGPT ${account.account.planType}`
       : account.account?.type === 'apiKey' ? 'OpenAI API Key' : account.account?.type === 'amazonBedrock' ? 'Amazon Bedrock' : null;
     this.setState({
+      provider: 'codex',
       status: account.account ? 'connected' : 'disconnected',
       displayLabel,
       // 该 RPC 启动后若已有新额度信号，旧快照不能被当成通知之后的 fresh available。
@@ -367,6 +838,40 @@ export class CodexRuntimeManager extends EventEmitter {
     });
   }
 
+  async startLogin(target?: string | ExtendedAiPreferences): Promise<{ loginId: string; authUrl: string } | null> {
+    const channel = this.resolveChannel(target);
+    if (channel.kind === 'direct_api') {
+      return null;
+    }
+    if (channel.cliProvider === 'antigravity') {
+      if (!this.hasAntigravityRuntime()) throw new Error('CODEX_RUNTIME_UNAVAILABLE');
+      this.antigravityEnabled = true;
+      const exec = this.resolveAntigravityBin();
+      if (this.options.runAntigravityTurn) {
+        this.antigravityAuthenticated = true;
+      } else if (exec) {
+        const proxyEnv = this.resolveProxyEnv();
+        this.antigravityAuthenticated = this.options.checkAntigravityAuth
+          ? await this.options.checkAntigravityAuth(exec)
+          : await probeAntigravityCliAuth(exec, {
+              ...(this.options.antigravityHomeDir ? { homeDir: this.options.antigravityHomeDir } : {}),
+              workingDirectory: this.options.workingDirectory,
+              ...(proxyEnv ? { proxyEnv } : {})
+            });
+      }
+      this.setAntigravityState(this.initialAntigravityState());
+      return null;
+    }
+    if (channel.cliProvider === 'claude_code' || channel.cliProvider === 'gemini_cli') {
+      this.cliChannelEnabled.set(channel.cliProvider, true);
+      const authed = this.options.runClaudeOrGeminiCliTurn ? true : undefined;
+      this.setCliChannelState(channel.cliProvider, this.initialCliChannelState(channel.cliProvider, authed));
+      await this.refreshAccount(target);
+      return null;
+    }
+    return this.startChatGptLogin();
+  }
+
   async startChatGptLogin(): Promise<{ loginId: string; authUrl: string }> {
     await this.start();
     if (!this.client) throw new Error('CODEX_RUNTIME_UNAVAILABLE');
@@ -401,7 +906,21 @@ export class CodexRuntimeManager extends EventEmitter {
     await this.refreshAccount();
   }
 
-  async logout(): Promise<AccountState> {
+  async logout(target?: string | ExtendedAiPreferences): Promise<AccountState> {
+    const channel = this.resolveChannel(target);
+    if (channel.kind === 'direct_api') {
+      return this.clearApiKey(channel.preferences);
+    }
+    if (channel.cliProvider === 'antigravity') {
+      this.antigravityEnabled = false;
+      this.setAntigravityState(this.initialAntigravityState());
+      return this.getState(target);
+    }
+    if (channel.cliProvider === 'claude_code' || channel.cliProvider === 'gemini_cli') {
+      this.cliChannelEnabled.set(channel.cliProvider, false);
+      this.setCliChannelState(channel.cliProvider, this.initialCliChannelState(channel.cliProvider));
+      return this.getState(target);
+    }
     await this.start();
     if (!this.client) throw new Error('CODEX_RUNTIME_UNAVAILABLE');
     const client = this.client;
@@ -411,7 +930,57 @@ export class CodexRuntimeManager extends EventEmitter {
     return this.refreshAccount();
   }
 
-  async listModels(): Promise<AiModelOption[]> {
+  async getModelTokenLimits(preferences: ExtendedAiPreferences): Promise<ModelTokenLimits> {
+    const channel = this.resolveChannel(preferences);
+    if (channel.kind !== 'direct_api') return {};
+    const apiKey = this.getApiKeyVault().getApiKey(channel.vaultKey);
+    if (!apiKey) return {};
+    const key = stableHash([channel.apiProvider, channel.baseUrl, channel.modelId, apiKey]);
+    const now = this.now().getTime();
+    const cached = this.modelLimits.get(key);
+    if (cached && cached.expires > now) return cached.result;
+    for (const [id, entry] of this.modelLimits) if (entry.expires <= now) this.modelLimits.delete(id);
+    const result = readDirectApiModelLimits({ aiPreferences: channel.preferences, apiKey,
+      transport: this.options.directApiTransport, resolveSystemProxy: this.options.resolveSystemProxy }).then(limits => ({
+      ...limits,
+      estimateReviewInputBytes: input => estimateDirectApiReviewInputBytes(channel.apiProvider, input)
+    } satisfies ModelTokenLimits));
+    this.modelLimits.set(key, { expires: now + 5 * 60_000, result });
+    return result;
+  }
+
+  async listModels(preferences?: ExtendedAiPreferences): Promise<AiModelOption[]> {
+    const channel = preferences ? this.resolveChannel(preferences) : this.resolveChannel();
+    const defaultEfforts = [
+      { reasoningEffort: 'low' as const, description: '快速响应' },
+      { reasoningEffort: 'medium' as const, description: '平衡速度与深度' },
+      { reasoningEffort: 'high' as const, description: '深度分析（推荐）' }
+    ];
+    if (channel.kind === 'direct_api') {
+      const currentModel = channel.modelId;
+      return [
+        aiModelOptionSchema.parse({
+          id: currentModel,
+          displayName: currentModel,
+          description: `${resolveAiDataRecipient(channel.preferences)} 直连模型`,
+          supportedReasoningEfforts: defaultEfforts,
+          defaultReasoningEffort: 'high',
+          isDefault: true
+        })
+      ];
+    }
+    if (channel.cliProvider === 'claude_code' || channel.cliProvider === 'gemini_cli') {
+      return CLI_RECOMMENDED_MODELS[channel.cliProvider].map((rec: CliProviderRecommendedModel, idx: number) =>
+        aiModelOptionSchema.parse({
+          id: rec.id,
+          displayName: rec.displayName,
+          description: rec.description,
+          supportedReasoningEfforts: defaultEfforts,
+          defaultReasoningEffort: 'high',
+          isDefault: idx === 0
+        })
+      );
+    }
     const appendAntigravityModels = (base: AiModelOption[]): AiModelOption[] => {
       if (!this.hasAntigravityRuntime()) return base;
       const existingIds = new Set(base.map((item) => item.id));
@@ -470,7 +1039,9 @@ export class CodexRuntimeManager extends EventEmitter {
     prompt: string;
     imagePaths?: string[];
     outputSchema: Record<string, unknown>;
-    aiPreferences: AiPreferences;
+    maxOutputTokens?: number;
+    originalReadingDocumentId?: string;
+    aiPreferences: ExtendedAiPreferences;
     allowWebSearch?: boolean;
     timeoutMs?: number;
     expectedAccountFingerprint?: string;
@@ -494,11 +1065,13 @@ export class CodexRuntimeManager extends EventEmitter {
     let permitGrantedAtMs: number;
     let modelStartedAtMs: number;
     let successfullyCompleted = false;
+    let directApiSending = false;
     const controller = new AbortController();
     // 整次操作在初始化和首个 RPC 前就占有独立取消引用；旧操作只能清自己的代际。
     const cancelRun = (reason?: Error) => {
       if (cancelled) return;
-      cancelled ??= reason ?? new Error('CODEX_RUNTIME_EXITED');
+      cancelled = reason?.message === DEVICE_SLEEP_INTERRUPTED && channel.kind === 'direct_api' && !directApiSending
+        ? new Error(DEVICE_SLEEP_BEFORE_SEND) : reason ?? new Error('CODEX_RUNTIME_EXITED');
       controller.abort(cancelled);
       completion?.cancel(cancelled);
       // 连接退出由进程关闭终止全部轮次，不向已退出的连接追加 RPC。
@@ -507,10 +1080,21 @@ export class CodexRuntimeManager extends EventEmitter {
       }
     };
     const token = Symbol('structured-turn');
-    const run: ActiveStructuredRun = { client: null, threadId: null, turn: null,
-      fingerprint: input.expectedAccountFingerprint ?? (this.state.status === 'connected' && this.state.displayLabel
-        ? stableHash({ provider: 'codex-chatgpt', displayLabel: this.state.displayLabel }) : null),
-      interruptPromise: null, scope: input.runScope ?? null, cancel: cancelRun };
+    const channel = this.resolveChannel(input.aiPreferences);
+    const effectiveModelId = resolveEffectiveModelId(input.aiPreferences);
+    const account = this.getState(input.aiPreferences);
+    const run: ActiveStructuredRun = {
+      channelKey: channel.channelKey,
+      modelId: effectiveModelId,
+      client: null,
+      threadId: null,
+      turn: null,
+      fingerprint: input.expectedAccountFingerprint ?? (account.status === 'connected' && account.displayLabel
+        ? healthAccountFingerprint(account) : null),
+      interruptPromise: null,
+      scope: input.runScope ?? null,
+      cancel: cancelRun
+    };
     this.activeRuns.set(token, run);
     try {
     releasePermit = await this.turnScheduler.acquire(input.runScope?.jobId ?? 'unscoped', controller.signal);
@@ -518,7 +1102,32 @@ export class CodexRuntimeManager extends EventEmitter {
     if (cancelled) throw cancelled;
     input.assertExecutionActive?.();
     input.assertRequestAllowed?.();
-    if (isAntigravityModelId(input.aiPreferences.modelId)) {
+    if (channel.kind === 'direct_api') {
+      return await this.runExternalStructuredTurn<T>(input, channel, {
+        startedAtMs,
+        permitGrantedAtMs,
+        controller,
+        run,
+        markSending: () => { directApiSending = true; },
+        getCancelled: () => cancelled,
+        markSuccess: () => { successfullyCompleted = !input.resumeOnly; }
+      });
+    }
+    if (channel.cliProvider === 'claude_code' || channel.cliProvider === 'gemini_cli') {
+      return await this.runExternalStructuredTurn<T>(
+        input,
+        { ...channel, cliProvider: channel.cliProvider },
+        {
+          startedAtMs,
+          permitGrantedAtMs,
+          controller,
+          run,
+          getCancelled: () => cancelled,
+          markSuccess: () => { successfullyCompleted = !input.resumeOnly; }
+        }
+      );
+    }
+    if (channel.cliProvider === 'antigravity') {
       return await this.runAntigravityStructuredTurn<T>(input, {
         startedAtMs,
         permitGrantedAtMs,
@@ -642,7 +1251,16 @@ export class CodexRuntimeManager extends EventEmitter {
         turnStartedAt: recoveryState?.turnStartedAt ?? null, terminalStatus: null,
         connectionErrorCount: recoveryState?.connectionErrorCount ?? 0, connectionRecoveryStartedAt: null });
       const thread = await startup<{ thread: { id: string } }>('thread/start', createHealthThreadStartParams({
-        workingDirectory: this.options.workingDirectory, aiPreferences: input.aiPreferences, allowWebSearch }));
+        workingDirectory: this.options.workingDirectory,
+        aiPreferences: {
+          modelId: effectiveModelId,
+          reasoningEffort: input.aiPreferences.reasoningEffort,
+          ...(input.aiPreferences.webSearchEnabled !== undefined
+            ? { webSearchEnabled: input.aiPreferences.webSearchEnabled }
+            : {})
+        },
+        allowWebSearch
+      }));
       if (!thread?.thread?.id) throw new Error('CODEX_START_RECEIPT_INVALID');
       threadId = thread.thread.id;
       persist({ ...recoveryState!, phase: 'thread_ready', threadId });
@@ -682,7 +1300,7 @@ export class CodexRuntimeManager extends EventEmitter {
       };
       started = await startup<{ turn: { id: string } }>('turn/start', {
         threadId,
-        model: input.aiPreferences.modelId,
+        model: effectiveModelId,
         effort: input.aiPreferences.reasoningEffort,
         input: [
           { type: 'text', text: input.prompt, text_elements: [] },
@@ -777,6 +1395,29 @@ export class CodexRuntimeManager extends EventEmitter {
         this.turnScheduler.noteSaturation();
       }
       input.onRequestFailure?.(error);
+      if (channel.kind === 'direct_api') {
+        if (failure?.httpStatus === 401 || failure?.serviceCode === 'authentication_error') {
+          this.directApiRuntimeFailures.set(channel.vaultKey, { status: 'expired' });
+          this.emit('stateChanged', this.getState(input.aiPreferences));
+        } else if (failure?.code === 'CODEX_QUOTA_EXHAUSTED') {
+          this.directApiRuntimeFailures.set(channel.vaultKey, { quotaExhausted: true });
+          this.emit('stateChanged', this.getState(input.aiPreferences));
+        }
+      } else if (channel.cliProvider === 'antigravity') {
+        const next = { ...this.antigravityState, lastCheckedAt: this.now().toISOString() };
+        if (failure?.httpStatus === 401 || failure?.serviceCode === 'authentication_error') {
+          this.setAntigravityState({ ...next, status: 'expired' });
+        } else if (failure?.code === 'CODEX_QUOTA_EXHAUSTED') {
+          this.setAntigravityState({ ...next, quota: { ...quotaState(null), status: 'exhausted' } });
+        }
+      } else if (channel.cliProvider === 'claude_code' || channel.cliProvider === 'gemini_cli') {
+        const currentCli = { ...this.getOrInitCliChannelState(channel.cliProvider), lastCheckedAt: this.now().toISOString() };
+        if (failure?.httpStatus === 401 || failure?.serviceCode === 'authentication_error') {
+          this.setCliChannelState(channel.cliProvider, { ...currentCli, status: 'expired' });
+        } else if (failure?.code === 'CODEX_QUOTA_EXHAUSTED') {
+          this.setCliChannelState(channel.cliProvider, { ...currentCli, quota: { ...quotaState(null), status: 'exhausted' } });
+        }
+      }
       throw error;
     } finally {
       completion?.cancel();
@@ -785,11 +1426,11 @@ export class CodexRuntimeManager extends EventEmitter {
     }
   }
 
-  async interruptActiveTurn(scope?: { jobId: string; attemptId?: string }): Promise<void> {
+  async interruptActiveTurn(scope?: { jobId: string; attemptId?: string; reason?: 'JOB_DEVICE_SLEEP_INTERRUPTED' }): Promise<void> {
     // 单任务取消包括尚未取得名额的请求；退出/注销未传范围时才取消全部。
     const runs = [...this.activeRuns.values()].filter((run) => !scope || (run.scope?.jobId === scope.jobId
       && (scope.attemptId === undefined || run.scope.attemptId === scope.attemptId)));
-    for (const run of runs) run.cancel(run.turn
+    for (const run of runs) run.cancel(scope?.reason ? new Error(scope.reason) : run.turn
       ? createCodexTurnFailure({ ...run.turn, status: 'interrupted', error: null })
       : new Error('CODEX_TURN_INTERRUPTED'));
     await Promise.all(runs.map((run) => run.interruptPromise));
@@ -814,6 +1455,216 @@ export class CodexRuntimeManager extends EventEmitter {
     client?.shutdown();
   }
 
+  private async runExternalStructuredTurn<T>(
+    input: Parameters<CodexRuntimeManager['runStructuredTurn']>[0],
+    channel:
+      | Extract<ResolvedRuntimeChannel, { kind: 'direct_api' }>
+      | { kind: 'cli'; channelKey: AiCliProvider; cliProvider: 'claude_code' | 'gemini_cli'; modelId?: string },
+    context: {
+      startedAtMs: number;
+      permitGrantedAtMs: number;
+      controller: AbortController;
+      run: ActiveStructuredRun;
+      markSending?: () => void;
+      getCancelled: () => Error | null;
+      markSuccess: () => void;
+    }
+  ): Promise<{ threadId: string; turnId: string; output: T; metrics: TurnMetrics }> {
+    if (context.getCancelled()) throw context.getCancelled()!;
+    if (channel.kind === 'cli') {
+      const cliBin = this.resolveCliBin(channel.cliProvider);
+      if (!this.options.runClaudeOrGeminiCliTurn && !cliBin) {
+        throw new Error('CODEX_RUNTIME_UNAVAILABLE');
+      }
+    }
+    const account = this.getState(input.aiPreferences);
+    if (account.status !== 'connected') throw new Error('CODEX_AUTH_REQUIRED');
+    if (account.quota.status === 'exhausted') throw new Error('CODEX_QUOTA_EXHAUSTED');
+    if (input.expectedAccountFingerprint && healthAccountFingerprint(account) !== input.expectedAccountFingerprint) {
+      throw new Error('JOB_AUTH_ACCOUNT_CHANGED');
+    }
+    context.run.fingerprint = input.expectedAccountFingerprint ?? healthAccountFingerprint(account);
+    input.assertExecutionActive?.();
+    input.assertRequestAllowed?.();
+
+    let recoveryState = input.recovery?.read() ?? null;
+    const persist = (next: RuntimeTurnRecovery) => {
+      input.assertExecutionActive?.();
+      const checked = runtimeTurnRecoverySchema.parse(next);
+      input.recovery?.save(checked);
+      recoveryState = checked;
+    };
+    if (input.resumeOnly) {
+      if (recoveryState?.phase === 'retry_authorized') {
+        persist({ ...recoveryState, phase: 'superseded' });
+      }
+      throw new Error('CODEX_REVIEW_REPARTITION_REQUIRED');
+    }
+    if (recoveryState?.phase === 'superseded') throw new Error('CODEX_REVIEW_REPARTITION_REQUIRED');
+    if (recoveryState !== null && ['turn_starting', 'turn_running'].includes(recoveryState.phase)) {
+      throw new Error('CODEX_START_STATE_UNKNOWN');
+    }
+    if ((recoveryState?.threadStarts ?? 0) >= 3 || (recoveryState?.turnStarts ?? 0) >= 3) {
+      throw new Error('CODEX_START_RECOVERY_EXHAUSTED');
+    }
+
+    const apiRequest = channel.kind === 'direct_api' ? prepareDirectApiRequest(channel.apiProvider, input) : undefined;
+    const modelStartedAtMs = Date.now();
+    const prefix = channel.kind === 'direct_api' ? 'api' : channel.cliProvider;
+    const pendingThreadId = recoveryState?.threadId ?? `${prefix}-pending-${modelStartedAtMs.toString(36)}`;
+    const priorQueueRejections = recoveryState?.gatewayQueueRejectionCount ?? 0;
+    persist({
+      version: 1,
+      phase: 'turn_starting',
+      threadStarts: (recoveryState?.threadStarts ?? 0) + 1,
+      turnStarts: (recoveryState?.turnStarts ?? 0) + 1,
+      threadId: pendingThreadId,
+      turnId: null,
+      turnStartedAt: new Date(modelStartedAtMs).toISOString(),
+      terminalStatus: null,
+      connectionErrorCount: recoveryState?.connectionErrorCount ?? 0,
+      connectionRecoveryStartedAt: null
+    });
+
+    const timeoutMs = input.timeoutMs ?? this.options.requestTimeoutMs ?? HEALTH_MODEL_TURN_TIMEOUT_MS;
+    const proxyEnv = this.resolveProxyEnv();
+    let admittedHttpRequests = 0;
+    let locallyDeferred = false;
+    let result: {
+      threadId: string;
+      turnId: string;
+      rawOutput: string;
+      parsedOutput: unknown;
+      inputTokens: number | null;
+      outputTokens: number | null;
+      cachedInputTokens: number | null;
+    };
+
+    try {
+      if (channel.kind === 'direct_api') {
+        const vault = this.getApiKeyVault();
+        const apiKey = vault.getApiKey(channel.vaultKey);
+        if (!apiKey) throw new Error('CODEX_AUTH_REQUIRED');
+        const apiRunner = this.options.runDirectApiTurn ?? runDirectMultimodalTurn;
+        context.markSending?.();
+        result = await apiRunner({
+          aiPreferences: input.aiPreferences,
+          apiKey,
+          prompt: apiRequest!.prompt,
+          ...(input.imagePaths ? { imagePaths: input.imagePaths } : {}),
+          outputSchema: apiRequest!.outputSchema,
+          useNativeOutputSchema: apiRequest!.useNativeOutputSchema,
+          reviewResponseSchema: apiRequest!.reviewResponseSchema,
+          maxOutputTokens: input.maxOutputTokens,
+          timeoutMs,
+          signal: context.controller.signal,
+          beforeDispatch: () => {
+            input.assertExecutionActive?.();
+            try { input.assertRequestAllowed?.(); }
+            catch (error) {
+              // 并行同批的真实繁忙只暂停还未发送的同伴。不能把同伴记成服务端的另一份拒绝。
+              locallyDeferred = admittedHttpRequests === 0 && error instanceof Error && error.message === 'CODEX_REQUEST_DISPATCH_PAUSED';
+              throw error;
+            }
+            if (vault.getApiKey(channel.vaultKey) !== apiKey) throw new Error('JOB_AUTH_ACCOUNT_CHANGED');
+            admittedHttpRequests++;
+          },
+          ...(this.options.directApiTransport ? { transport: this.options.directApiTransport } : {}),
+          ...(this.options.resolveSystemProxy ? { resolveSystemProxy: this.options.resolveSystemProxy } : {})
+        });
+      } else {
+        const cliRunner = this.options.runClaudeOrGeminiCliTurn ?? runCliSubscriptionTurn;
+        const executable = this.resolveCliBin(channel.cliProvider);
+        result = await cliRunner({
+          provider: channel.cliProvider,
+          executable,
+          workingDirectory: this.options.workingDirectory,
+          prompt: input.prompt,
+          ...(input.imagePaths ? { imagePaths: input.imagePaths } : {}),
+          outputSchema: input.outputSchema,
+          aiPreferences: input.aiPreferences,
+          allowWebSearch: input.allowWebSearch === true,
+          timeoutMs,
+          signal: context.controller.signal,
+          ...(proxyEnv ? { proxyEnv } : {})
+        });
+      }
+    } catch (error) {
+      const sleepAborted = channel.kind === 'direct_api' && context.getCancelled()?.message === DEVICE_SLEEP_INTERRUPTED;
+      let sleepAbortSaved = false;
+      if (recoveryState && ['turn_starting', 'turn_running'].includes(recoveryState.phase)) {
+        const details = getCodexTurnFailureDetails(error);
+        const queueRejected = channel.kind === 'direct_api' && channel.apiProvider === 'openai_compatible'
+          && isGatewayQueueRejection(details);
+        const rejectedBeforeProcessing = channel.kind === 'direct_api' && !context.getCancelled()
+          && (locallyDeferred || queueRejected);
+        const queueRejectionCount = priorQueueRejections + Number(queueRejected);
+        try {
+          persist({
+            ...recoveryState,
+            phase: 'turn_terminal',
+            threadId: details?.threadId ?? recoveryState.threadId ?? pendingThreadId,
+            turnId: details?.turnId ?? `${prefix}-failed-${Date.now().toString(36)}`,
+            terminalStatus: context.getCancelled() ? 'interrupted' : 'failed',
+            ...(sleepAborted ? { clientAbortedForDeviceSleep: true as const } : {}),
+            // 首次发送前的本机暂停，或兼容网关明确未给处理槽。断流和普通 503 保持未知处理结果。
+            ...(rejectedBeforeProcessing ? { rejectedBeforeProcessing: true as const,
+              ...(queueRejectionCount > 0 ? { gatewayQueueRejectionCount: queueRejectionCount } : {}) } : {})
+          });
+          sleepAbortSaved = sleepAborted;
+        } catch {
+          // 忽略恢复落盘异常
+        }
+      }
+      if (sleepAbortSaved) throw new Error(DEVICE_SLEEP_DIRECT_API_ABORTED, { cause: error });
+      throw error;
+    }
+
+    const modelFinishedAtMs = Date.now();
+    if (context.getCancelled()) throw context.getCancelled()!;
+    const current = this.getState(input.aiPreferences);
+    if (current.status !== 'connected' || healthAccountFingerprint(current) !== context.run.fingerprint) {
+      throw new Error('JOB_AUTH_ACCOUNT_CHANGED');
+    }
+    input.assertExecutionActive?.();
+    context.run.threadId = result.threadId;
+    context.run.turn = { threadId: result.threadId, turnId: result.turnId };
+    persist({
+      ...recoveryState!,
+      phase: 'turn_terminal',
+      threadId: result.threadId,
+      turnId: result.turnId,
+      terminalStatus: 'completed'
+    });
+    input.onCompletedResponse?.({
+      threadId: result.threadId,
+      turnId: result.turnId,
+      rawOutput: result.rawOutput
+    });
+    context.markSuccess();
+    return {
+      threadId: result.threadId,
+      turnId: result.turnId,
+      output: restoreCodexOptionalFields(apiRequest ? apiRequest.restore(result.parsedOutput) : result.parsedOutput, input.outputSchema) as T,
+      metrics: {
+        durationMs: Math.max(0, Date.now() - context.startedAtMs),
+        timingVersion: 2,
+        queueWaitMs: Math.max(0, context.permitGrantedAtMs - context.startedAtMs),
+        runtimeSetupMs: Math.max(0, modelStartedAtMs - context.permitGrantedAtMs),
+        modelDurationMs: Math.max(0, modelFinishedAtMs - modelStartedAtMs),
+        totalDurationMs: Math.max(0, Date.now() - context.startedAtMs),
+        modelStartedAt: new Date(modelStartedAtMs).toISOString(),
+        webSearches: 0,
+        webPageOpens: 0,
+        webPageFinds: 0,
+        webSearchOtherActions: 0,
+        inputTokens: result.inputTokens,
+        outputTokens: result.outputTokens,
+        cachedInputTokens: result.cachedInputTokens
+      }
+    };
+  }
+
   private async runAntigravityStructuredTurn<T>(
     input: Parameters<CodexRuntimeManager['runStructuredTurn']>[0],
     context: {
@@ -825,26 +1676,18 @@ export class CodexRuntimeManager extends EventEmitter {
       markSuccess: () => void;
     }
   ): Promise<{ threadId: string; turnId: string; output: T; metrics: TurnMetrics }> {
-    const executable = this.options.antigravityExecutable !== undefined
-      ? (this.options.antigravityExecutable && existsSync(this.options.antigravityExecutable) ? this.options.antigravityExecutable : null)
-      : resolveAntigravityExecutable();
+    const executable = this.resolveAntigravityBin();
     if (!this.options.runAntigravityTurn && !executable) {
       throw new Error('CODEX_RUNTIME_UNAVAILABLE');
     }
-    if (this.getState().status !== 'connected') {
-      if (this.options.executable && existsSync(this.options.executable)) {
-        await this.start().catch(() => undefined);
-      }
-      if (this.getState().status !== 'connected' && this.hasAntigravityRuntime()) {
-        this.setState(this.antigravityFallbackAccountState());
-      }
-    }
     if (context.getCancelled()) throw context.getCancelled()!;
-    if (this.state.status === 'connected') {
-      this.assertExpectedAccountFingerprint(input.expectedAccountFingerprint);
-      context.run.fingerprint = input.expectedAccountFingerprint
-        ?? stableHash({ provider: 'codex-chatgpt', displayLabel: this.state.displayLabel });
+    const account = this.getState(input.aiPreferences);
+    if (account.status !== 'connected') throw new Error('CODEX_AUTH_REQUIRED');
+    if (account.quota.status === 'exhausted') throw new Error('CODEX_QUOTA_EXHAUSTED');
+    if (input.expectedAccountFingerprint && healthAccountFingerprint(account) !== input.expectedAccountFingerprint) {
+      throw new Error('JOB_AUTH_ACCOUNT_CHANGED');
     }
+    context.run.fingerprint = input.expectedAccountFingerprint ?? healthAccountFingerprint(account);
     input.assertExecutionActive?.();
     input.assertRequestAllowed?.();
 
@@ -885,6 +1728,7 @@ export class CodexRuntimeManager extends EventEmitter {
     });
 
     const runner = this.options.runAntigravityTurn ?? runAntigravityCliTurn;
+    const proxyEnv = this.resolveProxyEnv();
     let agyResult: AntigravityCliTurnResult;
     try {
       agyResult = await runner({
@@ -893,10 +1737,17 @@ export class CodexRuntimeManager extends EventEmitter {
         prompt: input.prompt,
         ...(input.imagePaths ? { imagePaths: input.imagePaths } : {}),
         outputSchema: input.outputSchema,
-        aiPreferences: input.aiPreferences,
+        aiPreferences: {
+          modelId: resolveEffectiveModelId(input.aiPreferences),
+          reasoningEffort: input.aiPreferences.reasoningEffort,
+          ...(input.aiPreferences.webSearchEnabled !== undefined
+            ? { webSearchEnabled: input.aiPreferences.webSearchEnabled }
+            : {})
+        },
         allowWebSearch: input.allowWebSearch === true,
         timeoutMs: input.timeoutMs ?? this.options.requestTimeoutMs ?? HEALTH_MODEL_TURN_TIMEOUT_MS,
-        signal: context.controller.signal
+        signal: context.controller.signal,
+        ...(proxyEnv ? { proxyEnv } : {})
       });
     } catch (error) {
       if (recoveryState && ['turn_starting', 'turn_running'].includes(recoveryState.phase)) {
@@ -917,8 +1768,9 @@ export class CodexRuntimeManager extends EventEmitter {
     }
     const modelFinishedAtMs = Date.now();
     if (context.getCancelled()) throw context.getCancelled()!;
-    if (this.state.status === 'connected') {
-      this.assertExpectedAccountFingerprint(context.run.fingerprint ?? input.expectedAccountFingerprint);
+    const current = this.getState(input.aiPreferences);
+    if (current.status !== 'connected' || healthAccountFingerprint(current) !== context.run.fingerprint) {
+      throw new Error('JOB_AUTH_ACCOUNT_CHANGED');
     }
     input.assertExecutionActive?.();
     context.run.threadId = agyResult.threadId;
@@ -961,16 +1813,18 @@ export class CodexRuntimeManager extends EventEmitter {
 
   private async startInternal(): Promise<void> {
     if (!this.options.executable || !existsSync(this.options.executable)) {
-      if (this.hasAntigravityRuntime()) {
-        this.setState(this.antigravityFallbackAccountState());
-        return;
-      }
       this.setState(initialState(this.options.runtimeVersion, false));
       throw new Error('CODEX_RUNTIME_UNAVAILABLE');
     }
     mkdirSync(this.options.codexHome, { recursive: true, mode: 0o700 });
     mkdirSync(this.options.workingDirectory, { recursive: true, mode: 0o700 });
-    const client = this.createClient({ executable: this.options.executable, codexHome: this.options.codexHome, cwd: this.options.workingDirectory });
+    const proxyEnv = this.resolveProxyEnv();
+    const client = this.createClient({
+      executable: this.options.executable,
+      codexHome: this.options.codexHome,
+      cwd: this.options.workingDirectory,
+      ...(proxyEnv ? { proxyEnv } : {})
+    });
     // 每条模型轮次各有生命周期监听器，加上连接自身监听器；只提高到有界并发所需容量。
     if (client.getMaxListeners() !== 0) client.setMaxListeners(Math.max(client.getMaxListeners(),
       CODEX_MAX_CONCURRENT_STRUCTURED_TURNS + 4));
@@ -980,7 +1834,7 @@ export class CodexRuntimeManager extends EventEmitter {
       if (this.client !== client) return;
       // 先解绑已关闭的传输，取消轮次时不能向它追加 interrupt。
       this.client = null;
-      for (const run of this.activeRuns.values()) run.cancel(new CodexTurnFailure({ code,
+      for (const run of this.activeRuns.values()) if (run.channelKey === 'codex') run.cancel(new CodexTurnFailure({ code,
         ...(run.threadId ? { threadId: run.threadId } : {}), ...(run.turn ? { turnId: run.turn.turnId } : {}) }));
       this.turnScheduler.resetCooldown();
       this.setState({ ...this.state, status: 'error', displayLabel: label });
@@ -1412,10 +2266,10 @@ export class CodexRuntimeManager extends EventEmitter {
       && (next.status !== 'connected' || next.displayLabel !== this.state.displayLabel);
     this.state = next;
     for (const run of this.activeRuns.values()) {
-      if (run.fingerprint && !this.matchesAccountFingerprint(run.fingerprint)) run.cancel(new Error('JOB_AUTH_ACCOUNT_CHANGED'));
+      if (run.channelKey === 'codex' && run.fingerprint && !this.matchesAccountFingerprint(run.fingerprint)) run.cancel(new Error('JOB_AUTH_ACCOUNT_CHANGED'));
     }
     if (changedAccount) this.turnScheduler.resetCooldown();
-    this.emit('stateChanged', this.getState());
+    this.emit('stateChanged', structuredClone(this.state));
   }
 
   private matchesAccountFingerprint(expected: string): boolean {
