@@ -95,7 +95,7 @@ flowchart TB
 
 图中跨出本机的模型调用都经相同授权和执行栅栏；原始资料留存在本机，不代表必要内容从不发送给 OpenAI。提取与综合各自的 P03 只返回自己的校验路径，不会相互混用。旧条件补齐仅在缺少可用缓存时触发，不代表每次都重读全部报告。全文容量超过成员综合的硬限制时停止并保留已有结果，不分段或截断。
 
-主要代码入口：[主进程与 IPC](../../apps/desktop/src/main/index.ts)、[队列](../../apps/desktop/src/main/job-runner.ts)、[原件直读](../../apps/desktop/src/main/direct-original-extraction.ts)、[成员综合](../../apps/desktop/src/main/member-assessment-pipeline.ts)、[存储](../../packages/storage/src/index.ts)、[成员界面](../../apps/desktop/src/renderer/src/features/member/MemberProfileV2.tsx)。旧 processing-pipeline 仅保留旧记录兼容与合成回归，生产队列不走旧 OCR 提取入口。
+历史 V3 代码入口（归档于 Git 标签 `archive/v3-legacy-baseline`，V4 新架构见 [V4 重建架构蓝图](v4-core-rebuild-architecture.md)）：`apps/desktop/src/main/index.ts`、`apps/desktop/src/main/job-runner.ts`、`apps/desktop/src/main/direct-original-extraction.ts`、`apps/desktop/src/main/member-assessment-pipeline.ts`、`packages/storage/src/index.ts`、`apps/desktop/src/renderer/src/features/member/MemberProfileV2.tsx`。旧 processing-pipeline 仅保留旧记录兼容与合成回归，生产队列不走旧 OCR 提取入口。
 
 ## 全量清理与重建
 
@@ -107,7 +107,7 @@ P04 中结构合法但超出已核对医学范围的替换先隔离，依赖该�
 
 ## 局部隔离后的摘要展示
 
-`result-summary-v12` 是独立的展示版本，不改变事实接纳规则或健康事实版本。发布时局部隔离摘要与旧快照的只读展示共用 [摘要投影](../../apps/desktop/src/main/assessment-presentation.ts)；已发布快照经过原有成员、事实/背景版本、核对范围及规则有效性检查后，才进入展示。短标题与完整正文分开，完整解释、条件和行动的段落在界面去重时继续保留。
+`result-summary-v12` 是独立的展示版本，不改变事实接纳规则或健康事实版本。发布时局部隔离摘要与旧快照的只读展示共用摘要投影（`apps/desktop/src/main/assessment-presentation.ts`，见 Git 标签 `archive/v3-legacy-baseline`）；已发布快照经过原有成员、事实/背景版本、核对范围及规则有效性检查后，才进入展示。短标题与完整正文分开，完整解释、条件和行动的段落在界面去重时继续保留。
 
 整体总览与单个身体系统使用不同摘要函数。总览兼容重建按仍合格的主体主题组织，优先重要判断，不再为全部系统拼接目录。实际身体解释只摘用完整的主张、理由、不确定条件和节点限制单元；过长单元整体留在详情，不截断否定或检查条件。次关联不能代替另一个系统的主体概况，例如甲状腺的免疫关联不取代血常规。家庭入口与成员总览共用同一完整概况，长正文可展开；主题入口不推导新的正常、疾病或风险结论。没有变化且有效的模型整体总述继续原样读取；历史展示投影不写数据库，不恢复被隔离的医学判断，也不冒充新一轮分析。
 
@@ -135,9 +135,9 @@ P02 在一次完整成员综合中评估饮食与摄入、运动与活动、睡�
 
 ## 指标入口与可比序列分离
 
-身体页的指标入口由 [只读分组](../../apps/desktop/src/renderer/src/features/member/metric-presentation.ts) 生成：已验证概念按概念编号合并阅读入口，其余仅按规范空格和全角符号后的精确原名合并。模型候选、不同概念和左右侧不模糊合并。底层原值、单位、检测条件、来源和趋势序列保持不变，不需要重新提取或成员综合。
+身体页的指标入口由只读分组（`apps/desktop/src/renderer/src/features/member/metric-presentation.ts`，见 Git 标签 `archive/v3-legacy-baseline`）生成：已验证概念按概念编号合并阅读入口，其余仅按规范空格和全角符号后的精确原名合并。模型候选、不同概念和左右侧不模糊合并。底层原值、单位、检测条件、来源和趋势序列保持不变，不需要重新提取或成员综合。
 
-- [指标历史](../../apps/desktop/src/renderer/src/features/member/MetricHistory.tsx) 同时展示所有分组的全部历史表格，单位、标本、方法和部位不同的序列通过选择器分别看图。任何一组读取失败都提示重试，不把部分历史冒充完整历史。
+- 指标历史（`apps/desktop/src/renderer/src/features/member/MetricHistory.tsx`，见 Git 标签 `archive/v3-legacy-baseline`）同时展示所有分组的全部历史表格，单位、标本、方法和部位不同的序列通过选择器分别看图。任何一组读取失败都提示重试，不把部分历史冒充完整历史。
 - 未明日期不冒充最新记录，同日存在多个不同结果时不任取一个代表。不可比点、界限值不绘点；同日多条记录不连接趋势。
 - 数值原文已带相同单位时不重复追加单位，不换算、不修正 OCR 数值；原报告明确空白/未检测的项目放到单独折叠区，阴性、未见异常和零值继续正常显示。
 - 这是阅读层改动，不代表原有别名映射、日期缺口、未接纳项目或被隔离的综合判断已经补齐。
@@ -204,7 +204,7 @@ P03/P04 的完整节点替换遵守最小字段修正：撤销不适用知识引
 
 普通局部重核允许有限的版本化来源补齐：同一成员、文件与原件哈希下，既有医疗字段逐字不变，旧栏目为空，且新旧共享完整、已核验的同一发现来源框架，真实栏目能在该框架中唯一定位时，可新增来源修订。旧引用与旧版本保留，事实版本递增并使依赖解读过期；同批竞争栏目、人工锁定、人工修正及并发版本变化不能借此覆盖。相同来源重复提交保持幂等。旧短引文与新增长段、跨页栏目尚无唯一对应证明时，不按名称、数值或页码猜配，也不将这条窄路径当作任意来源纠错授权；仍保留具体疑点，等待正式核验。
 
-P01/P03 的返回协议采用独立版本的短键对象格式，由 [原件返回协议](../../apps/desktop/src/main/direct-original-wire.ts) 机械还原为既有领域契约。只缩短重复属性名，不缩短或删除原句、结果、单位、不等号、日期角色、左右侧、条件及引用 ID，也不拆输入原页。可选字段的 presence 标记明确区分缺省、显式 null 和空数组；所有 wire 属性必填，未知键、混合格式、错误版本或不一致的 presence 一律拒绝，还原后仍通过原有 Zod 与来源接纳门禁。尤其 `primaryClinicalTimeIndex=null` 不能被转换成字段缺省而触发旧版默认日期选择。数据库、哈希和续跑缓存仍使用 canonical 领域结构，保留已保存的真实收据及 `repairAttempted`，单纯 wire 协议升级不重置唯一一次 P03 或已完成结果。既有缓存中已经缺省的字段不被猜补。短键仅降低返回格式开销，不证明上游流式连接故障已经修复；完成与失败仍依据正式 turn 终态。
+P01/P03 的返回协议采用独立版本的短键对象格式，由原件返回协议（`apps/desktop/src/main/direct-original-wire.ts`，见 Git 标签 `archive/v3-legacy-baseline`）机械还原为既有领域契约。只缩短重复属性名，不缩短或删除原句、结果、单位、不等号、日期角色、左右侧、条件及引用 ID，也不拆输入原页。可选字段的 presence 标记明确区分缺省、显式 null 和空数组；所有 wire 属性必填，未知键、混合格式、错误版本或不一致的 presence 一律拒绝，还原后仍通过原有 Zod 与来源接纳门禁。尤其 `primaryClinicalTimeIndex=null` 不能被转换成字段缺省而触发旧版默认日期选择。数据库、哈希和续跑缓存仍使用 canonical 领域结构，保留已保存的真实收据及 `repairAttempted`，单纯 wire 协议升级不重置唯一一次 P03 或已完成结果。既有缓存中已经缺省的字段不被猜补。短键仅降低返回格式开销，不证明上游流式连接故障已经修复；完成与失败仍依据正式 turn 终态。
 
 P03 的四块输入（修复请求、完整原件目录、目标正文、同轮只读目录）另用独立版本的一对一短键表示；不改变授权目标、原值、原句、引用闭包、数组顺序或缺省/null 区别。全部原页图片仍一次发送，原生文字不裁剪。最终完整提示词按 UTF-8 字节检查本地 256 KiB 传输预算（含规则和格式说明）；这不是模型 token 上限，也不借用旧 OCR 分块参数。前置检查不通过时不创建 P03 传输、不消费修复次数，保留成功的 P01 canonical 回执和真实收据，正常续跑从唯一 P03 继续。
 
@@ -273,7 +273,7 @@ P02 的 `topicKey` 表达用户关心的健康主题，同一问题的事实、�
 
 ## 原始资料驱动的提取与全量重建
 
-新导入与全量重建共用 [原件准备入口](../../apps/desktop/src/main/source-normalization.ts)。2026-10-14 起正式入口不调用 Mac Vision 或其他本机 OCR；所有真实页面一次传给模型，模型读取身份、日期角色、结果、单位及解释条件，应用只做技术与表示一致性检查。模型原文出处不冒充独立 OCR 证明，也不意味着已经医学核验正确；实际识别质量需对照原件验收。
+新导入与全量重建共用原件准备入口（`apps/desktop/src/main/source-normalization.ts`，见 Git 标签 `archive/v3-legacy-baseline`）。2026-10-14 起正式入口不调用 Mac Vision 或其他本机 OCR；所有真实页面一次传给模型，模型读取身份、日期角色、结果、单位及解释条件，应用只做技术与表示一致性检查。模型原文出处不冒充独立 OCR 证明，也不意味着已经医学核验正确；实际识别质量需对照原件验收。
 
 - 科学计数法、全角符号及非补零日期只做确定性格式归一化，不改原值，也不因排版差异重复调用模型。
 - 日期继承区分检查、签发及历史日期；同报告跨页共享日期仍须有真实出处，跨年度列不借首页日期填补。报告元数据与项目日期都须检查来源，不能只保护指标而让时间线保留错误日期。

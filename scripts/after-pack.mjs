@@ -45,7 +45,4 @@ export default async function afterPack(context) {
   const sqliteNative = await stat(join(sqliteRoot, 'better_sqlite3.node')).catch(() => null);
   if (!sqliteNative?.isFile() || sqliteNative.size === 0) throw new Error('TARGET_SQLITE_NATIVE_MISSING');
   await assertBinaryTarget(join(sqliteRoot, 'better_sqlite3.node'), target, 'better_sqlite3');
-
-  const runtimeExecutable = join(resourcesRoot, 'runtime', 'codex', target, 'bin', platform === 'win32' ? 'codex.exe' : 'codex');
-  await assertBinaryTarget(runtimeExecutable, target, 'codex');
 }

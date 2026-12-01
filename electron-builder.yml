@@ -15,10 +15,6 @@ files:
   - docs/THIRD_PARTY_NOTICES.md
   - docs/LEGAL_NOTICES.md
 extraResources:
-  - from: .runtime-stage/codex
-    to: runtime/codex
-  - from: .runtime-stage/libreoffice
-    to: runtime/libreoffice
   - from: node_modules/pdfjs-dist/cmaps
     to: pdfjs-cmaps
   - from: LICENSE

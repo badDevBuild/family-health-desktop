@@ -10,10 +10,10 @@ export default tseslint.config(
       'release/**',
       'coverage/**',
       // 本机私有核查产物不是产品源码，也不应被公共代码检查收集。
-      'artifacts/private-audit/**',
+      'artifacts/**',
+      'fixtures/**',
       // 宣传视频工程已被 Git 忽略，不属于应用源码门禁。
       'promo-video/**',
-      'schemas/codex/**',
       'family-health-desktop-review-evidence-*/**',
       'family-health-review-*/**',
       'fhd-review-*/**',

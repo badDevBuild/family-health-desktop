@@ -9,21 +9,26 @@ export default defineConfig({
     resolve: {
       alias: {
         '@contracts': resolve('packages/contracts/src'),
-        '@core': resolve('packages/health-core/src'),
         '@storage': resolve('packages/storage/src'),
-        '@workflow': resolve('packages/workflow/src'),
-        '@codex': resolve('packages/codex-adapter/src'),
-        '@ingestion': resolve('packages/ingestion/src')
+        '@engine': resolve('packages/engine/src')
       }
     },
     build: {
       rollupOptions: {
-        input: resolve('apps/desktop/src/main/index.ts')
+        input: resolve('apps/desktop/src/main/index.ts'),
+        output: {
+          entryFileNames: 'index.js'
+        }
       }
     }
   },
   preload: {
     plugins: [externalizeDepsPlugin()],
+    resolve: {
+      alias: {
+        '@contracts': resolve('packages/contracts/src')
+      }
+    },
     build: {
       rollupOptions: {
         input: resolve('apps/desktop/src/preload/index.ts'),
@@ -40,8 +45,7 @@ export default defineConfig({
     resolve: {
       alias: {
         '@renderer': resolve('apps/desktop/src/renderer/src'),
-        '@contracts': resolve('packages/contracts/src'),
-        '@core': resolve('packages/health-core/src')
+        '@contracts': resolve('packages/contracts/src')
       }
     },
     build: {

@@ -20,12 +20,13 @@
 - 甲状腺语义整理页面回执：[`j2-thyroid`](screenshots/app-pages-2026-09-21/acceptance-scenarios/j2-thyroid/)
 - 一次体检多文件与历史结果页面回执：[`j3-event`](screenshots/app-pages-2026-09-21/acceptance-scenarios/j3-event/)
 - 取消、重启和旧事实保留页面回执：[`j4-exception`](screenshots/app-pages-2026-09-21/acceptance-scenarios/j4-exception/)
-- 合成工作区播种脚本：[`seed-member-v2-smoke.ts`](../scripts/seed-member-v2-smoke.ts)
-- “采纳 → 新报告 → 更新分析 → 保留行动”脚本：[`advance-member-v2-smoke.ts`](../scripts/advance-member-v2-smoke.ts)
-- 甲状腺语义旅程脚本：[`seed-member-v2-thyroid-smoke.ts`](../scripts/seed-member-v2-thyroid-smoke.ts)
-- 报告转事件旅程脚本：[`seed-member-v2-event-smoke.ts`](../scripts/seed-member-v2-event-smoke.ts)
-- 日常更新与例外旅程脚本：[`run-member-v2-exception-smoke.ts`](../scripts/run-member-v2-exception-smoke.ts)
-- 可重复逐页截图脚本：[`capture-member-v2-personal-ui.mjs`](../scripts/capture-member-v2-personal-ui.mjs)
+以下历史 V2 验收脚本已归档于 Git 标签 `archive/v3-legacy-baseline`（V4 统一北极星验收见 `scripts/run-northstar-benchmark.ts` 与 [V4 重建架构蓝图](desktop/v4-core-rebuild-architecture.md)）：
+- 合成工作区播种脚本：`scripts/seed-member-v2-smoke.ts`
+- “采纳 → 新报告 → 更新分析 → 保留行动”脚本：`scripts/advance-member-v2-smoke.ts`
+- 甲状腺语义旅程脚本：`scripts/seed-member-v2-thyroid-smoke.ts`
+- 报告转事件旅程脚本：`scripts/seed-member-v2-event-smoke.ts`
+- 日常更新与例外旅程脚本：`scripts/run-member-v2-exception-smoke.ts`
+- 可重复逐页截图脚本：`scripts/capture-member-v2-personal-ui.mjs`
 - 实施基线与数据保护说明：[`member-profile-v2-implementation-baseline.md`](member-profile-v2-implementation-baseline.md)
 
 截图审计结果：J1–J4 均使用隔离 SQLite 工作区和真实 React／IPC 页面重放。标准视口覆盖 5 个页签以及指标、事件、证据三类详情；每组 200% 等效视口均覆盖 5 个页签，`documentScrollWidth === documentClientWidth === 720`，无横向溢出；当前页面不存在无文字、无 `aria-label`、无 `title` 的按钮。键盘旅程均通过“身体与指标页签 → 身体系统 → 指标 → 证据 → Escape 关闭”，证据侧栏打开时焦点进入关闭按钮，关闭后焦点返回原证据按钮。J1 在同一工作区完成“采纳行动 → 导入第四次 LDL → 系统说明变为四点非单调趋势 → 重启应用”；重启后界面直接显示“已采纳”，没有再次打开采纳表单，也没有重复建议。

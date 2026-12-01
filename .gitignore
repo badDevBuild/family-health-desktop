@@ -34,6 +34,7 @@ progress.md
 builder-debug.yml
 
 # 真实健康资料、运行时工作区与认证材料绝不能进入 Git。
+fixtures/
 workspace/
 vault/
 backups/

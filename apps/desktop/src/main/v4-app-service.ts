@@ -1,0 +1,970 @@
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { basename, extname, join } from 'node:path';
+import { createCanvas } from '@napi-rs/canvas';
+import {
+  v4ActionUpdateInputSchema,
+  v4AiSaveAndTestInputSchema,
+  v4DocumentsImportPathsInputSchema,
+  v4DocumentsReassignInputSchema,
+  v4FactsUpdateInputSchema,
+  v4MemberNoteSaveInputSchema,
+  v4MemberSaveInputSchema,
+  v4QueueProcessAllInputSchema,
+  type V4ActionItemView,
+  type V4AiSettingsView,
+  type V4ApiProtocol,
+  type V4BootstrapPayload,
+  type V4DocumentsQueuePayload,
+  type V4EventPayloadMap,
+  type V4ImportFilesResult,
+  type V4MemberNoteView,
+  type V4MemberOverview,
+  type V4MemberSummary,
+  type V4PagePreviewPayload,
+  type V4ProcessAllResult,
+  type V4QueueStats,
+  type V4Result
+} from '@contracts';
+import {
+  DirectHttpModelClient,
+  openPdfDocument,
+  PersistentV4Scheduler,
+  type ModelClient,
+  type SchedulerEvent
+} from '@engine';
+import {
+  createSchedulerStoreAdapter,
+  importLegacyV3Database,
+  openV4HealthStore,
+  type MemberRecordV4,
+  type V4HealthStore
+} from '@storage';
+import { ApiKeyVault, type SafeStorageBackend } from './ai-providers/api-key-vault.js';
+
+const AI_SETTINGS_KEY = 'ai_connection_v4';
+const CONSENT_SETTINGS_KEY = 'ai_consent_v4';
+const ACTIVE_MEMBER_KEY = 'active_member_id_v4';
+const DEFAULT_CONCURRENCY = 2;
+const MAX_IMPORT_FILE_BYTES = 80 * 1024 * 1024;
+const SUPPORTED_EXTS = new Set(['.pdf', '.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif', '.docx', '.doc', '.txt']);
+
+interface StoredAiConfig {
+  configured: boolean;
+  protocol: V4ApiProtocol;
+  baseUrl: string;
+  model: string;
+  assessModel: string | null;
+  reviewModel: string | null;
+  concurrency: number;
+  recipientLabel: string;
+  lastTestOk: boolean | null;
+  lastTestMessage: string | null;
+  lastTestLatencyMs: number | null;
+}
+
+interface StoredConsent {
+  recipientLabel: string;
+  consentedAt: string;
+}
+
+export type V4EventEmitter = <K extends keyof V4EventPayloadMap>(
+  event: K,
+  payload: V4EventPayloadMap[K]
+) => void;
+
+export type V4ModelClientFactory = (params: {
+  protocol: V4ApiProtocol;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  concurrency: number;
+  recipient: string;
+}) => ModelClient;
+
+function fail<T>(code: string, message: string, retryable = false, recipientLabel?: string): V4Result<T> {
+  return {
+    ok: false,
+    error: {
+      code,
+      message,
+      retryable,
+      ...(recipientLabel ? { recipientLabel } : {})
+    }
+  };
+}
+
+function buildVaultProviderKey(protocol: V4ApiProtocol, baseUrl: string): string {
+  try {
+    const parsed = new URL(baseUrl);
+    return `v4:${protocol}:${parsed.host.toLowerCase()}`;
+  } catch {
+    return `v4:${protocol}:custom`;
+  }
+}
+
+function inferRecipientLabel(protocol: V4ApiProtocol, baseUrl: string, custom?: string): string {
+  if (custom?.trim()) return custom.trim();
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    if (host === 'generativelanguage.googleapis.com') return 'Google Gemini API';
+    if (host === 'api.openai.com') return 'OpenAI API';
+    if (host === 'api.anthropic.com') return 'Anthropic Claude API';
+    if (host === '127.0.0.1' || host === 'localhost' || host.startsWith('100.') || host.startsWith('192.168.') || host.endsWith('.local')) {
+      return `本机/局域网模型 (${host})`;
+    }
+    return host;
+  } catch {
+    return protocol === 'gemini' ? 'Google Gemini API' : '自定义模型接口';
+  }
+}
+
+function isLocalPrivateUrl(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return (
+      host === '127.0.0.1'
+      || host === 'localhost'
+      || host === '::1'
+      || host.endsWith('.local')
+      || host.startsWith('10.')
+      || host.startsWith('192.168.')
+      || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host)
+      || /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function defaultAiConfig(): StoredAiConfig {
+  return {
+    configured: false,
+    protocol: 'openai_compatible',
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-4o',
+    assessModel: null,
+    reviewModel: null,
+    concurrency: DEFAULT_CONCURRENCY,
+    recipientLabel: '未配置模型服务',
+    lastTestOk: null,
+    lastTestMessage: null,
+    lastTestLatencyMs: null
+  };
+}
+
+/**
+ * V4 桌面端核心业务服务（脱离 Electron 框架可直接测试）：
+ * - 单一持有 V4HealthStore（13 表）与 ApiKeyVault（钥匙串/DPAPI 加密密钥）；
+ * - 启动时自动探测并无损导入旧 V3 health.db（含冷备份 + 恢复中断任务）；
+ * - 全部 19 条 IPC 请求均在此处汇总，绝不泄露明文密钥或未脱敏敏感原文。
+ */
+export class V4AppService {
+  readonly store: V4HealthStore;
+  readonly vaultSecrets: ApiKeyVault;
+  readonly legacyMigratedCount: number;
+  private readonly onEvent: V4EventEmitter | undefined;
+  private readonly clientFactory: V4ModelClientFactory;
+  private activeAbortController: AbortController | null = null;
+  private runningPromise: Promise<void> | null = null;
+
+  constructor(params: {
+    workspaceDir: string;
+    secretsDir: string;
+    safeStorage?: SafeStorageBackend | null;
+    onEvent?: V4EventEmitter;
+    clientFactory?: V4ModelClientFactory;
+  }) {
+    this.store = openV4HealthStore({ workspaceDir: params.workspaceDir });
+    this.vaultSecrets = new ApiKeyVault({
+      storageDir: params.secretsDir,
+      ...(params.safeStorage !== undefined ? { safeStorage: params.safeStorage } : {})
+    });
+    this.onEvent = params.onEvent;
+    this.clientFactory = params.clientFactory ?? ((cfg) =>
+      new DirectHttpModelClient({
+        protocol: cfg.protocol,
+        baseUrl: cfg.baseUrl,
+        apiKey: cfg.apiKey,
+        model: cfg.model,
+        recipient: cfg.recipient,
+        defaultConcurrency: cfg.concurrency,
+        ...(isLocalPrivateUrl(cfg.baseUrl) ? { defaultTimeouts: { ttfbMs: 180_000 } } : {})
+      })
+    );
+
+    // 若存在旧版 V3 health.db，自动执行一次幂等零丢失迁入
+    let migrated = 0;
+    const legacyDbPath = join(this.store.workspaceDir, 'health.db');
+    if (existsSync(legacyDbPath)) {
+      try {
+        const receipt = importLegacyV3Database({ legacyDbPath, store: this.store });
+        if (!receipt.alreadyImported) {
+          migrated = receipt.counts.documents + receipt.counts.members;
+        }
+      } catch {
+        // 旧库损坏时不阻断 V4 启动，保留原文件不动
+      }
+    }
+    this.legacyMigratedCount = migrated;
+    this.store.jobs.recoverInterruptedJobsOnStartup();
+  }
+
+  private mapMemberSummary(member: MemberRecordV4): V4MemberSummary {
+    const docs = this.store.documents.listDocuments({ memberId: member.id });
+    const attentions = this.store.facts.listAttentionItems({ memberId: member.id, status: 'open' });
+    const published = this.store.assessments.getPublishedSnapshot(member.id);
+    return {
+      id: member.id,
+      displayName: member.displayName,
+      relation: member.relation,
+      birthYear: member.birthYear,
+      genderContext: member.genderContext,
+      aliases: member.aliases,
+      familyContextNote: member.familyContextNote,
+      dataVersion: member.dataVersion,
+      documentCount: docs.length,
+      attentionCount: attentions.length,
+      hasPublishedAssessment: Boolean(published),
+      assessmentOutdated: Boolean(published?.isOutdated)
+    };
+  }
+
+  private getStoredAiConfig(): StoredAiConfig {
+    return this.store.jobs.getSetting<StoredAiConfig>(AI_SETTINGS_KEY) ?? defaultAiConfig();
+  }
+
+  private buildAiSettingsView(): V4AiSettingsView {
+    const cfg = this.getStoredAiConfig();
+    const consent = this.store.jobs.getSetting<StoredConsent>(CONSENT_SETTINGS_KEY);
+    const providerKey = buildVaultProviderKey(cfg.protocol, cfg.baseUrl);
+    const hasStoredApiKey = this.vaultSecrets.hasApiKey(providerKey);
+    return {
+      ...cfg,
+      hasStoredApiKey,
+      consentedRecipient: consent?.recipientLabel ?? null
+    };
+  }
+
+  private computeQueueStats(memberId?: string | null): V4QueueStats {
+    const docs = memberId ? this.store.documents.listDocuments({ memberId }) : this.store.documents.listDocuments();
+    const extJobs = this.store.jobs.listExtractionJobs();
+    const runningExt = extJobs.some((j) => j.status === 'running' || j.status === 'retry_wait');
+    const assessJobs = this.store.jobs.listAssessmentJobs();
+    const runningAssess = assessJobs.some((j) => j.status === 'running' || j.status === 'retry_wait');
+
+    let queuedCount = 0;
+    let runningCount = 0;
+    let needsMemberCount = 0;
+    let needsAttentionCount = 0;
+    let failedCount = 0;
+    let readyCount = 0;
+
+    for (const d of docs) {
+      if (d.status === 'unassigned' || d.status === 'queued') queuedCount += 1;
+      else if (d.status === 'extracting') runningCount += 1;
+      else if (d.status === 'needs_member') needsMemberCount += 1;
+      else if (d.status === 'ready_with_attention') {
+        needsAttentionCount += 1;
+        readyCount += 1;
+      } else if (d.status === 'failed') failedCount += 1;
+      else if (d.status === 'ready' || d.status === 'non_medical') readyCount += 1;
+    }
+
+    return {
+      totalCount: docs.length,
+      queuedCount,
+      runningCount,
+      needsMemberCount,
+      needsAttentionCount,
+      failedCount,
+      readyCount,
+      isProcessing: Boolean(this.runningPromise) || runningExt || runningAssess || runningCount > 0
+    };
+  }
+
+  bootstrap(platform: 'darwin' | 'win32' | 'linux', appVersion: string): V4Result<V4BootstrapPayload> {
+    const members = this.store.members.listMembers().map((m) => this.mapMemberSummary(m));
+    const savedActive = this.store.jobs.getSetting<string>(ACTIVE_MEMBER_KEY);
+    const activeMemberId = members.some((m) => m.id === savedActive) ? savedActive! : (members[0]?.id ?? null);
+    return {
+      ok: true,
+      data: {
+        platform,
+        appVersion,
+        members,
+        activeMemberId,
+        aiSettings: this.buildAiSettingsView(),
+        queueStats: this.computeQueueStats(),
+        legacyMigratedCount: this.legacyMigratedCount
+      }
+    };
+  }
+
+  listMembers(): V4Result<V4MemberSummary[]> {
+    return { ok: true, data: this.store.members.listMembers().map((m) => this.mapMemberSummary(m)) };
+  }
+
+  saveMember(rawInput: unknown): V4Result<V4MemberSummary> {
+    const parsed = v4MemberSaveInputSchema.safeParse(rawInput);
+    if (!parsed.success) return fail('INVALID_INPUT', '请检查成员姓名与基本资料格式');
+    const input = parsed.data;
+    try {
+      const saved = input.id && this.store.members.getMember(input.id)
+        ? this.store.members.updateMember(input.id, {
+          displayName: input.displayName,
+          relation: input.relation,
+          ...(input.birthYear !== undefined ? { birthYear: input.birthYear } : {}),
+          ...(input.genderContext !== undefined ? { genderContext: input.genderContext } : {}),
+          ...(input.aliases !== undefined ? { aliases: input.aliases } : {}),
+          ...(input.familyContextNote !== undefined ? { familyContextNote: input.familyContextNote } : {})
+        })
+        : this.store.members.createMember({
+          ...(input.id ? { id: input.id } : {}),
+          displayName: input.displayName,
+          relation: input.relation,
+          ...(input.birthYear !== undefined ? { birthYear: input.birthYear } : {}),
+          ...(input.genderContext !== undefined ? { genderContext: input.genderContext } : {}),
+          ...(input.aliases !== undefined ? { aliases: input.aliases } : {}),
+          ...(input.familyContextNote !== undefined ? { familyContextNote: input.familyContextNote } : {})
+        });
+      this.store.jobs.setSetting(ACTIVE_MEMBER_KEY, saved.id);
+      return { ok: true, data: this.mapMemberSummary(saved) };
+    } catch (error) {
+      return fail('MEMBER_SAVE_FAILED', error instanceof Error ? error.message : '保存成员失败');
+    }
+  }
+
+  archiveMember(memberId: string): V4Result<{ memberId: string }> {
+    if (!this.store.members.getMember(memberId)) {
+      return fail('MEMBER_NOT_FOUND', '未找到指定成员');
+    }
+    this.store.members.archiveMember(memberId);
+    return { ok: true, data: { memberId } };
+  }
+
+  getMemberOverview(memberId: string): V4Result<V4MemberOverview> {
+    const member = this.store.members.getMember(memberId);
+    if (!member) return fail('MEMBER_NOT_FOUND', '未找到该成员档案');
+    this.store.jobs.setSetting(ACTIVE_MEMBER_KEY, member.id);
+
+    const publishedView = this.store.assessments.getPublishedSnapshot(member.id);
+    const assessJobs = this.store.jobs.listAssessmentJobs(member.id);
+    const latestAssessJob = assessJobs[0] ?? null;
+
+    const overview: V4MemberOverview = {
+      member: this.mapMemberSummary(member),
+      publishedAssessment: publishedView
+        ? {
+          id: publishedView.snapshot.id,
+          version: publishedView.snapshot.version,
+          basedOnDataVersion: publishedView.snapshot.basedOnDataVersion,
+          currentDataVersion: publishedView.currentDataVersion,
+          isOutdated: publishedView.isOutdated,
+          reviewStatus: publishedView.snapshot.reviewStatus,
+          modelId: publishedView.snapshot.modelId,
+          publishedAt: publishedView.snapshot.publishedAt,
+          safetyRemovedCount: publishedView.snapshot.safetyRemovedCount,
+          overview: publishedView.snapshot.draft.overview,
+          systems: publishedView.snapshot.draft.systems,
+          crossSystemInsights: publishedView.snapshot.draft.crossSystemInsights
+        }
+        : null,
+      assessmentJobStatus: latestAssessJob?.status ?? null,
+      assessmentJobError: latestAssessJob?.status === 'failed' ? latestAssessJob.errorMessage : null,
+      labResults: this.store.facts.listLabResults(member.id).map((l) => ({
+        ...l,
+        displayName: l.canonicalName ?? l.rawName,
+        systemId: l.systemIds[0] ?? 'other'
+      })),
+      labTrends: this.store.facts.getNormalizedLabTrends(member.id),
+      clinicalFindings: this.store.facts.listClinicalFindings(member.id).map((f) => ({
+        ...f,
+        systemId: f.systemIds[0] ?? 'other'
+      })),
+      notes: this.store.members.listNotes(member.id).map((n) => ({
+        id: n.id,
+        memberId: n.memberId,
+        kind: n.kind,
+        effectiveDate: n.effectiveDate,
+        content: n.content,
+        createdAt: n.createdAt
+      })),
+      actions: this.store.assessments.listActionItems(member.id),
+      openAttentions: this.store.facts.listAttentionItems({ memberId: member.id, status: 'open' })
+    };
+    return { ok: true, data: overview };
+  }
+
+  saveNote(rawInput: unknown): V4Result<V4MemberNoteView> {
+    const parsed = v4MemberNoteSaveInputSchema.safeParse(rawInput);
+    if (!parsed.success) return fail('INVALID_INPUT', '请填写有效记录内容');
+    const input = parsed.data;
+    try {
+      const note = input.id && this.store.members.getNote(input.id)
+        ? this.store.members.updateNote(input.id, {
+          kind: input.kind,
+          ...(input.effectiveDate !== undefined ? { effectiveDate: input.effectiveDate } : {}),
+          content: input.content
+        })
+        : this.store.members.addNote({
+          memberId: input.memberId,
+          kind: input.kind,
+          ...(input.effectiveDate !== undefined ? { effectiveDate: input.effectiveDate } : {}),
+          content: input.content
+        });
+      return {
+        ok: true,
+        data: {
+          id: note.id,
+          memberId: note.memberId,
+          kind: note.kind,
+          effectiveDate: note.effectiveDate,
+          content: note.content,
+          createdAt: note.createdAt
+        }
+      };
+    } catch (error) {
+      return fail('NOTE_SAVE_FAILED', error instanceof Error ? error.message : '保存个人备注失败');
+    }
+  }
+
+  deleteNote(noteId: string): V4Result<{ deleted: boolean }> {
+    return { ok: true, data: { deleted: this.store.members.deleteNote(noteId) } };
+  }
+
+  listDocuments(memberId?: string | null): V4Result<V4DocumentsQueuePayload> {
+    const docs = memberId ? this.store.documents.listDocuments({ memberId }) : this.store.documents.listDocuments();
+    const extJobs = this.store.jobs.listExtractionJobs();
+    const latestJobByDoc = new Map<string, (typeof extJobs)[number]>();
+    for (const j of extJobs) {
+      if (!latestJobByDoc.has(j.documentId)) latestJobByDoc.set(j.documentId, j);
+    }
+    const openAttentions = this.store.facts.listAttentionItems({ status: 'open' });
+    const attentionByDoc = new Map<string, typeof openAttentions>();
+    for (const item of openAttentions) {
+      const arr = attentionByDoc.get(item.documentId) ?? [];
+      arr.push(item);
+      attentionByDoc.set(item.documentId, arr);
+    }
+
+    const items = docs.map((d) => {
+      const attList = attentionByDoc.get(d.id) ?? [];
+      const memberItem = attList.find((a) => a.itemType === 'needs_member');
+      return {
+        id: d.id,
+        memberId: d.memberId,
+        displayName: d.displayName,
+        pageCount: d.pageCount,
+        docType: d.docType,
+        title: d.title,
+        organization: d.organization,
+        examDate: d.examDate,
+        reportedSubjectName: d.reportedSubjectName,
+        status: d.status,
+        excluded: d.excluded,
+        errorCode: d.errorCode,
+        errorMessage: d.errorMessage,
+        nonMedicalReason: d.nonMedicalReason,
+        jobStatus: latestJobByDoc.get(d.id)?.status ?? null,
+        openAttentionCount: attList.length,
+        suggestedMemberId: memberItem?.suggestedMemberId ?? null,
+        attentionReason: memberItem?.reason ?? attList[0]?.reason ?? null,
+        createdAt: d.createdAt,
+        updatedAt: d.updatedAt
+      };
+    });
+
+    return {
+      ok: true,
+      data: {
+        documents: items,
+        stats: this.computeQueueStats(memberId)
+      }
+    };
+  }
+
+  async importPaths(rawInput: unknown): Promise<V4Result<V4ImportFilesResult>> {
+    const parsed = v4DocumentsImportPathsInputSchema.safeParse(rawInput);
+    if (!parsed.success) return fail('INVALID_INPUT', '导入参数无效');
+    const { memberId, filePaths, autoStart } = parsed.data;
+    if (memberId && !this.store.members.getMember(memberId)) {
+      return fail('MEMBER_NOT_FOUND', '所选归属成员不存在');
+    }
+
+    let importedCount = 0;
+    let deduplicatedCount = 0;
+    const rejected: Array<{ displayName: string; reason: string }> = [];
+
+    for (const filePath of filePaths) {
+      const displayName = basename(filePath);
+      try {
+        const ext = extname(filePath).toLowerCase();
+        if (!SUPPORTED_EXTS.has(ext)) {
+          rejected.push({ displayName, reason: '暂不支持该文件格式' });
+          continue;
+        }
+        const st = statSync(filePath);
+        if (!st.isFile() || st.size <= 0) {
+          rejected.push({ displayName, reason: '文件为空或不可读' });
+          continue;
+        }
+        if (st.size > MAX_IMPORT_FILE_BYTES) {
+          rejected.push({ displayName, reason: '文件体积超过 80MB 上限' });
+          continue;
+        }
+        const res = this.store.documents.ingestDocument({ memberId, filePath, displayName });
+        if (res.deduplicated) deduplicatedCount += 1;
+        else {
+          importedCount += 1;
+          this.onEvent?.('documentUpdated', {
+            documentId: res.document.id,
+            memberId: res.document.memberId,
+            status: res.document.status
+          });
+        }
+      } catch (error) {
+        rejected.push({ displayName, reason: error instanceof Error ? error.message : '导入失败' });
+      }
+    }
+
+    let startedProcessing = false;
+    if (autoStart && importedCount > 0) {
+      const startRes = this.processAll({});
+      startedProcessing = startRes.ok && startRes.data.started;
+    }
+
+    return { ok: true, data: { importedCount, deduplicatedCount, rejected, startedProcessing } };
+  }
+
+  reassignDocument(rawInput: unknown): V4Result<{ reusedChunks: boolean; status: V4DocumentsQueuePayload['documents'][number]['status'] }> {
+    const parsed = v4DocumentsReassignInputSchema.safeParse(rawInput);
+    if (!parsed.success) return fail('INVALID_INPUT', '改归属参数无效');
+    const { documentId, newMemberId, addReportedNameAsAlias, autoStartIfQueued } = parsed.data;
+    try {
+      const res = this.store.documents.reassignDocumentMember(documentId, newMemberId, {
+        ...(addReportedNameAsAlias !== undefined ? { addReportedNameAsAlias } : {})
+      });
+      this.onEvent?.('documentUpdated', {
+        documentId: res.document.id,
+        memberId: res.document.memberId,
+        status: res.document.status
+      });
+      if (autoStartIfQueued && res.document.status === 'queued') {
+        this.processAll({});
+      } else if (
+        autoStartIfQueued
+        && res.reusedChunks
+        && (res.document.status === 'ready' || res.document.status === 'ready_with_attention')
+      ) {
+        this.processAll({ triggerAssessmentForMemberId: newMemberId });
+      }
+      return { ok: true, data: { reusedChunks: res.reusedChunks, status: res.document.status } };
+    } catch (error) {
+      return fail('REASSIGN_FAILED', error instanceof Error ? error.message : '更改所属成员失败');
+    }
+  }
+
+  setDocumentExcluded(documentId: string, excluded: boolean): V4Result<{ documentId: string; excluded: boolean }> {
+    try {
+      const updated = this.store.documents.setDocumentExcluded(documentId, excluded);
+      this.onEvent?.('documentUpdated', {
+        documentId: updated.id,
+        memberId: updated.memberId,
+        status: updated.status
+      });
+      return { ok: true, data: { documentId: updated.id, excluded: updated.excluded } };
+    } catch (error) {
+      return fail('DOC_UPDATE_FAILED', error instanceof Error ? error.message : '更新文档状态失败');
+    }
+  }
+
+  deleteDocument(documentId: string): V4Result<{ deleted: boolean }> {
+    const existing = this.store.documents.getDocument(documentId);
+    const deleted = this.store.documents.deleteDocument(documentId);
+    if (deleted && existing) {
+      this.onEvent?.('documentUpdated', {
+        documentId,
+        memberId: existing.memberId,
+        status: 'failed'
+      });
+    }
+    return { ok: true, data: { deleted } };
+  }
+
+  async getPagePreview(documentId: string, pageNumber = 1): Promise<V4Result<V4PagePreviewPayload>> {
+    const doc = this.store.documents.getDocument(documentId);
+    if (!doc) return fail('DOC_NOT_FOUND', '未找到报告记录');
+    let pages = this.store.documents.listDocumentPages(documentId);
+
+    if (pages.length === 0 && (doc.mediaType === 'image/jpeg' || doc.mediaType === 'image/png' || doc.mediaType === 'image/webp')) {
+      const abs = this.store.vault.resolveSafePath(doc.vaultRelPath);
+      if (existsSync(abs)) {
+        const b64 = readFileSync(abs).toString('base64');
+        return {
+          ok: true,
+          data: {
+            documentId,
+            pageNumber: 1,
+            totalPages: 1,
+            pageNumbers: [1],
+            dataUrl: `data:${doc.mediaType};base64,${b64}`,
+            nativeText: null
+          }
+        };
+      }
+    }
+
+    // 兼容旧版 V3 迁移文档或尚未完成提取的 PDF：按请求页即时渲染单页预览并缓存
+    const requestedPage = Math.max(1, Math.trunc(pageNumber || 1));
+    if (doc.mediaType === 'application/pdf' && !pages.some((p) => p.pageNumber === requestedPage)) {
+      const absPdf = this.store.vault.resolveSafePath(doc.vaultRelPath);
+      if (existsSync(absPdf)) {
+        try {
+          const pdfBytes = readFileSync(absPdf);
+          const { pdf, loadingTask } = await openPdfDocument(new Uint8Array(pdfBytes));
+          try {
+            const totalPages = Math.max(1, pdf.numPages);
+            const targetNum = Math.min(requestedPage, totalPages);
+            const page = await pdf.getPage(targetNum);
+            const baseViewport = page.getViewport({ scale: 1 });
+            const scale = Math.min(2.2, 1600 / Math.max(1, baseViewport.width, baseViewport.height));
+            const viewport = page.getViewport({ scale });
+            const width = Math.max(1, Math.round(viewport.width));
+            const height = Math.max(1, Math.round(viewport.height));
+            const canvas = createCanvas(width, height);
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, width, height);
+            await page.render({ canvasContext: ctx, viewport, canvas } as never).promise;
+            page.cleanup();
+            const jpegBuf = canvas.toBuffer('image/jpeg', 86);
+            this.store.documents.upsertSinglePagePreview({
+              documentId,
+              pageNumber: targetNum,
+              imageBytes: jpegBuf,
+              width,
+              height,
+              totalPages
+            });
+            pages = this.store.documents.listDocumentPages(documentId);
+            const rendered = pages.find((p) => p.pageNumber === targetNum);
+            if (rendered) {
+              return {
+                ok: true,
+                data: {
+                  documentId,
+                  pageNumber: targetNum,
+                  totalPages: Math.max(totalPages, doc.pageCount),
+                  pageNumbers: Array.from({ length: Math.max(totalPages, doc.pageCount) }, (_, i) => i + 1),
+                  dataUrl: `data:image/jpeg;base64,${jpegBuf.toString('base64')}`,
+                  nativeText: rendered.nativeText
+                }
+              };
+            }
+          } finally {
+            await loadingTask.destroy().catch(() => {});
+          }
+        } catch {
+          // 回退到下方统一错误提示
+        }
+      }
+    }
+
+    if (pages.length === 0) {
+      return fail('PREVIEW_NOT_READY', '原件尚未生成页预览图，请先点击【整理全部待处理】');
+    }
+
+    const target = pages.find((p) => p.pageNumber === requestedPage) ?? pages[0]!;
+    const absPath = this.store.vault.resolveSafePath(target.imageRelPath);
+    if (!existsSync(absPath)) return fail('PREVIEW_MISSING', '页预览图文件不存在');
+    const b64 = readFileSync(absPath).toString('base64');
+    const declaredTotal = Math.max(doc.pageCount, pages.length, target.pageNumber);
+    const allPageNumbers = doc.mediaType === 'application/pdf' && declaredTotal > pages.length
+      ? Array.from({ length: declaredTotal }, (_, i) => i + 1)
+      : pages.map((p) => p.pageNumber);
+    return {
+      ok: true,
+      data: {
+        documentId,
+        pageNumber: target.pageNumber,
+        totalPages: allPageNumbers.length,
+        pageNumbers: allPageNumbers,
+        dataUrl: `data:${target.mediaType};base64,${b64}`,
+        nativeText: target.nativeText
+      }
+    };
+  }
+
+  updateFact(rawInput: unknown): V4Result<{ updated: boolean }> {
+    const parsed = v4FactsUpdateInputSchema.safeParse(rawInput);
+    if (!parsed.success) return fail('INVALID_INPUT', '请检查录入内容格式');
+    const input = parsed.data;
+    try {
+      if (input.kind === 'lab_result') {
+        const updated = this.store.facts.updateLabResult(input.id, {
+          ...(input.rawName !== undefined ? { rawName: input.rawName } : {}),
+          ...(input.valueText !== undefined ? { valueText: input.valueText } : {}),
+          ...(input.numericValue !== undefined ? { numericValue: input.numericValue } : {}),
+          ...(input.unit !== undefined ? { unit: input.unit } : {}),
+          ...(input.refLow !== undefined ? { refLow: input.refLow } : {}),
+          ...(input.refHigh !== undefined ? { refHigh: input.refHigh } : {}),
+          ...(input.refText !== undefined ? { refText: input.refText } : {}),
+          ...(input.abnormalFlag !== undefined ? { abnormalFlag: input.abnormalFlag } : {}),
+          ...(input.examDate !== undefined ? { examDate: input.examDate } : {})
+        });
+        const doc = this.store.documents.getDocument(updated.documentId);
+        if (doc) {
+          this.onEvent?.('documentUpdated', { documentId: doc.id, memberId: doc.memberId, status: doc.status });
+        }
+      } else {
+        const updated = this.store.facts.updateClinicalFinding(input.id, {
+          ...(input.title !== undefined ? { title: input.title } : {}),
+          ...(input.examDate !== undefined ? { examDate: input.examDate } : {}),
+          ...(input.findings !== undefined ? { findings: input.findings } : {}),
+          ...(input.impression !== undefined ? { impression: input.impression } : {}),
+          ...(input.recommendations !== undefined ? { recommendations: input.recommendations } : {}),
+          ...(input.severityHint !== undefined ? { severityHint: input.severityHint } : {})
+        });
+        const doc = this.store.documents.getDocument(updated.documentId);
+        if (doc) {
+          this.onEvent?.('documentUpdated', { documentId: doc.id, memberId: doc.memberId, status: doc.status });
+        }
+      }
+      return { ok: true, data: { updated: true } };
+    } catch (error) {
+      return fail('FACT_UPDATE_FAILED', error instanceof Error ? error.message : '保存核对结果失败');
+    }
+  }
+
+  updateAction(rawInput: unknown): V4Result<V4ActionItemView> {
+    const parsed = v4ActionUpdateInputSchema.safeParse(rawInput);
+    if (!parsed.success) return fail('INVALID_INPUT', '行动项更新参数无效');
+    try {
+      const updated = this.store.assessments.updateActionItem(parsed.data.actionId, {
+        ...(parsed.data.status !== undefined ? { status: parsed.data.status } : {}),
+        ...(parsed.data.userScheduleText !== undefined ? { userScheduleText: parsed.data.userScheduleText } : {})
+      });
+      return { ok: true, data: updated };
+    } catch (error) {
+      return fail('ACTION_UPDATE_FAILED', error instanceof Error ? error.message : '更新行动项失败');
+    }
+  }
+
+  getAiSettings(): V4Result<V4AiSettingsView> {
+    return { ok: true, data: this.buildAiSettingsView() };
+  }
+
+  async saveAndTestAiSettings(rawInput: unknown): Promise<V4Result<V4AiSettingsView>> {
+    const parsed = v4AiSaveAndTestInputSchema.safeParse(rawInput);
+    if (!parsed.success) return fail('INVALID_INPUT', '请填写完整的模型接口地址与模型名称');
+    const input = parsed.data;
+    const providerKey = buildVaultProviderKey(input.protocol, input.baseUrl);
+    const recipientLabel = inferRecipientLabel(input.protocol, input.baseUrl, input.recipientLabel);
+
+    if (input.clearStoredKey) {
+      this.vaultSecrets.deleteApiKey(providerKey);
+    } else if (input.apiKey && input.apiKey.trim().length > 0) {
+      this.vaultSecrets.setApiKey(providerKey, input.apiKey.trim());
+    }
+
+    const storedKey = this.vaultSecrets.getApiKey(providerKey);
+    const effectiveKey = storedKey ?? (isLocalPrivateUrl(input.baseUrl) ? 'local' : null);
+
+    let lastTestOk: boolean | null = null;
+    let lastTestMessage: string | null = null;
+    let lastTestLatencyMs: number | null = null;
+
+    if (input.runConnectionTest !== false) {
+      if (!effectiveKey) {
+        return fail('API_KEY_REQUIRED', '公网模型服务请先填写 API Key');
+      }
+      try {
+        const client = this.clientFactory({
+          protocol: input.protocol,
+          baseUrl: input.baseUrl,
+          apiKey: effectiveKey,
+          model: input.model,
+          concurrency: input.concurrency,
+          recipient: recipientLabel
+        });
+        const check = await client.checkConnection();
+        lastTestOk = check.ok;
+        lastTestMessage = check.message;
+        lastTestLatencyMs = check.latencyMs;
+        if (!check.ok) {
+          const nextCfg: StoredAiConfig = {
+            configured: true,
+            protocol: input.protocol,
+            baseUrl: input.baseUrl,
+            model: input.model,
+            assessModel: input.assessModel?.trim() || null,
+            reviewModel: input.reviewModel?.trim() || null,
+            concurrency: input.concurrency,
+            recipientLabel,
+            lastTestOk: false,
+            lastTestMessage: check.message,
+            lastTestLatencyMs: check.latencyMs
+          };
+          this.store.jobs.setSetting(AI_SETTINGS_KEY, nextCfg);
+          return fail(check.errorCode ?? 'CONNECTION_TEST_FAILED', check.message, true);
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : '连接模型服务失败';
+        return fail('CONNECTION_TEST_FAILED', msg, true);
+      }
+    }
+
+    const nextCfg: StoredAiConfig = {
+      configured: true,
+      protocol: input.protocol,
+      baseUrl: input.baseUrl,
+      model: input.model,
+      assessModel: input.assessModel?.trim() || null,
+      reviewModel: input.reviewModel?.trim() || null,
+      concurrency: input.concurrency,
+      recipientLabel,
+      lastTestOk,
+      lastTestMessage,
+      lastTestLatencyMs
+    };
+    this.store.jobs.setSetting(AI_SETTINGS_KEY, nextCfg);
+    return { ok: true, data: this.buildAiSettingsView() };
+  }
+
+  processAll(rawInput?: unknown): V4Result<V4ProcessAllResult> {
+    const parsed = v4QueueProcessAllInputSchema.safeParse(rawInput ?? {});
+    if (!parsed.success) return fail('INVALID_INPUT', '处理参数无效');
+    const input = parsed.data;
+
+    const cfg = this.getStoredAiConfig();
+    if (!cfg.configured) {
+      return fail('AI_NOT_CONFIGURED', '请先在右上角【模型设置】配置本地或云端模型接口');
+    }
+
+    const providerKey = buildVaultProviderKey(cfg.protocol, cfg.baseUrl);
+    const effectiveKey = this.vaultSecrets.getApiKey(providerKey) ?? (isLocalPrivateUrl(cfg.baseUrl) ? 'local' : null);
+    if (!effectiveKey) {
+      return fail('API_KEY_REQUIRED', '缺少 API Key，请在模型设置中补充后重试');
+    }
+
+    if (input.consentAcceptedRecipient && input.consentAcceptedRecipient === cfg.recipientLabel) {
+      this.store.jobs.setSetting(CONSENT_SETTINGS_KEY, {
+        recipientLabel: cfg.recipientLabel,
+        consentedAt: new Date().toISOString()
+      } satisfies StoredConsent);
+    }
+
+    const consent = this.store.jobs.getSetting<StoredConsent>(CONSENT_SETTINGS_KEY);
+    if (!consent || consent.recipientLabel !== cfg.recipientLabel) {
+      return fail(
+        'CONSENT_REQUIRED',
+        `即将向“${cfg.recipientLabel}”发送健康资料进行解读，请先确认知情同意`,
+        false,
+        cfg.recipientLabel
+      );
+    }
+
+    let requeuedFailedCount = 0;
+    if (input.includeFailed) {
+      for (const doc of this.store.documents.listDocuments({ status: 'failed' })) {
+        if (doc.memberId) {
+          this.store.db.prepare("UPDATE documents SET status = 'queued', error_code = NULL, error_message = NULL WHERE id = ?").run(doc.id);
+          this.store.jobs.enqueueExtractionJob(doc.id);
+          requeuedFailedCount += 1;
+        }
+      }
+    }
+
+    const resumedAuthCount = this.store.jobs.resumeWaitingAuthJobs();
+    if (input.triggerAssessmentForMemberId) {
+      const m = this.store.members.getMember(input.triggerAssessmentForMemberId);
+      if (m) {
+        this.store.jobs.scheduleDebouncedAssessment(m.id, m.dataVersion, 0);
+      }
+    }
+
+    const pendingWake = this.store.jobs.getSetting(AI_SETTINGS_KEY);
+    const queuedCount = this.computeQueueStats().queuedCount + resumedAuthCount + requeuedFailedCount;
+    if (!pendingWake) return fail('AI_NOT_CONFIGURED', '请先配置模型服务');
+
+    if (!this.runningPromise) {
+      const client = this.clientFactory({
+        protocol: cfg.protocol,
+        baseUrl: cfg.baseUrl,
+        apiKey: effectiveKey,
+        model: cfg.model,
+        concurrency: cfg.concurrency,
+        recipient: cfg.recipientLabel
+      });
+
+      const controller = new AbortController();
+      this.activeAbortController = controller;
+      const scheduler = new PersistentV4Scheduler({
+        store: createSchedulerStoreAdapter(this.store),
+        extractClient: client,
+        ...(cfg.assessModel ? { assessModelOverride: cfg.assessModel } : {}),
+        ...(cfg.reviewModel ? { reviewModelOverride: cfg.reviewModel } : {}),
+        concurrency: cfg.concurrency,
+        maxPagesPerBatch: isLocalPrivateUrl(cfg.baseUrl) ? 4 : 6,
+        assessmentDebounceMs: input.triggerAssessmentForMemberId ? 0 : 800,
+        onEvent: (ev: SchedulerEvent) => this.forwardSchedulerEvent(ev)
+      });
+
+      this.runningPromise = scheduler
+        .runUntilIdle({ signal: controller.signal })
+        .finally(() => {
+          if (this.activeAbortController === controller) {
+            this.activeAbortController = null;
+          }
+          this.runningPromise = null;
+        });
+    }
+
+    return {
+      ok: true,
+      data: {
+        started: true,
+        queuedCount,
+        resumedAuthCount,
+        requeuedFailedCount
+      }
+    };
+  }
+
+  async waitForIdle(): Promise<void> {
+    if (this.runningPromise) {
+      await this.runningPromise;
+    }
+  }
+
+  private forwardSchedulerEvent(ev: SchedulerEvent): void {
+    if (ev.type === 'document_updated') {
+      this.onEvent?.('documentUpdated', {
+        documentId: ev.documentId,
+        memberId: ev.memberId,
+        status: ev.status
+      });
+    } else if (ev.type === 'job_updated') {
+      this.onEvent?.('jobUpdated', {
+        kind: ev.kind,
+        jobId: ev.jobId,
+        targetId: ev.targetId,
+        status: ev.status,
+        ...(ev.errorCode ? { errorCode: ev.errorCode } : {})
+      });
+    } else if (ev.type === 'assessment_updated') {
+      this.onEvent?.('assessmentUpdated', {
+        memberId: ev.memberId,
+        status: ev.status,
+        ...(ev.version !== undefined ? { version: ev.version } : {}),
+        ...(ev.errorCode ? { errorCode: ev.errorCode } : {})
+      });
+    }
+  }
+
+  shutdown(): void {
+    this.activeAbortController?.abort();
+    this.activeAbortController = null;
+    this.store.close();
+  }
+}

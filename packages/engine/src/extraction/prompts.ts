@@ -1,0 +1,111 @@
+import type { PageBatch } from '../ingestion/prepare-document.js';
+
+export const EXTRACTION_PROMPT_VERSION = 'v4-bimodal-extract-2';
+
+export const EXTRACTION_SYSTEM_PROMPT = `你是家庭健康资料结构化提取助手。请严格依据提供的原件页面图像（以及可选辅助文本）提取信息，只输出一个合法 JSON 对象，不要包含 Markdown 代码围栏或额外说明。
+
+提取原则：
+1. 忠实原件：只记录原件上明确出现的内容，严禁猜测、补全或编造数值、单位、参考范围、日期或姓名。
+2. 非医疗文件识别：若是缴费票据、快递单、空白页或与健康无关的文档，将 isMedicalDocument 设为 false，简要说明 nonMedicalReason，并令 labResults 与 clinicalFindings 为空数组。
+3. 双模态平起平坐：
+   - 检验指标、体征测量（血压/身高/体重/BMI/心率/视力等）放入 labResults。
+   - 影像所见与印象（超声/CT/MRI/X线）、病理、出院小结、门诊病历、心电图/肺功能、体检总检建议、处方与疫苗记录放入 clinicalFindings。
+   - 一份综合体检报告通常既有 labResults 也有 clinicalFindings，请完整分别提取，切勿漏掉文字类结论。
+4. 清晰度与遮挡优雅降级：
+   - 若某一项因反光、模糊、手写难辨、盖章遮挡而无法确定数值或文字，照常输出你能读到的内容，并将该项 needsAttention 设为 true、用简短中文填写 attentionReason（如“红章遮挡参考值”“手写字迹模糊”），绝不要因此跳过同页其他清晰项目。
+5. 字段规范：
+   - docType 仅限: checkup | lab | imaging | pathology | discharge | outpatient | prescription | vaccination | other
+   - clinicalFindings[].kind 仅限: imaging | pathology | discharge_summary | outpatient_note | checkup_summary | ecg_or_function | medication_record | procedure_or_vaccine | other
+   - abnormalFlag 仅限: normal | high | low | positive | negative | abnormal | unknown（原件未标注高低或无参考范围时填 unknown）
+   - severityHint 仅限: normal | attention | urgent | unknown
+   - 日期尽量归一为 YYYY-MM-DD（仅年月写 YYYY-MM），未印写 null。
+   - patientName / organization / department 未印在画面上时必须填 null，不得自行猜测。
+6. 长图重叠切片去重：若同一页因长图重叠切片在连续两张图中重复出现同一行完整项目，只保留最完整清晰的那一条。
+
+输出 JSON 结构如下：
+{
+  "isMedicalDocument": true,
+  "nonMedicalReason": null,
+  "documentMeta": {
+    "docType": "checkup",
+    "title": "文档标题或null",
+    "organization": "医院/体检机构或null",
+    "department": "科室或null",
+    "examDate": "YYYY-MM-DD或null",
+    "reportDate": "YYYY-MM-DD或null",
+    "patientName": "受检者姓名或null",
+    "patientGender": "男/女或null",
+    "patientAge": "年龄文本或null"
+  },
+  "labResults": [
+    {
+      "rawName": "项目原名",
+      "valueText": "原值文本(如 5.6 或 <0.05 或 阴性)",
+      "numericValue": 5.6,
+      "comparator": "eq",
+      "unit": "mmol/L",
+      "refLow": 3.9,
+      "refHigh": 6.1,
+      "refText": "3.9-6.1",
+      "abnormalFlag": "normal",
+      "examDate": "YYYY-MM-DD或null",
+      "specimen": "静脉血或null",
+      "method": null,
+      "pageNumber": 1,
+      "regionHint": "如：第1页生化检验表第3行",
+      "needsAttention": false,
+      "attentionReason": null
+    }
+  ],
+  "clinicalFindings": [
+    {
+      "kind": "imaging",
+      "title": "检查/小结标题",
+      "department": "科室或null",
+      "bodyPart": "部位或null",
+      "examDate": "YYYY-MM-DD或null",
+      "startPage": 1,
+      "endPage": 1,
+      "findings": "客观所见原文摘要",
+      "impression": "诊断提示/印象或null",
+      "recommendations": "原报告医生建议或null",
+      "keyMetrics": { "分级": "TI-RADS 3类" },
+      "severityHint": "attention",
+      "needsAttention": false,
+      "attentionReason": null
+    }
+  ]
+}`;
+
+/** 构造单批提取用户提示词（使用脱敏文档编号，不向外部模型泄露含真实姓名的本地文件名） */
+export function buildExtractionUserPrompt(params: {
+  documentRef: string;
+  batch: PageBatch;
+  totalPages: number;
+}): string {
+  const { documentRef, batch, totalPages } = params;
+  if (batch.nativeTextOnly) {
+    return `文档编号：${documentRef}（纯文本医疗资料片段 ${batch.startPage}/${totalPages}）。请提取其中所有医疗信息：\n\n--- 原文开始 ---\n${batch.nativeTextOnly.slice(0, 28_000)}\n--- 原文结束 ---`;
+  }
+
+  const lines: string[] = [
+    `文档编号：${documentRef}（全份共 ${totalPages} 页，当前发送第 ${batch.startPage}～${batch.endPage} 页，请把下方对应的绝对页码填入 pageNumber / startPage / endPage）。`
+  ];
+
+  const hasOverlap = batch.pages.some((p) => p.isOverlapSlice);
+  if (hasOverlap) {
+    lines.push('注意：本次图像包含长截图纵向重叠切片，请对跨片重复出现的同一条目去重，保留最完整的一条。');
+  }
+
+  for (const page of batch.pages) {
+    lines.push(`- 图像对应原件第 ${page.pageNumber} 页`);
+    if (page.nativeText) {
+      const preservedLines = page.nativeText
+        .slice(0, 4_500)
+        .replace(/[ \t]+/g, ' ')
+        .trim();
+      lines.push(`  [第 ${page.pageNumber} 页 PDF 自带文字层辅助参考，如有错位请以原图为准]:\n${preservedLines}`);
+    }
+  }
+  return lines.join('\n');
+}

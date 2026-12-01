@@ -14,3 +14,9 @@ if (!main.includes("../preload/index.js")) {
 if (!preload.includes('require("electron")') || /\bimport\s/.test(preload)) {
   throw new Error('BUILD_SMOKE_PRELOAD_NOT_SANDBOX_CJS');
 }
+for (const match of preload.matchAll(/\brequire\(["']([^"']+)["']\)/g)) {
+  const dep = match[1];
+  if (dep !== 'electron' && !dep.startsWith('node:')) {
+    throw new Error(`BUILD_SMOKE_PRELOAD_UNSAFE_EXTERNAL_REQUIRE:${dep}`);
+  }
+}

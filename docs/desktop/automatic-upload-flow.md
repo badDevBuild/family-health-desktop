@@ -93,4 +93,4 @@ P04 允许精确等义的数值排版规范，以及在冻结的同一事实和�
 - 正式更正已接纳结果、破坏性清理及权限扩展仍采用各自的显式操作，不藏在普通上传里。
 - 界面显示的是实际可用结果和真实缺口，不保证不清晰或缺失的原件也能生成完整医学事实。
 
-实现入口见 [桌面架构](architecture.md)、[工作区服务](../../apps/desktop/src/main/workspace-service.ts)、[任务队列](../../apps/desktop/src/main/job-runner.ts)和[界面](../../apps/desktop/src/renderer/src/App.tsx)。源码回归通过不等于所有真实报告已经重新处理。
+流程说明见 [桌面架构](architecture.md) 与 [V4 重建架构蓝图](v4-core-rebuild-architecture.md)；历史 V3 实现（`apps/desktop/src/main/workspace-service.ts`、`apps/desktop/src/main/job-runner.ts`、`apps/desktop/src/renderer/src/App.tsx`）已归档于 Git 标签 `archive/v3-legacy-baseline`。源码回归通过不等于所有真实报告已经重新处理。

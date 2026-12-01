@@ -5,11 +5,8 @@
     "moduleResolution": "NodeNext",
     "paths": {
       "@contracts": ["./packages/contracts/src/index.ts"],
-      "@core": ["./packages/health-core/src/index.ts"],
       "@storage": ["./packages/storage/src/index.ts"],
-      "@workflow": ["./packages/workflow/src/index.ts"],
-      "@codex": ["./packages/codex-adapter/src/index.ts"],
-      "@ingestion": ["./packages/ingestion/src/index.ts"]
+      "@engine": ["./packages/engine/src/index.ts"]
     },
     "lib": ["ES2023"],
     "strict": true,

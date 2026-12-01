@@ -1,0 +1,255 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { HealthDesktopV4Bridge, V4BootstrapPayload, V4MemberOverview } from '@contracts';
+import { AppV4 } from './AppV4.js';
+
+afterEach(() => {
+  cleanup();
+  delete window.healthDesktopV4;
+});
+
+function installMockV4Bridge() {
+  let overview: V4MemberOverview = {
+    member: {
+      id: 'm1',
+      displayName: '测试成员甲',
+      relation: '本人',
+      birthYear: 1989,
+      genderContext: '男',
+      aliases: [],
+      familyContextNote: null,
+      dataVersion: 2,
+      documentCount: 1,
+      attentionCount: 1,
+      hasPublishedAssessment: true,
+      assessmentOutdated: true
+    },
+    publishedAssessment: {
+      id: 'snap-1',
+      version: 1,
+      basedOnDataVersion: 1,
+      currentDataVersion: 2,
+      isOutdated: true,
+      reviewStatus: 'verified_passed',
+      modelId: 'm',
+      publishedAt: '2026-03-18T10:00:00Z',
+      safetyRemovedCount: 0,
+      overview: { headline: '整体基本平稳', summary: '血脂略高建议复查', limitations: [] },
+      systems: [
+        { systemId: 'cardiovascular', status: 'attention', headline: '血脂关注', summary: 'LDL 偏高', keyFacts: [], sourceRefs: ['D1#p1'] }
+      ],
+      crossSystemInsights: []
+    },
+    assessmentJobStatus: null,
+    assessmentJobError: null,
+    labResults: [
+      {
+        id: 'lab-1',
+        documentId: 'doc-1',
+        memberId: 'm1',
+        rawName: '低密度脂蛋白胆固醇',
+        canonicalCode: 'ldl',
+        displayName: '低密度脂蛋白胆固醇',
+        systemId: 'cardiovascular',
+        valueText: '4.1?',
+        numericValue: null,
+        unit: 'mmol/L',
+        normalizedValue: null,
+        normalizedUnit: 'mmol/L',
+        convertedFromUnit: null,
+        refLow: null,
+        refHigh: 3.4,
+        refText: '< 3.4',
+        abnormalFlag: 'high',
+        examDate: '2026-03-18',
+        specimen: '血清',
+        pageNumber: 1,
+        regionHint: '第1页血脂栏',
+        needsAttention: true,
+        attentionReason: '末位反光建议核对',
+        userEdited: false
+      }
+    ],
+    labTrends: [],
+    clinicalFindings: [
+      {
+        id: 'find-1',
+        documentId: 'doc-1',
+        memberId: 'm1',
+        kind: 'imaging',
+        title: '甲状腺彩超',
+        department: '超声科',
+        bodyPart: '甲状腺',
+        systemId: 'endocrine_metabolic',
+        examDate: '2026-03-18',
+        startPage: 1,
+        endPage: 1,
+        findings: '右叶可见微小结节',
+        impression: 'TI-RADS 3类',
+        recommendations: '6-12个月复查',
+        keyMetrics: { 分类: 'TI-RADS 3类' },
+        severityHint: 'attention',
+        needsAttention: false,
+        attentionReason: null,
+        userEdited: false
+      }
+    ],
+    notes: [],
+    actions: [
+      {
+        id: 'act-1',
+        memberId: 'm1',
+        domain: 'review',
+        isTopPriority: true,
+        title: '复查血脂',
+        firstStep: '携带报告前往心内科',
+        timing: '1个月内',
+        department: '心内科',
+        caution: null,
+        sourceRefs: ['D1#p1'],
+        status: 'open',
+        userScheduleText: null
+      }
+    ],
+    openAttentions: []
+  };
+
+  const updateFact = vi.fn<HealthDesktopV4Bridge['updateFact']>(async (input) => {
+    if (input.kind === 'lab_result') {
+      overview = {
+        ...overview,
+        labResults: overview.labResults.map((l) => (l.id === input.id ? { ...l, valueText: input.valueText ?? l.valueText, needsAttention: false } : l))
+      };
+    }
+    return { ok: true, data: { updated: true } };
+  });
+
+  const processAll = vi.fn<HealthDesktopV4Bridge['processAll']>(async (input) => {
+    if (!input?.consentAcceptedRecipient) {
+      return {
+        ok: false,
+        error: { code: 'CONSENT_REQUIRED', message: '需要知情同意', retryable: false, recipientLabel: 'Google Gemini API' }
+      };
+    }
+    return { ok: true, data: { started: true, queuedCount: 1, resumedAuthCount: 0, requeuedFailedCount: 0 } };
+  });
+
+  const bootstrapPayload: V4BootstrapPayload = {
+    platform: 'darwin',
+    appVersion: '0.1.0-v4',
+    members: [overview.member],
+    activeMemberId: 'm1',
+    aiSettings: {
+      configured: true,
+      protocol: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      model: 'gemini-2.5-flash',
+      assessModel: null,
+      reviewModel: null,
+      concurrency: 4,
+      recipientLabel: 'Google Gemini API',
+      hasStoredApiKey: true,
+      consentedRecipient: null,
+      lastTestOk: true,
+      lastTestMessage: 'ok',
+      lastTestLatencyMs: 90
+    },
+    queueStats: {
+      totalCount: 1,
+      queuedCount: 0,
+      runningCount: 0,
+      needsMemberCount: 0,
+      needsAttentionCount: 1,
+      failedCount: 0,
+      readyCount: 1,
+      isProcessing: false
+    },
+    legacyMigratedCount: 0
+  };
+
+  window.healthDesktopV4 = {
+    bootstrap: vi.fn(async () => ({ ok: true as const, data: bootstrapPayload })),
+    listMembers: vi.fn(async () => ({ ok: true as const, data: [overview.member] })),
+    saveMember: vi.fn(async () => ({ ok: true as const, data: overview.member })),
+    archiveMember: vi.fn(async (memberId) => ({ ok: true as const, data: { memberId } })),
+    getMemberOverview: vi.fn(async () => ({ ok: true as const, data: overview })),
+    saveNote: vi.fn(async () => ({ ok: true as const, data: { id: 'n1', memberId: 'm1', kind: '自测', effectiveDate: null, content: 'x', createdAt: '2026-04-01' } })),
+    deleteNote: vi.fn(async () => ({ ok: true as const, data: { deleted: true } })),
+    listDocuments: vi.fn(async () => ({
+      ok: true as const,
+      data: {
+        documents: [{
+          id: 'doc-1',
+          memberId: 'm1',
+          displayName: 'blood.pdf',
+          pageCount: 1,
+          docType: 'lab' as const,
+          title: '血脂化验',
+          organization: null,
+          examDate: '2026-03-18',
+          reportedSubjectName: '测试成员甲',
+          status: 'ready_with_attention' as const,
+          excluded: false,
+          errorCode: null,
+          errorMessage: null,
+          nonMedicalReason: null,
+          jobStatus: 'succeeded' as const,
+          openAttentionCount: 1,
+          suggestedMemberId: null,
+          attentionReason: '末位反光建议核对',
+          createdAt: '2026-03-18',
+          updatedAt: '2026-03-18'
+        }],
+        stats: bootstrapPayload.queueStats
+      }
+    })),
+    pickAndImportDocuments: vi.fn(async () => ({ ok: true as const, data: { importedCount: 0, deduplicatedCount: 0, rejected: [], startedProcessing: false } })),
+    importPaths: vi.fn(async () => ({ ok: true as const, data: { importedCount: 0, deduplicatedCount: 0, rejected: [], startedProcessing: false } })),
+    importDroppedFiles: vi.fn(async () => ({ ok: true as const, data: { importedCount: 0, deduplicatedCount: 0, rejected: [], startedProcessing: false } })),
+    reassignDocument: vi.fn(async () => ({ ok: true as const, data: { reusedChunks: true, status: 'ready' as const } })),
+    setDocumentExcluded: vi.fn(async (documentId, excluded) => ({ ok: true as const, data: { documentId, excluded } })),
+    deleteDocument: vi.fn(async () => ({ ok: true as const, data: { deleted: true } })),
+    getPagePreview: vi.fn(async () => ({
+      ok: true as const,
+      data: { documentId: 'doc-1', pageNumber: 1, totalPages: 1, pageNumbers: [1], dataUrl: 'data:image/png;base64,AA==', nativeText: null }
+    })),
+    updateFact,
+    updateAction: vi.fn(async () => ({ ok: true as const, data: { ...overview.actions[0]!, status: 'completed' as const } })),
+    processAll,
+    getAiSettings: vi.fn(async () => ({ ok: true as const, data: bootstrapPayload.aiSettings })),
+    saveAndTestAiSettings: vi.fn(async () => ({ ok: true as const, data: bootstrapPayload.aiSettings })),
+    onDocumentUpdated: () => () => {},
+    onJobUpdated: () => () => {},
+    onAssessmentUpdated: () => () => {}
+  };
+
+  return { updateFact, processAll };
+}
+
+describe('AppV4 温暖卡片壳层、临床叙事、原图对照微调与知情同意弹窗', () => {
+  it('展示非化验临床记录与常驻免责条，支持打开原图对照抽屉保存微调及触发知情同意', async () => {
+    const { updateFact, processAll } = installMockV4Bridge();
+    render(<AppV4 />);
+
+    // 首屏展示免责条、综合解读与一等临床记录（甲状腺彩超）
+    expect(await screen.findByText('整体基本平稳')).toBeTruthy();
+    expect(screen.getByText(/不替代线下医生面诊/)).toBeTruthy();
+    expect(screen.getByText('甲状腺彩超')).toBeTruthy();
+
+    // 切到化验指标并打开原图对照抽屉保存微调
+    fireEvent.click(screen.getByRole('button', { name: /检验指标与趋势/ }));
+    fireEvent.click(await screen.findByRole('button', { name: /核对原图/ }));
+    const valInput = await screen.findByLabelText('检查结果');
+    fireEvent.change(valInput, { target: { value: '4.12' } });
+    fireEvent.click(screen.getByRole('button', { name: /保存并标记已核对/ }));
+    await waitFor(() => expect(updateFact).toHaveBeenCalledTimes(1));
+
+    // 切到“资料与整理”，点击整理全部待处理触发知情同意轻弹窗
+    fireEvent.click(screen.getByRole('button', { name: /资料与整理/ }));
+    fireEvent.click(await screen.findByRole('button', { name: /整理全部待处理/ }));
+    expect(await screen.findByText('确认本次报告解读方式')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /知情并开始整理/ }));
+    await waitFor(() => expect(processAll).toHaveBeenLastCalledWith({ consentAcceptedRecipient: 'Google Gemini API' }));
+  });
+});

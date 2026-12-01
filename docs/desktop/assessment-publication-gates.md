@@ -189,7 +189,7 @@ P02 逐项生成原安排。若遗漏，仅开展一次有界 P03 补齐阶段�
 
 局部 P04 只有结构、范围及替换应用成功后才记录正式回执，避免无效回执污染后续审计。动作被补救后最终状态应反映实际发布结果；模型通过不等于本地通过，本地通过也不等于真实医学内容已验收。
 
-源码定位：[综合管线](../../apps/desktop/src/main/member-assessment-pipeline.ts)、[本地验证](../../apps/desktop/src/main/assessment-validation.ts)、[语义路由与凭据](../../apps/desktop/src/main/assessment-semantic-review.ts)、[复核替换边界](../../apps/desktop/src/main/assessment-review-boundary.ts)、[独立习惯补救](../../apps/desktop/src/main/assessment-independent-habit-repair.ts)、[知识归属](../../apps/desktop/src/main/assessment-knowledge.ts)、[原医生安排绑定](../../apps/desktop/src/main/assessment-source-instructions.ts)。调用流程总览见 [桌面端架构](architecture.md)。
+历史 V3 源码定位（归档于 Git 标签 `archive/v3-legacy-baseline`，V4 新架构见 [V4 重建架构蓝图](v4-core-rebuild-architecture.md)）：`apps/desktop/src/main/member-assessment-pipeline.ts`、`apps/desktop/src/main/assessment-validation.ts`、`apps/desktop/src/main/assessment-semantic-review.ts`、`apps/desktop/src/main/assessment-review-boundary.ts`、`apps/desktop/src/main/assessment-independent-habit-repair.ts`、`apps/desktop/src/main/assessment-knowledge.ts`、`apps/desktop/src/main/assessment-source-instructions.ts`。调用流程总览见 [桌面端架构](architecture.md)。
 
 ## 等价表达、证据修正与局部缺回执
 

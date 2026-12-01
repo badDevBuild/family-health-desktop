@@ -49,16 +49,7 @@ for (const marker of forbiddenContent) {
   if (asar.includes(marker)) violations.push(`app.asar 包含禁止内容标记：${marker.toString('utf8')}`);
 }
 
-const runtimeRoot = join(resourcesRoot, 'runtime', 'codex');
-const runtimeTargets = await readdir(runtimeRoot, { withFileTypes: true })
-  .then((entries) => entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort())
-  .catch(() => []);
-if (runtimeTargets.length !== 1 || runtimeTargets[0] !== expectedRuntimeTarget) {
-  violations.push(`运行时目标不唯一或不匹配：expected=${expectedRuntimeTarget}, actual=${runtimeTargets.join(',') || 'missing'}`);
-}
-
 const required = [
-  join(runtimeRoot, expectedRuntimeTarget, 'bin', isWindows ? 'codex.exe' : 'codex'),
   ...(isWindows ? [join(appRoot, '家庭健康看板.exe')] : [join(resourcesRoot, 'icon.icns')]),
   asarPath
 ];
@@ -74,11 +65,6 @@ for (const path of nativeCandidates) {
   } catch (error) {
     violations.push(error instanceof Error ? error.message : String(error));
   }
-}
-try {
-  await assertBinaryTarget(required[0], expectedRuntimeTarget, relative(appRoot, required[0]));
-} catch (error) {
-  violations.push(error instanceof Error ? error.message : String(error));
 }
 
 if (violations.length > 0) {

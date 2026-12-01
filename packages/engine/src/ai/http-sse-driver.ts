@@ -1,0 +1,1012 @@
+import { readFile } from 'node:fs/promises';
+import { z } from 'zod';
+import { parseStructuredJson } from '../contracts.js';
+import {
+  ModelError,
+  type ConnectionCheckResult,
+  type ModelClient,
+  type ModelImageInput,
+  type ModelTimeouts,
+  type StructuredRequest,
+  type StructuredResponse
+} from './model-client.js';
+
+export const DIRECT_API_PROTOCOLS = [
+  'openai_compatible',
+  'openai_responses',
+  'gemini',
+  'anthropic'
+] as const;
+export type DirectApiProtocol = (typeof DIRECT_API_PROTOCOLS)[number];
+
+export interface DirectHttpClientConfig {
+  protocol: DirectApiProtocol;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  recipient?: string;
+  defaultConcurrency?: number;
+  defaultTimeouts?: ModelTimeouts;
+  fetchImpl?: typeof fetch;
+}
+
+const DEFAULT_TTFB_MS = 90_000;
+const DEFAULT_IDLE_MS = 60_000;
+const DEFAULT_TOTAL_MS = 480_000;
+const DEFAULT_MAX_OUTPUT_TOKENS = 16_384;
+const REQUEST_ID_RE = /^[A-Za-z0-9._-]{4,64}$/;
+const TRUNCATION_REASONS = new Set(['length', 'max_tokens', 'MAX_TOKENS', 'max_output_tokens']);
+
+function trimTrailingSlash(url: string): string {
+  return url.trim().replace(/\/+$/, '');
+}
+
+function assertValidProtocol(protocol: string): asserts protocol is DirectApiProtocol {
+  if (!(DIRECT_API_PROTOCOLS as readonly string[]).includes(protocol)) {
+    throw new ModelError({
+      code: 'fatal',
+      retryable: false,
+      safeMessage: `不支持的接口协议配置：${protocol}`
+    });
+  }
+}
+
+function isPrivateLanOrTailnetHost(host: string): boolean {
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]' || host.endsWith('.local')) {
+    return true;
+  }
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!ipv4Match) return false;
+  const octets = ipv4Match.slice(1).map((s) => Number.parseInt(s, 10));
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = octets as [number, number, number, number];
+  // 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, Tailscale/CGNAT 100.64.0.0/10
+  if (a === 127 || a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+/** 仅允许 HTTPS 远端，或本机回环 / RFC1918 私网 / Tailscale 组网地址 HTTP（防止向公网明文外发） */
+export function assertSafeApiBaseUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new ModelError({
+      code: 'fatal',
+      retryable: false,
+      safeMessage: '模型接口地址格式无效，请检查 Base URL'
+    });
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (parsed.protocol === 'https:' || (parsed.protocol === 'http:' && isPrivateLanOrTailnetHost(host))) {
+    return parsed;
+  }
+  throw new ModelError({
+    code: 'fatal',
+    retryable: false,
+    safeMessage: '公网模型接口必须使用 HTTPS 加密连接（仅本机及局域网/Tailnet 私网允许 HTTP）'
+  });
+}
+
+function normalizeGeminiModelName(rawModel: string): string {
+  return rawModel.trim().replace(/^models\//i, '');
+}
+
+function isOpenAiReasoningModel(model: string): boolean {
+  const lower = model.trim().toLowerCase();
+  return /^(?:o1|o3|o4|gpt-5)(?:[-_./]|$)/.test(lower);
+}
+
+/** 构造各协议实际请求 URL（绝不含密钥于日志字符串中） */
+export function buildProtocolEndpoint(
+  config: Pick<DirectHttpClientConfig, 'protocol' | 'baseUrl' | 'model'>,
+  modelOverride?: string
+): string {
+  assertValidProtocol(config.protocol);
+  assertSafeApiBaseUrl(config.baseUrl);
+  const base = trimTrailingSlash(config.baseUrl);
+  const rawModel = modelOverride?.trim() || config.model;
+  switch (config.protocol) {
+    case 'openai_compatible':
+      return base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
+    case 'openai_responses':
+      return base.endsWith('/responses') ? base : `${base}/responses`;
+    case 'gemini': {
+      const root = base.includes('/v1beta') || base.includes('/v1') ? base : `${base}/v1beta`;
+      const modelName = normalizeGeminiModelName(rawModel);
+      return `${root}/models/${encodeURIComponent(modelName)}:streamGenerateContent?alt=sse`;
+    }
+    case 'anthropic':
+      return base.endsWith('/messages')
+        ? base
+        : base.endsWith('/v1')
+          ? `${base}/messages`
+          : `${base}/v1/messages`;
+  }
+}
+
+/** 解析 Retry-After 或 x-ratelimit-reset 为毫秒（仅当响应头明确携带时才返回） */
+export function parseRetryAfterMs(headers: Headers): number | undefined {
+  const retryAfter = headers.get('retry-after')?.trim();
+  if (retryAfter) {
+    const seconds = Number(retryAfter);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(Math.round(seconds * 1_000), 120_000);
+    }
+    const targetMs = Date.parse(retryAfter);
+    if (Number.isFinite(targetMs)) {
+      const diff = targetMs - Date.now();
+      if (diff > 0) return Math.min(diff, 120_000);
+    }
+  }
+  const reset = headers.get('x-ratelimit-reset')?.trim();
+  if (reset) {
+    const num = Number(reset);
+    if (Number.isFinite(num) && num > 0 && num < 3_600) {
+      return Math.round(num * 1_000);
+    }
+  }
+  return undefined;
+}
+
+function extractSafeRequestId(headers?: Headers): string {
+  if (!headers) return '';
+  const raw = headers.get('x-request-id') ?? headers.get('request-id') ?? '';
+  const trimmed = raw.trim();
+  return REQUEST_ID_RE.test(trimmed) ? ` [req:${trimmed}]` : '';
+}
+
+function classifyProviderErrorPayload(
+  errObj: Record<string, unknown>,
+  httpStatus?: number,
+  headers?: Headers
+): ModelError {
+  const errType = typeof errObj.type === 'string' ? errObj.type.toLowerCase() : '';
+  const errCode = typeof errObj.code === 'string' ? errObj.code.toLowerCase() : '';
+  const msg = typeof errObj.message === 'string' ? errObj.message.toLowerCase() : '';
+  const retryAfterMs = headers ? parseRetryAfterMs(headers) : undefined;
+  const reqSuffix = extractSafeRequestId(headers);
+
+  if (
+    errType === 'authentication_error'
+    || errType === 'permission_error'
+    || errCode === 'invalid_api_key'
+    || httpStatus === 401
+    || httpStatus === 403
+  ) {
+    return new ModelError({
+      code: 'auth_failed',
+      retryable: false,
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      safeMessage: `模型接口鉴权失败，请检查 API Key 与权限配置${reqSuffix}`
+    });
+  }
+
+  if (
+    errType === 'rate_limit_error'
+    || errCode === 'rate_limit_exceeded'
+    || httpStatus === 429
+    || msg.includes('resource_exhausted')
+    || msg.includes('rate_limit')
+    || msg.includes('rate limit')
+  ) {
+    return new ModelError({
+      code: 'rate_limited',
+      retryable: true,
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      safeMessage: `模型请求触发限流，将自动退避重试${reqSuffix}`
+    });
+  }
+
+  if (
+    httpStatus === 413
+    || errCode === 'context_length_exceeded'
+    || (errType === 'invalid_request_error' && (msg.includes('token') || msg.includes('context') || msg.includes('too large')))
+    || msg.includes('context_length')
+    || msg.includes('maximum context')
+    || msg.includes('too many tokens')
+    || msg.includes('prompt is too long')
+    || msg.includes('memory guard')
+    || msg.includes('reduce context length')
+  ) {
+    return new ModelError({
+      code: 'context_too_large',
+      retryable: false,
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      safeMessage: `单次输入超出模型上下文或请求体上限${reqSuffix}`
+    });
+  }
+
+  if (
+    errType === 'overloaded_error'
+    || errType === 'api_error'
+    || httpStatus === 502
+    || httpStatus === 503
+    || httpStatus === 504
+    || httpStatus === 529
+    || msg.includes('overloaded')
+  ) {
+    return new ModelError({
+      code: 'server_busy',
+      retryable: true,
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      safeMessage: `模型服务暂时繁忙，将自动重试${reqSuffix}`
+    });
+  }
+
+  if (errType === 'invalid_request_error' || httpStatus === 400 || httpStatus === 404 || httpStatus === 422) {
+    return new ModelError({
+      code: 'fatal',
+      retryable: false,
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      safeMessage: `模型请求参数不被当前接口接受（HTTP ${httpStatus ?? 400}）${reqSuffix}`
+    });
+  }
+
+  return new ModelError({
+    code: 'server_busy',
+    retryable: true,
+    ...(httpStatus !== undefined ? { httpStatus } : {}),
+    safeMessage: `模型服务返回临时异常，可自动重试${reqSuffix}`
+  });
+}
+
+/** 根据 HTTP 状态码与正文分类错误（绝不把上游原文或密钥拼入 safeMessage） */
+export function classifyHttpFailure(status: number, bodyText: string, headers: Headers): ModelError {
+  const reqSuffix = extractSafeRequestId(headers);
+  let parsedErrObj: Record<string, unknown> | null = null;
+  try {
+    const parsed = JSON.parse(bodyText) as Record<string, unknown>;
+    if (parsed && typeof parsed.error === 'object' && parsed.error !== null) {
+      parsedErrObj = parsed.error as Record<string, unknown>;
+    }
+  } catch {
+    // 非 JSON 错误体按状态码与安全关键字分类
+  }
+
+  if (parsedErrObj) {
+    return classifyProviderErrorPayload(parsedErrObj, status, headers);
+  }
+
+  const lower = bodyText.toLowerCase();
+  const retryAfterMs = parseRetryAfterMs(headers);
+
+  if (status === 401 || status === 403) {
+    return new ModelError({
+      code: 'auth_failed',
+      retryable: false,
+      httpStatus: status,
+      safeMessage: `模型接口鉴权失败（HTTP ${status}），请检查 API Key 与权限配置${reqSuffix}`
+    });
+  }
+  if (status === 429 || lower.includes('resource_exhausted') || lower.includes('rate_limit') || lower.includes('rate limit')) {
+    return new ModelError({
+      code: 'rate_limited',
+      retryable: true,
+      httpStatus: status,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      safeMessage: `模型请求触发限流（HTTP ${status}），将自动退避重试${reqSuffix}`
+    });
+  }
+  if (
+    status === 413
+    || lower.includes('context_length')
+    || lower.includes('maximum context')
+    || lower.includes('too many tokens')
+    || lower.includes('prompt is too long')
+  ) {
+    return new ModelError({
+      code: 'context_too_large',
+      retryable: false,
+      httpStatus: status,
+      safeMessage: `单次输入超出模型上下文或请求体上限（HTTP ${status}）${reqSuffix}`
+    });
+  }
+  if (status === 502 || status === 503 || status === 504 || status === 529 || lower.includes('overloaded')) {
+    return new ModelError({
+      code: 'server_busy',
+      retryable: true,
+      httpStatus: status,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      safeMessage: `模型服务暂时繁忙（HTTP ${status}），将自动重试${reqSuffix}`
+    });
+  }
+  if (status === 408) {
+    return new ModelError({
+      code: 'timeout',
+      retryable: true,
+      httpStatus: status,
+      safeMessage: `模型服务端请求超时（HTTP 408）${reqSuffix}`
+    });
+  }
+  return new ModelError({
+    code: 'fatal',
+    retryable: false,
+    httpStatus: status,
+    safeMessage: `模型接口返回异常（HTTP ${status}）${reqSuffix}`
+  });
+}
+
+async function encodeImagesBase64(images: readonly ModelImageInput[] | undefined): Promise<Array<{ mimeType: string; base64: string }>> {
+  if (!images || images.length === 0) return [];
+  const encoded: Array<{ mimeType: string; base64: string }> = [];
+  for (const image of images) {
+    try {
+      const buf = await readFile(image.path);
+      encoded.push({ mimeType: image.mimeType, base64: buf.toString('base64') });
+    } catch (error) {
+      throw new ModelError({
+        code: 'fatal',
+        retryable: false,
+        safeMessage: '无法读取待发送的本地页面图片，请确认文件未被移动或删除',
+        cause: error
+      });
+    }
+  }
+  return encoded;
+}
+
+/** 构造各协议的请求 Headers 与 JSON Body */
+export function buildProtocolPayload(params: {
+  protocol: DirectApiProtocol;
+  apiKey: string;
+  model: string;
+  systemPrompt: string;
+  userPrompt: string;
+  encodedImages: ReadonlyArray<{ mimeType: string; base64: string }>;
+  maxOutputTokens: number;
+  temperature: number;
+}): { headers: Record<string, string>; body: Record<string, unknown> } {
+  const { protocol, apiKey, model, systemPrompt, userPrompt, encodedImages, maxOutputTokens, temperature } = params;
+  assertValidProtocol(protocol);
+
+  if (protocol === 'openai_compatible') {
+    const userContent: Array<Record<string, unknown>> = [{ type: 'text', text: userPrompt }];
+    for (const img of encodedImages) {
+      userContent.push({
+        type: 'image_url',
+        image_url: { url: `data:${img.mimeType};base64,${img.base64}`, detail: 'high' }
+      });
+    }
+    const reasoning = isOpenAiReasoningModel(model);
+    return {
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${apiKey}`
+      },
+      body: {
+        model,
+        stream: true,
+        stream_options: { include_usage: true },
+        ...(reasoning ? { max_completion_tokens: maxOutputTokens } : { max_tokens: maxOutputTokens, temperature }),
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userContent }
+        ]
+      }
+    };
+  }
+
+  if (protocol === 'openai_responses') {
+    const content: Array<Record<string, unknown>> = [{ type: 'input_text', text: userPrompt }];
+    for (const img of encodedImages) {
+      content.push({
+        type: 'input_image',
+        image_url: `data:${img.mimeType};base64,${img.base64}`,
+        detail: 'high'
+      });
+    }
+    return {
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${apiKey}`
+      },
+      body: {
+        model,
+        stream: true,
+        store: false,
+        instructions: systemPrompt,
+        max_output_tokens: maxOutputTokens,
+        text: { format: { type: 'json_object' } },
+        input: [{ role: 'user', content }]
+      }
+    };
+  }
+
+  if (protocol === 'gemini') {
+    const parts: Array<Record<string, unknown>> = [{ text: userPrompt }];
+    for (const img of encodedImages) {
+      parts.push({ inlineData: { mimeType: img.mimeType, data: img.base64 } });
+    }
+    return {
+      headers: {
+        'content-type': 'application/json',
+        'x-goog-api-key': apiKey
+      },
+      body: {
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ role: 'user', parts }],
+        generationConfig: {
+          temperature,
+          maxOutputTokens,
+          responseMimeType: 'application/json'
+        }
+      }
+    };
+  }
+
+  // anthropic
+  const content: Array<Record<string, unknown>> = [];
+  for (const img of encodedImages) {
+    content.push({
+      type: 'image',
+      source: { type: 'base64', media_type: img.mimeType, data: img.base64 }
+    });
+  }
+  content.push({ type: 'text', text: userPrompt });
+  return {
+    headers: {
+      'content-type': 'application/json',
+      'x-api-key': apiKey,
+      'anthropic-version': '2023-06-01'
+    },
+    body: {
+      model,
+      stream: true,
+      max_tokens: maxOutputTokens,
+      temperature,
+      system: `${systemPrompt}\n\n请只输出合法 JSON 对象，不要包含额外说明。`,
+      messages: [{ role: 'user', content }]
+    }
+  };
+}
+
+interface ParsedProtocolResult {
+  text: string;
+  finishReason: string | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+}
+
+/** 统一检查 Gemini parts（显式跳过 thought: true 思考段落） */
+function extractGeminiPartsText(parts: readonly unknown[]): string {
+  let out = '';
+  for (const part of parts) {
+    if (!part || typeof part !== 'object') continue;
+    const obj = part as Record<string, unknown>;
+    if (obj.thought === true) continue;
+    if (typeof obj.text === 'string') out += obj.text;
+  }
+  return out;
+}
+
+/** 从单条完整 SSE 事件载荷中抽取增量文本、终态与用量 */
+export function extractSseDelta(
+  protocol: DirectApiProtocol,
+  payload: Record<string, unknown>,
+  alreadyHasText = false
+): {
+  deltaText: string;
+  finishReason: string | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+} {
+  let deltaText = '';
+  let finishReason: string | null = null;
+  let inputTokens: number | null = null;
+  let outputTokens: number | null = null;
+
+  if (payload.error && typeof payload.error === 'object') {
+    throw classifyProviderErrorPayload(payload.error as Record<string, unknown>);
+  }
+
+  if (protocol === 'openai_compatible') {
+    const choices = Array.isArray(payload.choices) ? payload.choices : [];
+    const first = choices[0] as Record<string, unknown> | undefined;
+    const delta = first?.delta as Record<string, unknown> | undefined;
+    if (typeof delta?.content === 'string') deltaText = delta.content;
+    if (typeof first?.finish_reason === 'string') finishReason = first.finish_reason;
+    const usage = payload.usage as Record<string, unknown> | undefined;
+    if (typeof usage?.prompt_tokens === 'number') inputTokens = usage.prompt_tokens;
+    if (typeof usage?.completion_tokens === 'number') outputTokens = usage.completion_tokens;
+    return { deltaText, finishReason, inputTokens, outputTokens };
+  }
+
+  if (protocol === 'openai_responses') {
+    const eventType = typeof payload.type === 'string' ? payload.type : '';
+    if (eventType === 'response.output_text.delta' && typeof payload.delta === 'string') {
+      deltaText = payload.delta;
+    } else if (eventType === 'response.output_text.done' && typeof payload.text === 'string' && !alreadyHasText) {
+      deltaText = payload.text;
+    } else if (eventType === 'response.failed') {
+      const resp = payload.response as Record<string, unknown> | undefined;
+      const respErr = resp?.error as Record<string, unknown> | undefined;
+      if (respErr) throw classifyProviderErrorPayload(respErr);
+      throw new ModelError({ code: 'server_busy', retryable: true, safeMessage: '模型流式生成意外失败，可自动重试' });
+    } else if (eventType === 'response.incomplete') {
+      const resp = payload.response as Record<string, unknown> | undefined;
+      const details = resp?.incomplete_details as Record<string, unknown> | undefined;
+      finishReason = typeof details?.reason === 'string' ? details.reason : 'max_output_tokens';
+    } else if (eventType === 'response.completed') {
+      const resp = payload.response as Record<string, unknown> | undefined;
+      finishReason = typeof resp?.status === 'string' ? resp.status : 'completed';
+      const usage = resp?.usage as Record<string, unknown> | undefined;
+      if (typeof usage?.input_tokens === 'number') inputTokens = usage.input_tokens;
+      if (typeof usage?.output_tokens === 'number') outputTokens = usage.output_tokens;
+    }
+    return { deltaText, finishReason, inputTokens, outputTokens };
+  }
+
+  if (protocol === 'gemini') {
+    const promptFeedback = payload.promptFeedback as Record<string, unknown> | undefined;
+    if (typeof promptFeedback?.blockReason === 'string' && promptFeedback.blockReason) {
+      throw new ModelError({
+        code: 'invalid_output',
+        retryable: false,
+        safeMessage: `模型安全过滤拦截了本次生成（${promptFeedback.blockReason}）`
+      });
+    }
+    const candidates = Array.isArray(payload.candidates) ? payload.candidates : [];
+    const first = candidates[0] as Record<string, unknown> | undefined;
+    const content = first?.content as Record<string, unknown> | undefined;
+    const parts = Array.isArray(content?.parts) ? content.parts : [];
+    deltaText = extractGeminiPartsText(parts);
+    if (typeof first?.finishReason === 'string') finishReason = first.finishReason;
+    const usage = payload.usageMetadata as Record<string, unknown> | undefined;
+    if (typeof usage?.promptTokenCount === 'number') inputTokens = usage.promptTokenCount;
+    if (typeof usage?.candidatesTokenCount === 'number') outputTokens = usage.candidatesTokenCount;
+    return { deltaText, finishReason, inputTokens, outputTokens };
+  }
+
+  // anthropic
+  if (payload.type === 'content_block_delta') {
+    const delta = payload.delta as Record<string, unknown> | undefined;
+    if (delta?.type === 'text_delta' && typeof delta.text === 'string') {
+      deltaText = delta.text;
+    }
+  } else if (payload.type === 'message_delta') {
+    const delta = payload.delta as Record<string, unknown> | undefined;
+    if (typeof delta?.stop_reason === 'string') finishReason = delta.stop_reason;
+    const usage = payload.usage as Record<string, unknown> | undefined;
+    if (typeof usage?.output_tokens === 'number') outputTokens = usage.output_tokens;
+  } else if (payload.type === 'message_start') {
+    const message = payload.message as Record<string, unknown> | undefined;
+    const usage = message?.usage as Record<string, unknown> | undefined;
+    if (typeof usage?.input_tokens === 'number') inputTokens = usage.input_tokens;
+  }
+  return { deltaText, finishReason, inputTokens, outputTokens };
+}
+
+/** 统一解析 4 种协议的非流式 JSON 响应，并拦截 HTTP 200 内嵌 error */
+export function extractNonStreamingResponse(
+  protocol: DirectApiProtocol,
+  rawJson: string,
+  headers?: Headers
+): ParsedProtocolResult {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(rawJson);
+  } catch {
+    return { text: rawJson, finishReason: null, inputTokens: null, outputTokens: null };
+  }
+
+  const normalizedObj: Record<string, unknown> | null = Array.isArray(raw)
+    ? (protocol === 'gemini' && raw.length > 0
+      ? null
+      : (raw[0] && typeof raw[0] === 'object' ? (raw[0] as Record<string, unknown>) : null))
+    : (raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null);
+
+  if (normalizedObj?.error && typeof normalizedObj.error === 'object') {
+    throw classifyProviderErrorPayload(normalizedObj.error as Record<string, unknown>, 200, headers);
+  }
+
+  if (protocol === 'openai_compatible' && normalizedObj) {
+    const choices = Array.isArray(normalizedObj.choices) ? normalizedObj.choices : [];
+    const first = choices[0] as Record<string, unknown> | undefined;
+    const msg = first?.message as Record<string, unknown> | undefined;
+    const text = typeof msg?.content === 'string' ? msg.content : rawJson;
+    const finishReason = typeof first?.finish_reason === 'string' ? first.finish_reason : null;
+    const usage = normalizedObj.usage as Record<string, unknown> | undefined;
+    return {
+      text,
+      finishReason,
+      inputTokens: typeof usage?.prompt_tokens === 'number' ? usage.prompt_tokens : null,
+      outputTokens: typeof usage?.completion_tokens === 'number' ? usage.completion_tokens : null
+    };
+  }
+
+  if (protocol === 'openai_responses' && normalizedObj) {
+    if (normalizedObj.status === 'failed' && normalizedObj.error && typeof normalizedObj.error === 'object') {
+      throw classifyProviderErrorPayload(normalizedObj.error as Record<string, unknown>, 200, headers);
+    }
+    let text = typeof normalizedObj.output_text === 'string' ? normalizedObj.output_text : '';
+    if (!text && Array.isArray(normalizedObj.output)) {
+      for (const item of normalizedObj.output) {
+        if (!item || typeof item !== 'object') continue;
+        const content = (item as Record<string, unknown>).content;
+        if (!Array.isArray(content)) continue;
+        for (const block of content) {
+          if (block && typeof block === 'object' && typeof (block as Record<string, unknown>).text === 'string') {
+            text += (block as Record<string, unknown>).text as string;
+          }
+        }
+      }
+    }
+    const details = normalizedObj.incomplete_details as Record<string, unknown> | undefined;
+    const finishReason = normalizedObj.status === 'incomplete'
+      ? (typeof details?.reason === 'string' ? details.reason : 'max_output_tokens')
+      : (typeof normalizedObj.status === 'string' ? normalizedObj.status : null);
+    const usage = normalizedObj.usage as Record<string, unknown> | undefined;
+    return {
+      text: text || rawJson,
+      finishReason,
+      inputTokens: typeof usage?.input_tokens === 'number' ? usage.input_tokens : null,
+      outputTokens: typeof usage?.output_tokens === 'number' ? usage.output_tokens : null
+    };
+  }
+
+  if (protocol === 'gemini') {
+    const chunks = Array.isArray(raw) ? raw : [raw];
+    let text = '';
+    let finishReason: string | null = null;
+    let inputTokens: number | null = null;
+    let outputTokens: number | null = null;
+    for (const chunk of chunks) {
+      if (!chunk || typeof chunk !== 'object') continue;
+      const obj = chunk as Record<string, unknown>;
+      if (obj.error && typeof obj.error === 'object') {
+        throw classifyProviderErrorPayload(obj.error as Record<string, unknown>, 200, headers);
+      }
+      const delta = extractSseDelta('gemini', obj, text.length > 0);
+      if (delta.deltaText) text += delta.deltaText;
+      if (delta.finishReason) finishReason = delta.finishReason;
+      if (delta.inputTokens !== null) inputTokens = delta.inputTokens;
+      if (delta.outputTokens !== null) outputTokens = delta.outputTokens;
+    }
+    return { text: text || rawJson, finishReason, inputTokens, outputTokens };
+  }
+
+  // anthropic
+  if (protocol === 'anthropic' && normalizedObj) {
+    const blocks = Array.isArray(normalizedObj.content) ? normalizedObj.content : [];
+    const text = blocks
+      .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === 'object' && (b as Record<string, unknown>).type === 'text'))
+      .map((b) => (typeof b.text === 'string' ? b.text : ''))
+      .join('');
+    const finishReason = typeof normalizedObj.stop_reason === 'string' ? normalizedObj.stop_reason : null;
+    const usage = normalizedObj.usage as Record<string, unknown> | undefined;
+    return {
+      text: text || rawJson,
+      finishReason,
+      inputTokens: typeof usage?.input_tokens === 'number' ? usage.input_tokens : null,
+      outputTokens: typeof usage?.output_tokens === 'number' ? usage.output_tokens : null
+    };
+  }
+
+  return { text: rawJson, finishReason: null, inputTokens: null, outputTokens: null };
+}
+
+/** 按 SSE 规范空行组帧并合并多行 data: 字段，含 EOF flush */
+export async function consumeSseStream(params: {
+  protocol: DirectApiProtocol;
+  body: ReadableStream<Uint8Array>;
+  idleMs: number;
+  abortController: AbortController;
+  onTimeout: (reason: 'idle') => void;
+  onProgress?: (bytes: number) => void;
+}): Promise<ParsedProtocolResult> {
+  const reader = params.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let text = '';
+  let finishReason: string | null = null;
+  let inputTokens: number | null = null;
+  let outputTokens: number | null = null;
+  let receivedBytes = 0;
+
+  const processEventBlock = (block: string) => {
+    const dataLines: string[] = [];
+    for (const rawLine of block.split(/\r?\n/)) {
+      if (rawLine.startsWith('data:')) {
+        dataLines.push(rawLine.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+    const dataStr = dataLines.join('\n').trim();
+    if (!dataStr || dataStr === '[DONE]') return;
+
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(dataStr) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    const delta = extractSseDelta(params.protocol, parsed, text.length > 0);
+    if (delta.deltaText) text += delta.deltaText;
+    if (delta.finishReason) finishReason = delta.finishReason;
+    if (delta.inputTokens !== null) inputTokens = delta.inputTokens;
+    if (delta.outputTokens !== null) outputTokens = delta.outputTokens;
+  };
+
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  const resetIdleTimer = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      params.onTimeout('idle');
+      params.abortController.abort();
+    }, params.idleMs);
+  };
+
+  resetIdleTimer();
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        buffer += decoder.decode();
+        break;
+      }
+      resetIdleTimer();
+      receivedBytes += value.byteLength;
+      params.onProgress?.(receivedBytes);
+      buffer += decoder.decode(value, { stream: true });
+
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() ?? '';
+      for (const block of parts) {
+        if (block.trim()) processEventBlock(block);
+      }
+    }
+    if (buffer.trim()) {
+      processEventBlock(buffer);
+    }
+  } finally {
+    if (idleTimer) clearTimeout(idleTimer);
+    reader.releaseLock();
+  }
+
+  return { text, finishReason, inputTokens, outputTokens };
+}
+
+export class DirectHttpModelClient implements ModelClient {
+  readonly channelKey: string;
+  readonly recipient: string;
+  readonly modelId: string;
+  readonly defaultConcurrency: number;
+  private readonly config: DirectHttpClientConfig;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(config: DirectHttpClientConfig) {
+    assertValidProtocol(config.protocol);
+    assertSafeApiBaseUrl(config.baseUrl);
+    this.config = config;
+    this.channelKey = `direct_api:${config.protocol}`;
+    this.recipient = config.recipient ?? `Direct API (${config.protocol})`;
+    this.modelId = config.model.trim();
+    this.defaultConcurrency = config.defaultConcurrency ?? 4;
+    this.fetchImpl = config.fetchImpl ?? fetch;
+  }
+
+  async generateStructured<T>(req: StructuredRequest<T>): Promise<StructuredResponse<T>> {
+    const startAt = Date.now();
+    const modelId = req.modelOverride?.trim() || this.config.model;
+    const encodedImages = await encodeImagesBase64(req.images);
+    let httpCallsMade = 0;
+
+    const runOnce = async (userPrompt: string): Promise<ParsedProtocolResult> => {
+      const controller = new AbortController();
+      let timeoutKind: 'ttfb' | 'idle' | 'total' | null = null;
+
+      const onExternalAbort = () => controller.abort();
+      if (req.signal) {
+        if (req.signal.aborted) {
+          throw new ModelError({ code: 'fatal', retryable: false, safeMessage: '请求已被上层取消', httpCallsMade });
+        }
+        req.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+
+      const ttfbMs = req.timeouts?.ttfbMs ?? this.config.defaultTimeouts?.ttfbMs ?? DEFAULT_TTFB_MS;
+      const idleMs = req.timeouts?.idleMs ?? this.config.defaultTimeouts?.idleMs ?? DEFAULT_IDLE_MS;
+      const totalMs = req.timeouts?.totalMs ?? this.config.defaultTimeouts?.totalMs ?? DEFAULT_TOTAL_MS;
+
+      const ttfbTimer = setTimeout(() => {
+        timeoutKind = 'ttfb';
+        controller.abort();
+      }, ttfbMs);
+      const totalTimer = setTimeout(() => {
+        timeoutKind = 'total';
+        controller.abort();
+      }, totalMs);
+
+      try {
+        const endpoint = buildProtocolEndpoint(this.config, modelId);
+        const { headers, body } = buildProtocolPayload({
+          protocol: this.config.protocol,
+          apiKey: this.config.apiKey,
+          model: modelId,
+          systemPrompt: req.systemPrompt,
+          userPrompt,
+          encodedImages,
+          maxOutputTokens: req.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+          temperature: req.temperature ?? 0.1
+        });
+
+        httpCallsMade += 1;
+        const response = await this.fetchImpl(endpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(body),
+          redirect: 'error',
+          signal: controller.signal
+        });
+        clearTimeout(ttfbTimer);
+
+        if (!response.ok) {
+          const errText = await response.text().catch(() => '');
+          const classified = classifyHttpFailure(response.status, errText, response.headers);
+          throw new ModelError({
+            code: classified.code,
+            retryable: classified.retryable,
+            safeMessage: classified.safeMessage,
+            httpCallsMade,
+            ...(classified.retryAfterMs !== undefined ? { retryAfterMs: classified.retryAfterMs } : {}),
+            ...(classified.httpStatus !== undefined ? { httpStatus: classified.httpStatus } : {})
+          });
+        }
+
+        const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
+        if (!response.body || contentType.includes('application/json')) {
+          const jsonText = await response.text();
+          return extractNonStreamingResponse(this.config.protocol, jsonText, response.headers);
+        }
+
+        return await consumeSseStream({
+          protocol: this.config.protocol,
+          body: response.body,
+          idleMs,
+          abortController: controller,
+          onTimeout: (reason) => {
+            timeoutKind = reason;
+          },
+          onProgress: (receivedBytes) => {
+            req.onProgress?.({ receivedBytes, elapsedMs: Date.now() - startAt });
+          }
+        });
+      } catch (error) {
+        if (error instanceof ModelError) {
+          if (error.httpCallsMade === httpCallsMade) throw error;
+          throw new ModelError({
+            code: error.code,
+            retryable: error.retryable,
+            safeMessage: error.safeMessage,
+            httpCallsMade,
+            ...(error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}),
+            ...(error.httpStatus !== undefined ? { httpStatus: error.httpStatus } : {}),
+            cause: error
+          });
+        }
+        if (req.signal?.aborted) {
+          throw new ModelError({ code: 'fatal', retryable: false, safeMessage: '请求已被取消', httpCallsMade, cause: error });
+        }
+        if (timeoutKind === 'ttfb' || timeoutKind === 'idle' || timeoutKind === 'total') {
+          const label = timeoutKind === 'ttfb' ? '首字响应超时' : timeoutKind === 'idle' ? '流式响应中断超时' : '单次调用总时长超时';
+          throw new ModelError({
+            code: 'timeout',
+            retryable: true,
+            safeMessage: `模型调用${label}，可重试或自动拆小页组`,
+            httpCallsMade,
+            cause: error
+          });
+        }
+        throw new ModelError({
+          code: 'server_busy',
+          retryable: true,
+          safeMessage: '连接模型接口时发生网络波动，将自动重试',
+          httpCallsMade,
+          cause: error
+        });
+      } finally {
+        clearTimeout(ttfbTimer);
+        clearTimeout(totalTimer);
+        req.signal?.removeEventListener('abort', onExternalAbort);
+      }
+    };
+
+    const assertNotTruncated = (pass: ParsedProtocolResult) => {
+      if (pass.finishReason && TRUNCATION_REASONS.has(pass.finishReason)) {
+        throw new ModelError({
+          code: 'context_too_large',
+          retryable: false,
+          safeMessage: '模型输出因达到单次长度上限被截断，需自动拆小页组后重读',
+          httpCallsMade
+        });
+      }
+      if (pass.finishReason === 'SAFETY' || pass.finishReason === 'RECITATION') {
+        throw new ModelError({
+          code: 'invalid_output',
+          retryable: false,
+          safeMessage: `模型响应因安全策略终止（${pass.finishReason}）`,
+          httpCallsMade
+        });
+      }
+    };
+
+    const firstPass = await runOnce(req.userPrompt);
+    assertNotTruncated(firstPass);
+
+    try {
+      const data = parseStructuredJson(firstPass.text, req.schema);
+      return {
+        data,
+        modelId,
+        latencyMs: Date.now() - startAt,
+        httpCallsMade,
+        usage: { inputTokens: firstPass.inputTokens, outputTokens: firstPass.outputTokens }
+      };
+    } catch (parseErr) {
+      const errMsg = parseErr instanceof Error ? parseErr.message.slice(0, 160) : 'JSON 格式不符合约定';
+      const repairPrompt = `${req.userPrompt}\n\n[格式修正提示] 上一次输出未能通过结构化校验（${errMsg}）。请严格只输出一个完整合法的 JSON 对象，不要夹带 Markdown、思考标签或注释。`;
+      const secondPass = await runOnce(repairPrompt);
+      assertNotTruncated(secondPass);
+      try {
+        const data = parseStructuredJson(secondPass.text, req.schema);
+        return {
+          data,
+          modelId,
+          latencyMs: Date.now() - startAt,
+          httpCallsMade,
+          usage: {
+            inputTokens: secondPass.inputTokens ?? firstPass.inputTokens,
+            outputTokens: secondPass.outputTokens ?? firstPass.outputTokens
+          }
+        };
+      } catch (secondErr) {
+        throw new ModelError({
+          code: 'invalid_output',
+          retryable: false,
+          safeMessage: '模型连续两次未返回符合结构的 JSON 数据',
+          httpCallsMade,
+          cause: secondErr
+        });
+      }
+    }
+  }
+
+  async checkConnection(signal?: AbortSignal): Promise<ConnectionCheckResult> {
+    const startAt = Date.now();
+    const PingSchema = z.object({ ok: z.boolean() });
+    try {
+      const res = await this.generateStructured({
+        purpose: 'review',
+        systemPrompt: '你是一个连通性测试助手，请只返回 {"ok": true}。',
+        userPrompt: '返回 {"ok": true}',
+        schema: PingSchema,
+        maxOutputTokens: 1_024,
+        timeouts: { ttfbMs: 25_000, idleMs: 15_000, totalMs: 30_000 },
+        ...(signal ? { signal } : {})
+      });
+      return {
+        ok: res.data.ok,
+        latencyMs: Date.now() - startAt,
+        recipient: this.recipient,
+        modelId: res.modelId,
+        message: '模型接口连通且可正常返回结构化 JSON'
+      };
+    } catch (error) {
+      const modelError = error instanceof ModelError ? error : null;
+      return {
+        ok: false,
+        latencyMs: Date.now() - startAt,
+        recipient: this.recipient,
+        modelId: this.config.model,
+        message: modelError?.safeMessage ?? '连接测试失败',
+        ...(modelError ? { errorCode: modelError.code } : {})
+      };
+    }
+  }
+}

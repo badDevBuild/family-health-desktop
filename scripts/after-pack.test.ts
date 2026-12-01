@@ -30,9 +30,6 @@ describe('发行工件目标架构清理', () => {
     writeFileSync(join(winCanvas, 'skia.win32-x64-msvc.node'), 'win32');
     writeFileSync(join(sqliteRoot, 'better_sqlite3.node'), machoX64);
     writeFileSync(join(sqliteRoot, 'test_extension.node'), 'test-only');
-    const codexRoot = join(appOutDir, 'Fixture.app', 'Contents', 'Resources', 'runtime', 'codex', 'darwin-x64', 'bin');
-    mkdirSync(codexRoot, { recursive: true });
-    writeFileSync(join(codexRoot, 'codex'), machoX64);
 
     await afterPack({
       electronPlatformName: 'darwin',
@@ -61,8 +58,7 @@ describe('发行工件目标架构清理', () => {
     const modules = join(resources, 'app.asar.unpacked', 'node_modules');
     const canvasRoot = join(modules, '@napi-rs', 'canvas-darwin-arm64');
     const sqliteRoot = join(modules, 'better-sqlite3', 'build', 'Release');
-    const codexRoot = join(resources, 'runtime', 'codex', 'darwin-arm64', 'bin');
-    for (const directory of [canvasRoot, sqliteRoot, codexRoot]) mkdirSync(directory, { recursive: true });
+    for (const directory of [canvasRoot, sqliteRoot]) mkdirSync(directory, { recursive: true });
     const machoArm64 = Buffer.alloc(8);
     machoArm64.writeUInt32LE(0xfeedfacf, 0);
     machoArm64.writeUInt32LE(0x0100000c, 4);
@@ -73,7 +69,6 @@ describe('发行工件目标架构清理', () => {
     peX64.writeUInt16LE(0x8664, 0x84);
     writeFileSync(join(canvasRoot, 'skia.darwin-arm64.node'), machoArm64);
     writeFileSync(join(sqliteRoot, 'better_sqlite3.node'), peX64);
-    writeFileSync(join(codexRoot, 'codex'), machoArm64);
 
     await expect(afterPack({
       electronPlatformName: 'darwin',
