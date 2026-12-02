@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { HealthDesktopV4Bridge, V4BootstrapPayload, V4MemberOverview } from '@contracts';
 import { AppV4 } from './AppV4.js';
+import { BodyHealthMap, selectBodyAtlasVariant } from './BodyHealthMap.js';
 import { TrendLineChart } from './HealthCharts.js';
 import { resolveSourceRefLabels } from './system-meta.js';
 import { ModalShell } from './v4-motion.js';
@@ -631,10 +632,10 @@ describe('AppV4 温暖卡片壳层、临床叙事、原图对照微调与知情�
     // 切回“健康总览”，验证精细人体插画图谱、趋势标尺图与身体系统钻取、检查时间轴及日常生活指南四标签
     fireEvent.click(screen.getByRole('button', { name: '健康总览' }));
     expect(await screen.findByLabelText('交互式人体器官健康图谱')).toBeTruthy();
-    expect(screen.getByAltText('人体器官分布温润水彩示意图')).toBeTruthy();
+    expect(screen.getByAltText('成年男性人体器官分布示意图')).toBeTruthy();
     expect(screen.getByRole('button', { name: /心血管.*点击查看详情/ })).toBeTruthy();
     expect(screen.getByText('关键指标走势一眼看')).toBeTruthy();
-    const digestiveCardBtn = await screen.findByRole('button', { name: /慢性浅表性胃炎伴糜烂/ });
+    const digestiveCardBtn = await screen.findByRole('button', { name: /消化系统，需关注：慢性浅表性胃炎伴糜烂，点击查看详情/ });
     fireEvent.click(digestiveCardBtn);
     expect(await screen.findByText('胃镜提示慢性浅表性胃炎伴糜烂')).toBeTruthy();
     expect(screen.getByText('2026-07-02')).toBeTruthy();
@@ -1328,6 +1329,57 @@ describe('AppV4 温暖卡片壳层、临床叙事、原图对照微调与知情�
     await waitFor(() => {
       expect(actionRow.textContent).toContain('依据：2025-05-01 年度综合体检 第2页');
     });
+    cleanup();
+
+    // 9. 三套人体图谱变体选择与环绕微状态卡：男女儿童自动区分、无需悬停直出关注结论且点击直达详情
+    expect(selectBodyAtlasVariant({ birthYear: 2019, genderContext: '男', relation: '儿子' }, 2026)).toBe('child');
+    expect(selectBodyAtlasVariant({ birthYear: null, genderContext: null, relation: '母亲' }, 2026)).toBe('female');
+    expect(selectBodyAtlasVariant({ birthYear: 1988, genderContext: '女', relation: '老婆' }, 2026)).toBe('female');
+    expect(selectBodyAtlasVariant({ birthYear: 1964, genderContext: '男', relation: '父亲' }, 2026)).toBe('male');
+    expect(selectBodyAtlasVariant({ birthYear: null, genderContext: null, relation: '本人' }, 2026)).toBe('male');
+
+    const pickedSystems: string[] = [];
+    const sampleSystems = [
+      {
+        systemId: 'cardiovascular',
+        status: 'attention' as const,
+        headline: '低密度脂蛋白偏高需饮食配合复查',
+        summary: '摘要',
+        keyFacts: ['LDL 4.1 mmol/L'],
+        advice: '3个月后复查',
+        sourceRefs: ['D1#p1']
+      },
+      {
+        systemId: 'respiratory',
+        status: 'normal' as const,
+        headline: '双肺纹理清晰平稳',
+        summary: '平稳',
+        keyFacts: [],
+        advice: null,
+        sourceRefs: []
+      }
+    ];
+    const { rerender } = render(
+      <BodyHealthMap
+        systems={sampleSystems}
+        member={{ birthYear: 1988, genderContext: '女', relation: '老婆' }}
+        onSelectSystem={(id) => pickedSystems.push(id)}
+      />
+    );
+    expect(screen.getByAltText('成年女性人体器官分布示意图')).toBeTruthy();
+    expect(screen.getByText('低密度脂蛋白偏高需饮食配合复查')).toBeTruthy();
+    expect(screen.queryByText('双肺纹理清晰平稳')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /心血管与血脂血压，需关注：低密度脂蛋白偏高需饮食配合复查/ }));
+    expect(pickedSystems).toEqual(['cardiovascular']);
+
+    rerender(
+      <BodyHealthMap
+        systems={sampleSystems}
+        member={{ birthYear: 2019, genderContext: '男', relation: '儿子' }}
+        onSelectSystem={(id) => pickedSystems.push(id)}
+      />
+    );
+    expect(screen.getByAltText('儿童少年人体器官分布示意图')).toBeTruthy();
     cleanup();
   });
 });

@@ -589,7 +589,11 @@ export function OverviewPage({
                   <SystemStatusDistributionBar systems={sortedSystems} onFilterClick={openSystemDetail} />
 
                   {sortedSystems.length > 0 && (
-                    <BodyHealthMap systems={sortedSystems} onSelectSystem={openSystemDetail} />
+                    <BodyHealthMap
+                      systems={sortedSystems}
+                      member={overview.member}
+                      onSelectSystem={openSystemDetail}
+                    />
                   )}
 
                   {snap.overview.limitations.length > 0 && (
