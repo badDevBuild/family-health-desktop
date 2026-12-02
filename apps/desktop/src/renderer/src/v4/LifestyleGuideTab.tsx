@@ -10,13 +10,14 @@ export interface LifestyleGuideTabProps {
 const DOMAIN_META: ReadonlyArray<{
   id: V4LifestyleDomain;
   title: string;
+  toneClass: string;
   icon: typeof Utensils;
 }> = [
-  { id: 'diet', title: '饮食调整', icon: Utensils },
-  { id: 'exercise', title: '运动与活动', icon: Activity },
-  { id: 'sleep', title: '作息与睡眠', icon: Moon },
-  { id: 'daily_habits', title: '日常护养习惯', icon: Eye },
-  { id: 'supplements', title: '营养与补充剂核对', icon: Leaf }
+  { id: 'diet', title: '饮食调整', toneClass: 'v4-domain-badge--diet', icon: Utensils },
+  { id: 'exercise', title: '运动与活动', toneClass: 'v4-domain-badge--exercise', icon: Activity },
+  { id: 'sleep', title: '作息与睡眠', toneClass: 'v4-domain-badge--sleep', icon: Moon },
+  { id: 'daily_habits', title: '日常护养习惯', toneClass: 'v4-domain-badge--habits', icon: Eye },
+  { id: 'supplements', title: '营养与补充剂核对', toneClass: 'v4-domain-badge--supplements', icon: Leaf }
 ];
 
 const RHYTHM_PATTERNS: readonly RegExp[] = [
@@ -143,13 +144,13 @@ export function LifestyleGuideTab({ overview, onTriggerAssessment }: LifestyleGu
           const isOpen = Boolean(expandedWhyIds[item.id]);
 
           return (
-            <article key={item.id} className="v4-finding-card">
+            <article key={item.id} className="v4-finding-card v4-finding-card--flex">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <span className="v4-organ-badge v4-organ-badge--normal">
+                  <span className={`v4-organ-badge ${domMeta.toneClass}`}>
                     <Icon size={19} />
                   </span>
-                  <span style={{ fontSize: 13, fontWeight: 650, color: 'var(--primary-dark)' }}>{domMeta.title}</span>
+                  <span style={{ fontSize: 13, fontWeight: 650, color: 'var(--warm-700)' }}>{domMeta.title}</span>
                 </div>
               </div>
 
@@ -172,7 +173,8 @@ export function LifestyleGuideTab({ overview, onTriggerAssessment }: LifestyleGu
                   <button
                     type="button"
                     className="text-button"
-                    style={{ minHeight: 34, fontSize: 14, padding: 0 }}
+                    style={{ fontSize: 14, padding: 0 }}
+                    aria-expanded={isOpen}
                     onClick={() => setExpandedWhyIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))}
                   >
                     {isOpen ? <ChevronDown size={15} /> : <ChevronRight size={15} />}

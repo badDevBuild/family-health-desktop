@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   FileStack,
   HeartPulse,
@@ -51,14 +51,26 @@ export function AppV4() {
   const [newMemberName, setNewMemberName] = useState('');
   const [newMemberRelation, setNewMemberRelation] = useState('家人');
   const [noticeText, setNoticeText] = useState<string | null>(null);
+  const [overviewError, setOverviewError] = useState<string | null>(null);
+  const activeMemberIdRef = useRef<string | null>(null);
+  const overviewReqIdRef = useRef(0);
 
   const loadMemberOverview = useCallback(async (memberId: string | null) => {
+    const reqId = ++overviewReqIdRef.current;
     if (!memberId) {
       setOverview(null);
+      setOverviewError(null);
       return;
     }
+    setOverviewError(null);
     const res = await bridge.getMemberOverview(memberId);
-    if (res.ok) setOverview(res.data);
+    if (reqId !== overviewReqIdRef.current) return;
+    if (activeMemberIdRef.current !== null && activeMemberIdRef.current !== memberId) return;
+    if (res.ok) {
+      setOverview(res.data);
+    } else {
+      setOverviewError(res.error.message || '加载成员档案失败，请稍后重试');
+    }
   }, [bridge]);
 
   const refreshAll = useCallback(async (preferredMemberId?: string | null) => {
@@ -69,17 +81,19 @@ export function AppV4() {
     ]);
     if (membersRes.ok) {
       setMembers(membersRes.data);
+      const currentActive = activeMemberIdRef.current;
       const nextActive = preferredMemberId !== undefined
         ? preferredMemberId
-        : (activeMemberId && membersRes.data.some((m) => m.id === activeMemberId)
-          ? activeMemberId
+        : (currentActive && membersRes.data.some((m) => m.id === currentActive)
+          ? currentActive
           : (membersRes.data[0]?.id ?? null));
+      activeMemberIdRef.current = nextActive;
       setActiveMemberId(nextActive);
       await loadMemberOverview(nextActive);
     }
     if (docsRes.ok) setQueueData(docsRes.data);
     if (aiRes.ok) setAiSettings(aiRes.data);
-  }, [activeMemberId, bridge, loadMemberOverview]);
+  }, [bridge, loadMemberOverview]);
 
   useEffect(() => {
     let mounted = true;
@@ -87,6 +101,7 @@ export function AppV4() {
       if (!mounted) return;
       if (res.ok) {
         setMembers(res.data.members);
+        activeMemberIdRef.current = res.data.activeMemberId;
         setActiveMemberId(res.data.activeMemberId);
         setAiSettings(res.data.aiSettings);
         setLegacyMigratedCount(res.data.legacyMigratedCount);
@@ -118,11 +133,12 @@ export function AppV4() {
       offJob();
       offAssess();
     };
-    // 仅在首次挂载时初始化，事件订阅负责增量刷新
+    // 仅在首次挂载时初始化，activeMemberIdRef 保证后台事件不覆盖当前切换成员
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleSelectMember = (memberId: string) => {
+    activeMemberIdRef.current = memberId;
     setActiveMemberId(memberId);
     void loadMemberOverview(memberId);
   };
@@ -169,6 +185,7 @@ export function AppV4() {
   };
 
   const pendingBadgeCount = queueData.stats.queuedCount + queueData.stats.needsMemberCount + queueData.stats.needsAttentionCount;
+  const matchedOverview = overview && activeMemberId && overview.member.id === activeMemberId ? overview : null;
 
   if (loading) {
     return (
@@ -252,9 +269,14 @@ export function AppV4() {
               className={`v4-member-btn ${m.id === activeMemberId ? 'is-active' : ''}`}
               onClick={() => handleSelectMember(m.id)}
             >
-              <span>
-                <strong style={{ display: 'block', fontSize: 15 }}>{m.displayName}</strong>
-                <small style={{ color: 'var(--warm-600)', fontSize: 12 }}>{m.relation} · {m.documentCount} 份</small>
+              <span className="v4-member-btn__main">
+                <span className="v4-member-avatar" aria-hidden="true">
+                  {m.displayName.trim().slice(0, 1) || '家'}
+                </span>
+                <span>
+                  <strong style={{ display: 'block', fontSize: 15 }}>{m.displayName}</strong>
+                  <small style={{ color: 'var(--warm-600)', fontSize: 12 }}>{m.relation} · {m.documentCount} 份</small>
+                </span>
               </span>
               {m.attentionCount > 0 && (
                 <span className="v4-pill v4-pill--attention" style={{ fontSize: 12 }}>{m.attentionCount}</span>
@@ -307,17 +329,35 @@ export function AppV4() {
         </header>
 
         <main className="content-area">
-          {page === 'overview' && overview && (
+          {page === 'overview' && matchedOverview && (
             <OverviewPage
-              overview={overview}
+              overview={matchedOverview}
               onRefresh={() => void refreshAll()}
-              onTriggerAssessment={() => void handleProcessAll({ triggerAssessmentForMemberId: overview.member.id })}
+              onTriggerAssessment={() => void handleProcessAll({ triggerAssessmentForMemberId: matchedOverview.member.id })}
               onOpenEditDrawer={(target) => setEditDrawerTarget(target)}
               onOpenDocuments={() => setPage('documents')}
             />
           )}
 
-          {page === 'overview' && !overview && (
+          {page === 'overview' && !matchedOverview && activeMemberId && (
+            <div className="page-stack">
+              <div className="v4-hero-card">
+                <h2>{overviewError ? '暂时无法读取该成员档案' : '正在加载成员健康档案…'}</h2>
+                <p style={{ margin: 0, color: 'var(--warm-600)' }}>
+                  {overviewError ?? '请稍候，正在切换并准备该成员的最新检查与趋势记录。'}
+                </p>
+                {overviewError && (
+                  <div className="button-row">
+                    <button type="button" className="primary-button" onClick={() => void loadMemberOverview(activeMemberId)}>
+                      重新加载
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {page === 'overview' && !activeMemberId && (
             <div className="page-stack">
               <div className="v4-hero-card">
                 <h2>欢迎使用新版家庭健康看板</h2>

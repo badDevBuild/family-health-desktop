@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Check, ChevronLeft, ChevronRight, X, ZoomIn, ZoomOut } from 'lucide-react';
 import type {
   V4AbnormalFlag,
@@ -39,6 +39,7 @@ function AttentionEditDrawerInner({
   onSaved(): void;
 }) {
   const bridge = getDesktopV4Bridge();
+  const drawerRef = useRef<HTMLDivElement | null>(null);
   const [preview, setPreview] = useState<V4PagePreviewPayload | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [pageNumber, setPageNumber] = useState(
@@ -74,6 +75,24 @@ function AttentionEditDrawerInner({
   );
 
   const docId = target.kind === 'document_only' ? target.documentId : target.item.documentId;
+
+  useEffect(() => {
+    const prevFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    drawerRef.current?.focus();
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      if (prevFocused && prevFocused.isConnected) {
+        prevFocused.focus();
+      }
+    };
+  }, [onClose]);
 
   useEffect(() => {
     let cancelled = false;
@@ -142,7 +161,7 @@ function AttentionEditDrawerInner({
 
   return (
     <div className="v4-drawer-backdrop" role="dialog" aria-modal="true" aria-label="原图对照与微调">
-      <div className="v4-drawer">
+      <div ref={drawerRef} className="v4-drawer" tabIndex={-1} style={{ outline: 'none' }}>
         <header className="v4-drawer__header">
           <div>
             <span className="eyebrow">原件对照与人工微调</span>

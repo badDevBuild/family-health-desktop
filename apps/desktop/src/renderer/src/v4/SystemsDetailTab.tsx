@@ -1,9 +1,10 @@
-import { useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Edit3, Sparkles } from 'lucide-react';
 import type {
   V4AssessmentSystemView,
   V4ClinicalFindingView,
   V4LabResultView,
+  V4LabTrendPointView,
   V4LabTrendSeriesView,
   V4MemberOverview
 } from '@contracts';
@@ -11,6 +12,8 @@ import type { AttentionEditTarget } from './AttentionEditDrawer.js';
 import { ReferenceRangeGauge, TrendLineChart } from './HealthCharts.js';
 import {
   FINDING_KIND_LABELS,
+  mergeAssessmentSystems,
+  normalizeRendererSystemId,
   resolveSourceRefLabels,
   STATUS_SORT_WEIGHT,
   SYSTEM_LABELS,
@@ -23,6 +26,8 @@ import {
 export interface SystemsDetailTabProps {
   overview: V4MemberOverview;
   selectedSystemId: string | null;
+  shouldFocusHeading?: boolean;
+  onDidFocusHeading?(): void;
   onSelectSystem(systemId: string): void;
   onOpenEditDrawer(target: AttentionEditTarget): void;
   onTriggerAssessment(): void;
@@ -36,29 +41,52 @@ interface SystemSlot {
   trends: V4LabTrendSeriesView[];
 }
 
+function splitDatedFact(raw: string): { date: string | null; text: string } {
+  const m = /^(\d{4}-\d{2}(?:-\d{2})?)\s+(.+)$/.exec(raw.trim());
+  if (!m) return { date: null, text: raw };
+  return { date: m[1]!, text: m[2]! };
+}
+
 export function SystemsDetailTab({
   overview,
   selectedSystemId,
+  shouldFocusHeading = false,
+  onDidFocusHeading,
   onSelectSystem,
   onOpenEditDrawer,
   onTriggerAssessment
 }: SystemsDetailTabProps) {
+  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
+  const detailHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const [expandedTextIds, setExpandedTextIds] = useState<Record<string, boolean>>({});
   const [showFullProse, setShowFullProse] = useState(false);
+  const [expandedMetricSystemId, setExpandedMetricSystemId] = useState<string | null>(null);
+  const [highlightedFindingId, setHighlightedFindingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (shouldFocusHeading) {
+      detailHeadingRef.current?.focus();
+      onDidFocusHeading?.();
+    }
+  }, [shouldFocusHeading, onDidFocusHeading]);
 
   const snap = overview.publishedAssessment;
-  const assessBySys = new Map((snap?.systems ?? []).map((s) => [s.systemId, s]));
+  const mergedAssessments = mergeAssessmentSystems(snap?.systems ?? []);
+  const assessBySys = new Map(mergedAssessments.map((s) => [s.systemId, s]));
 
   const findingsBySys = new Map<string, V4ClinicalFindingView[]>();
   for (const f of overview.clinicalFindings) {
-    const arr = findingsBySys.get(f.systemId) ?? [];
+    const sid = normalizeRendererSystemId(f.systemId);
+    const arr = findingsBySys.get(sid) ?? [];
     arr.push(f);
-    findingsBySys.set(f.systemId, arr);
+    findingsBySys.set(sid, arr);
   }
 
   const trendsBySys = new Map<string, V4LabTrendSeriesView[]>();
   for (const t of overview.labTrends) {
-    const keys = t.systemIds.length > 0 ? t.systemIds : ['other'];
+    if (t.points.length === 0) continue;
+    const rawKeys = t.systemIds.length > 0 ? t.systemIds : ['other'];
+    const keys = [...new Set(rawKeys.map((k) => normalizeRendererSystemId(k)))];
     for (const sid of keys) {
       const arr = trendsBySys.get(sid) ?? [];
       if (!arr.some((x) => x.seriesKey === t.seriesKey)) arr.push(t);
@@ -117,20 +145,31 @@ export function SystemsDetailTab({
     ? resolveSourceRefLabels(activeSlot.assessment.sourceRefs, snap?.sourceRefMap, overview.documents)
     : [];
 
-  const findSourceLab = (docIds: readonly string[], series: V4LabTrendSeriesView): V4LabResultView | undefined => {
-    const lastDoc = docIds[docIds.length - 1];
-    return overview.labResults.find(
-      (l) => (l.documentId === lastDoc || docIds.includes(l.documentId))
-        && ((series.canonicalCode && l.canonicalCode === series.canonicalCode) || l.displayName === series.displayName || l.rawName === series.displayName)
+  const findSourceLabForPoint = (pt: V4LabTrendPointView, series: V4LabTrendSeriesView): V4LabResultView | undefined => {
+    if (pt.sourceLabIds && pt.sourceLabIds.length > 0) {
+      const exact = overview.labResults.find((l) => pt.sourceLabIds!.includes(l.id));
+      if (exact) return exact;
+    }
+    if (pt.sourceDocIds.length === 0) return undefined;
+    const sameDocAndName = overview.labResults.filter(
+      (l) => pt.sourceDocIds.includes(l.documentId)
+        && ((series.canonicalCode && l.canonicalCode === series.canonicalCode)
+          || l.displayName === series.displayName
+          || l.rawName === series.displayName)
     );
+    return sameDocAndName.find((l) => l.valueText.trim() === pt.valueText.trim()) ?? sameDocAndName[0];
   };
 
-  // 先展示有异常或至少 2 个时间点的重要趋势图；单点/全正常折叠在下方
+  // 先展示有异常或至少 2 个时间点的重要趋势图；支持按需展开该系统全部指标
   const prioritizedTrends = [...activeSlot.trends].sort((a, b) => {
     if (a.hasAbnormal !== b.hasAbnormal) return a.hasAbnormal ? -1 : 1;
     return b.points.length - a.points.length;
   });
-  const chartTrends = prioritizedTrends.filter((t) => t.hasAbnormal || t.points.length >= 2).slice(0, 6);
+  const showAllMetrics = expandedMetricSystemId === activeSlot.systemId;
+  const defaultPriorityTrends = prioritizedTrends.filter((t) => t.hasAbnormal || t.points.length >= 2).slice(0, 6);
+  const chartTrends = showAllMetrics
+    ? prioritizedTrends
+    : (defaultPriorityTrends.length > 0 ? defaultPriorityTrends : prioritizedTrends.slice(0, 4));
   const extraTrendsCount = Math.max(0, prioritizedTrends.length - chartTrends.length);
 
   return (
@@ -171,7 +210,9 @@ export function SystemsDetailTab({
               <span className={`v4-organ-badge v4-organ-badge--${activeSlot.status}`}>
                 <SystemIcon systemId={activeSlot.systemId} size={22} />
               </span>
-              <h2 style={{ margin: 0 }}>{SYSTEM_LABELS[activeSlot.systemId] ?? activeSlot.systemId}</h2>
+              <h2 ref={detailHeadingRef} tabIndex={-1} style={{ margin: 0, outline: 'none' }}>
+                {SYSTEM_LABELS[activeSlot.systemId] ?? activeSlot.systemId}
+              </h2>
             </div>
             <span className={`v4-pill ${systemStatusPillClass(activeSlot.status)}`}>
               {systemStatusLabel(activeSlot.status)}
@@ -191,10 +232,16 @@ export function SystemsDetailTab({
               )}
 
               {activeSlot.assessment.keyFacts.length > 0 && (
-                <ul className="v4-keyfact-list">
-                  {activeSlot.assessment.keyFacts.map((fact, idx) => (
-                    <li key={idx}>{fact}</li>
-                  ))}
+                <ul className="v4-keyfact-list v4-keyfact-list--dated">
+                  {activeSlot.assessment.keyFacts.map((fact, idx) => {
+                    const parsed = splitDatedFact(fact);
+                    return (
+                      <li key={idx} className="v4-fact-row">
+                        {parsed.date && <span className="v4-fact-date">{parsed.date}</span>}
+                        <span>{parsed.text}</span>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
 
@@ -202,25 +249,29 @@ export function SystemsDetailTab({
                 <button
                   type="button"
                   className="text-button"
-                  style={{ minHeight: 38 }}
+                  style={{ minHeight: 44 }}
+                  aria-expanded={showFullProse}
+                  aria-controls={`v4-sys-prose-${uid}`}
                   onClick={() => setShowFullProse((v) => !v)}
                 >
                   {showFullProse ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
                   {showFullProse ? '收起文字详情' : '展开通俗详解文字与出处'}
                 </button>
-                {showFullProse && (
-                  <div className="v4-soft-surface" style={{ marginTop: 8, display: 'grid', gap: 10 }}>
-                    <p style={{ margin: 0, lineHeight: 1.75 }}>{activeSlot.assessment.summary}</p>
-                    {sourceLabels.length > 0 && (
-                      <div className="v4-kv-row">
-                        <span style={{ fontSize: 13, color: 'var(--warm-600)', alignSelf: 'center' }}>依据原件：</span>
-                        {sourceLabels.map((lbl) => (
-                          <span key={lbl} className="v4-kv-chip">{lbl}</span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
+                <div
+                  id={`v4-sys-prose-${uid}`}
+                  hidden={!showFullProse}
+                  className="v4-soft-surface v4-soft-surface--prose"
+                >
+                  <p style={{ margin: 0, lineHeight: 1.75 }}>{activeSlot.assessment.summary}</p>
+                  {sourceLabels.length > 0 && (
+                    <div className="v4-kv-row">
+                      <span style={{ fontSize: 13, color: 'var(--warm-600)', alignSelf: 'center' }}>依据原件：</span>
+                      {sourceLabels.map((lbl) => (
+                        <span key={lbl} className="v4-kv-chip">{lbl}</span>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
             </>
           ) : (
@@ -238,24 +289,39 @@ export function SystemsDetailTab({
           <section className="panel" style={{ display: 'grid', gap: 14 }}>
             <div className="panel__heading">
               <h3>指标趋势与参考标尺</h3>
-              <span className="v4-pill v4-pill--neutral">
-                共 {activeSlot.trends.length} 项{extraTrendsCount > 0 ? `（优先显示 ${chartTrends.length} 项）` : ''}
-              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span className="v4-pill v4-pill--neutral">
+                  共 {activeSlot.trends.length} 项{!showAllMetrics && extraTrendsCount > 0 ? `（优先显示 ${chartTrends.length} 项）` : ''}
+                </span>
+                {(extraTrendsCount > 0 || showAllMetrics) && (
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    style={{ minHeight: 44, fontSize: 14 }}
+                    aria-expanded={showAllMetrics}
+                    aria-controls={`v4-sys-charts-${uid}`}
+                    onClick={() => setExpandedMetricSystemId(showAllMetrics ? null : activeSlot.systemId)}
+                  >
+                    {showAllMetrics ? '收起其余指标' : `展开其余 ${extraTrendsCount} 项指标`}
+                  </button>
+                )}
+              </div>
             </div>
-            <div className="v4-cards-grid">
+            <div id={`v4-sys-charts-${uid}`} className="v4-cards-grid">
               {chartTrends.map((series) => {
+                if (series.points.length === 0) return null;
                 const last = series.points[series.points.length - 1]!;
-                const linkedLab = findSourceLab(last.sourceDocIds, series);
+                const latestLab = findSourceLabForPoint(last, series);
                 return (
                   <article key={series.seriesKey} className="v4-chart-card">
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                       <strong style={{ fontSize: 16 }}>{series.displayName}</strong>
-                      {linkedLab && (
+                      {latestLab && (
                         <button
                           type="button"
                           className="text-button"
-                          style={{ minHeight: 34, fontSize: 13 }}
-                          onClick={() => onOpenEditDrawer({ kind: 'lab_result', item: linkedLab })}
+                          style={{ minHeight: 44, fontSize: 14 }}
+                          onClick={() => onOpenEditDrawer({ kind: 'lab_result', item: latestLab })}
                         >
                           核对原图
                         </button>
@@ -264,7 +330,11 @@ export function SystemsDetailTab({
                     <ReferenceRangeGauge series={series} />
                     <TrendLineChart
                       series={series}
-                      {...(linkedLab ? { onSelectLatest: () => onOpenEditDrawer({ kind: 'lab_result', item: linkedLab }) } : {})}
+                      canSelectPoint={(pt) => Boolean(findSourceLabForPoint(pt, series))}
+                      onSelectPoint={(pt) => {
+                        const linked = findSourceLabForPoint(pt, series);
+                        if (linked) onOpenEditDrawer({ kind: 'lab_result', item: linked });
+                      }}
                     />
                   </article>
                 );
@@ -281,21 +351,44 @@ export function SystemsDetailTab({
             </div>
 
             <div className="v4-node-strip" aria-label="历次重要检查节点">
-              {activeSlot.findings.slice(0, 6).map((f) => (
-                <div key={f.id} className="v4-node-chip">
-                  <span className={`v4-dot v4-dot--${f.severityHint === 'urgent' ? 'urgent' : f.severityHint === 'attention' ? 'attention' : 'normal'}`} />
-                  <span>{f.examDate ?? '日期未标'}</span>
-                  <strong>{f.title}</strong>
-                </div>
-              ))}
+              {activeSlot.findings.slice(0, 6).map((f) => {
+                const cardId = `v4-finding-${uid}-${f.id}`;
+                const isNodeActive = highlightedFindingId === f.id;
+                return (
+                  <button
+                    key={f.id}
+                    type="button"
+                    className={`v4-node-chip ${isNodeActive ? 'is-selected' : ''}`}
+                    aria-pressed={isNodeActive}
+                    aria-controls={cardId}
+                    onClick={() => {
+                      setHighlightedFindingId(f.id);
+                      setExpandedTextIds((prev) => ({ ...prev, [f.id]: true }));
+                      const cardEl = document.getElementById(cardId);
+                      if (cardEl && typeof cardEl.scrollIntoView === 'function') {
+                        const reduceMotion = typeof window !== 'undefined'
+                          && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+                        cardEl.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'nearest' });
+                      }
+                    }}
+                  >
+                    <span className={`v4-dot v4-dot--${f.severityHint === 'urgent' ? 'urgent' : f.severityHint === 'attention' ? 'attention' : 'normal'}`} />
+                    <span>{f.examDate ?? '日期未标'}</span>
+                    <strong>{f.title}</strong>
+                  </button>
+                );
+              })}
             </div>
 
             <div style={{ display: 'grid', gap: 10 }}>
               {activeSlot.findings.map((f) => {
+                const cardId = `v4-finding-${uid}-${f.id}`;
+                const detailBodyId = `v4-finding-body-${uid}-${f.id}`;
                 const isExpanded = Boolean(expandedTextIds[f.id]);
+                const isHighlighted = highlightedFindingId === f.id;
                 const summaryLine = f.impression || f.findings;
                 return (
-                  <article key={f.id} className="v4-soft-surface" style={{ display: 'grid', gap: 8 }}>
+                  <article key={f.id} id={cardId} className={`v4-soft-surface ${isHighlighted ? 'v4-soft-surface--highlighted' : ''}`} style={{ display: 'grid', gap: 8 }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                         <span className="v4-kv-chip">{f.examDate ?? '日期未标'}</span>
@@ -309,7 +402,7 @@ export function SystemsDetailTab({
                         <button
                           type="button"
                           className="secondary-button"
-                          style={{ minHeight: 38, fontSize: 13 }}
+                          style={{ minHeight: 44, fontSize: 14 }}
                           onClick={() => onOpenEditDrawer({ kind: 'clinical_finding', item: f })}
                         >
                           <Edit3 size={14} /> 对照原图
@@ -326,17 +419,17 @@ export function SystemsDetailTab({
                         <button
                           type="button"
                           className="text-button"
-                          style={{ minHeight: 32, fontSize: 13, padding: 0 }}
+                          style={{ minHeight: 44, fontSize: 14, padding: 0 }}
+                          aria-expanded={isExpanded}
+                          aria-controls={detailBodyId}
                           onClick={() => setExpandedTextIds((prev) => ({ ...prev, [f.id]: !prev[f.id] }))}
                         >
                           {isExpanded ? '收起检查所见' : '查看完整检查所见与建议'}
                         </button>
-                        {isExpanded && (
-                          <div style={{ marginTop: 6, fontSize: 14, color: 'var(--warm-700)', lineHeight: 1.65, display: 'grid', gap: 4 }}>
-                            <div><strong>检查所见：</strong>{f.findings}</div>
-                            {f.recommendations && <div><strong>原建议：</strong>{f.recommendations}</div>}
-                          </div>
-                        )}
+                        <div id={detailBodyId} hidden={!isExpanded} className="v4-finding-extra">
+                          <div><strong>检查所见：</strong>{f.findings}</div>
+                          {f.recommendations && <div><strong>原建议：</strong>{f.recommendations}</div>}
+                        </div>
                       </div>
                     )}
                   </article>

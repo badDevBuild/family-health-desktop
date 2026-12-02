@@ -19,6 +19,7 @@ import {
 import type {
   V4ActionItemView,
   V4LabResultView,
+  V4LabTrendPointView,
   V4LabTrendSeriesView,
   V4MemberOverview
 } from '@contracts';
@@ -31,6 +32,7 @@ import { SystemsDetailTab } from './SystemsDetailTab.js';
 import { TimelineTab } from './TimelineTab.js';
 import {
   FINDING_KIND_LABELS,
+  mergeAssessmentSystems,
   STATUS_SORT_WEIGHT,
   SYSTEM_LABELS,
   SYSTEM_ORDER,
@@ -81,6 +83,7 @@ export function OverviewPage({
   const bridge = getDesktopV4Bridge();
   const [viewTab, setViewTab] = useState<OverviewSubTab>('overview');
   const [selectedSystem, setSelectedSystem] = useState<{ memberId: string; systemId: string } | null>(null);
+  const [pendingDetailFocus, setPendingDetailFocus] = useState(false);
   const [showSummaryDetail, setShowSummaryDetail] = useState(false);
   const [expandedActionIds, setExpandedActionIds] = useState<Record<string, boolean>>({});
   const [factTab, setFactTab] = useState<'findings' | 'labs' | 'notes'>('findings');
@@ -124,21 +127,31 @@ export function OverviewPage({
     onRefresh();
   };
 
-  const findSourceLab = (docIds: readonly string[], series: V4LabTrendSeriesView): V4LabResultView | undefined => {
-    const lastDoc = docIds[docIds.length - 1];
-    return overview.labResults.find(
-      (l) => (l.documentId === lastDoc || docIds.includes(l.documentId))
-        && ((series.canonicalCode && l.canonicalCode === series.canonicalCode) || l.displayName === series.displayName || l.rawName === series.displayName)
+  const findSourceLabForPoint = (pt: V4LabTrendPointView, series: V4LabTrendSeriesView): V4LabResultView | undefined => {
+    if (pt.sourceLabIds && pt.sourceLabIds.length > 0) {
+      const exact = overview.labResults.find((l) => pt.sourceLabIds!.includes(l.id));
+      if (exact) return exact;
+    }
+    if (pt.sourceDocIds.length === 0) return undefined;
+    const sameDocAndName = overview.labResults.filter(
+      (l) => pt.sourceDocIds.includes(l.documentId)
+        && ((series.canonicalCode && l.canonicalCode === series.canonicalCode)
+          || l.displayName === series.displayName
+          || l.rawName === series.displayName)
     );
+    return sameDocAndName.find((l) => l.valueText.trim() === pt.valueText.trim()) ?? sameDocAndName[0];
   };
 
-  const openSystemDetail = (systemId: string) => {
-    setSelectedSystem({ memberId: overview.member.id, systemId });
+  const openSystemDetail = (systemId?: string) => {
+    if (systemId) {
+      setSelectedSystem({ memberId: overview.member.id, systemId });
+    }
+    setPendingDetailFocus(true);
     setViewTab('systems');
   };
 
   const snap = overview.publishedAssessment;
-  const sortedSystems = [...(snap?.systems ?? [])].sort((a, b) => {
+  const sortedSystems = mergeAssessmentSystems(snap?.systems ?? []).sort((a, b) => {
     const wa = STATUS_SORT_WEIGHT[a.status] ?? 9;
     const wb = STATUS_SORT_WEIGHT[b.status] ?? 9;
     if (wa !== wb) return wa - wb;
@@ -153,7 +166,12 @@ export function OverviewPage({
     ?? overview.actions.filter((a) => a.domain === 'lifestyle').length;
 
   const reviewAndWatchActions = overview.actions.filter((a) => a.domain !== 'lifestyle');
-  const sidebarActions = reviewAndWatchActions.length > 0 ? reviewAndWatchActions : overview.actions;
+  const rawSidebarActions = reviewAndWatchActions.length > 0 ? reviewAndWatchActions : overview.actions;
+  const sidebarActions = [...rawSidebarActions].sort(
+    (a, b) => Number(a.status === 'completed') - Number(b.status === 'completed')
+  );
+  const doneActionsCount = sidebarActions.filter((a) => a.status === 'completed').length;
+  const actionsPct = sidebarActions.length > 0 ? Math.round((doneActionsCount / sidebarActions.length) * 100) : 0;
   const highlightTrends = selectHighlightTrends(overview.labTrends);
   const multiPointTrends = overview.labTrends.filter((t) => t.points.length >= 2);
   const visibleTrends = showAllTrends ? multiPointTrends : multiPointTrends.slice(0, 6);
@@ -227,9 +245,9 @@ export function OverviewPage({
 
       {/* 唯一一条轻量免责与待核对入口 */}
       <div className="v4-disclaimer-bar">
-        <span>
-          <ShieldAlert size={16} style={{ verticalAlign: 'text-bottom', marginRight: 6, color: 'var(--primary-dark)' }} />
-          仅供家庭健康整理与就医参考，不替代医生面诊、诊断或处方（不含中药调理）。
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <ShieldAlert size={16} style={{ flex: '0 0 auto', color: 'var(--primary-dark)' }} />
+          <span>仅供家庭健康整理与就医参考，不替代医生面诊、诊断或处方（不含中药调理）。</span>
         </span>
         {overview.openAttentions.length > 0 && (
           <button
@@ -266,6 +284,8 @@ export function OverviewPage({
         <SystemsDetailTab
           overview={overview}
           selectedSystemId={selectedSystemId}
+          shouldFocusHeading={pendingDetailFocus}
+          onDidFocusHeading={() => setPendingDetailFocus(false)}
           onSelectSystem={(sid) => setSelectedSystem({ memberId: overview.member.id, systemId: sid })}
           onOpenEditDrawer={onOpenEditDrawer}
           onTriggerAssessment={onTriggerAssessment}
@@ -350,8 +370,15 @@ export function OverviewPage({
             <aside className="panel">
               <div className="panel__heading">
                 <h3>复查与就医安排</h3>
-                <span className="v4-pill v4-pill--neutral">{sidebarActions.length} 项</span>
+                <span className={`v4-pill ${doneActionsCount > 0 ? 'v4-pill--normal' : 'v4-pill--neutral'}`}>
+                  {doneActionsCount > 0 ? `已完成 ${doneActionsCount}/${sidebarActions.length}` : `${sidebarActions.length} 项`}
+                </span>
               </div>
+              {sidebarActions.length > 0 && (
+                <div className="v4-progress-track" aria-hidden="true">
+                  <div className="v4-progress-fill" style={{ width: `${actionsPct}%` }} />
+                </div>
+              )}
               {sidebarActions.length === 0 ? (
                 <p style={{ color: 'var(--warm-600)', marginBottom: 0 }}>
                   生成综合解读后，复查时间与就诊清单会展示在这里。
@@ -407,15 +434,12 @@ export function OverviewPage({
             <section className="panel" style={{ display: 'grid', gap: 14 }}>
               <div className="panel__heading">
                 <h3>关键指标走势一眼看</h3>
-                <button type="button" className="text-button" style={{ minHeight: 36 }} onClick={() => setViewTab('systems')}>
+                <button type="button" className="text-button" onClick={() => openSystemDetail()}>
                   按器官看全部趋势 <ChevronRight size={16} />
                 </button>
               </div>
               <div className="v4-charts-2col">
-                {highlightTrends.map((series) => {
-                  const last = series.points[series.points.length - 1]!;
-                  const linkedLab = findSourceLab(last.sourceDocIds, series);
-                  return (
+                {highlightTrends.map((series) => (
                     <article key={series.seriesKey} className="v4-chart-card">
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                         <strong style={{ fontSize: 16 }}>{series.displayName}</strong>
@@ -426,11 +450,14 @@ export function OverviewPage({
                       <ReferenceRangeGauge series={series} />
                       <TrendLineChart
                         series={series}
-                        {...(linkedLab ? { onSelectLatest: () => onOpenEditDrawer({ kind: 'lab_result', item: linkedLab }) } : {})}
+                        canSelectPoint={(pt) => Boolean(findSourceLabForPoint(pt, series))}
+                        onSelectPoint={(pt) => {
+                          const linked = findSourceLabForPoint(pt, series);
+                          if (linked) onOpenEditDrawer({ kind: 'lab_result', item: linked });
+                        }}
                       />
                     </article>
-                  );
-                })}
+                  ))}
               </div>
             </section>
           )}
@@ -440,7 +467,7 @@ export function OverviewPage({
             <section className="panel" style={{ display: 'grid', gap: 14 }}>
               <div className="panel__heading">
                 <h3>各身体系统速览</h3>
-                <button type="button" className="text-button" style={{ minHeight: 36 }} onClick={() => setViewTab('systems')}>
+                <button type="button" className="text-button" onClick={() => openSystemDetail()}>
                   全部系统详解 <ChevronRight size={16} />
                 </button>
               </div>
@@ -554,20 +581,20 @@ export function OverviewPage({
                   {visibleTrends.length > 0 && (
                     <div style={{ display: 'grid', gap: 12 }}>
                       <div className="v4-cards-grid">
-                        {visibleTrends.map((series) => {
-                          const last = series.points[series.points.length - 1]!;
-                          const linkedLab = findSourceLab(last.sourceDocIds, series);
-                          return (
+                        {visibleTrends.map((series) => (
                             <article key={series.seriesKey} className="v4-chart-card">
                               <strong>{series.displayName}</strong>
                               <ReferenceRangeGauge series={series} />
                               <TrendLineChart
                                 series={series}
-                                {...(linkedLab ? { onSelectLatest: () => onOpenEditDrawer({ kind: 'lab_result', item: linkedLab }) } : {})}
+                                canSelectPoint={(pt) => Boolean(findSourceLabForPoint(pt, series))}
+                                onSelectPoint={(pt) => {
+                                  const linked = findSourceLabForPoint(pt, series);
+                                  if (linked) onOpenEditDrawer({ kind: 'lab_result', item: linked });
+                                }}
                               />
                             </article>
-                          );
-                        })}
+                          ))}
                       </div>
                       {multiPointTrends.length > 6 && (
                         <div style={{ display: 'flex', justifyContent: 'center' }}>

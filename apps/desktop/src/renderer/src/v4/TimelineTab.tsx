@@ -34,7 +34,7 @@ function buildFallbackDocuments(overview: V4MemberOverview): V4MemberDocumentSum
   const map = new Map<string, V4MemberDocumentSummaryView>();
   for (const f of overview.clinicalFindings) {
     const existing = map.get(f.documentId);
-    const isAttn = f.severityHint === 'attention' || f.severityHint === 'urgent' || f.needsAttention;
+    const isAttn = f.severityHint === 'attention' || f.severityHint === 'urgent';
     if (!existing) {
       map.set(f.documentId, {
         id: f.documentId,
@@ -121,6 +121,25 @@ function dedupeAbnormalLabs(labs: readonly V4LabResultView[]): V4LabResultView[]
   return out;
 }
 
+function getEntryAttentionState(
+  entry: Pick<TimelineEntry, 'abnormalLabs' | 'findings' | 'labs' | 'document'>
+): 'failed' | 'abnormal' | 'verify' | 'normal' {
+  if (entry.document.status === 'failed') {
+    return 'failed';
+  }
+  if (entry.abnormalLabs.length > 0 || entry.document.attentionFindingCount > 0) {
+    return 'abnormal';
+  }
+  if (
+    entry.document.status === 'ready_with_attention'
+    || entry.labs.some((l) => l.needsAttention || l.abnormalFlag === 'unknown')
+    || entry.findings.some((f) => f.needsAttention)
+  ) {
+    return 'verify';
+  }
+  return 'normal';
+}
+
 function pickKeyFindingLine(findings: readonly V4ClinicalFindingView[]): string | null {
   if (findings.length === 0) return null;
   const preferred = findings.find(
@@ -178,7 +197,7 @@ export function TimelineTab({ overview, onOpenEditDrawer }: TimelineTabProps) {
     if (selectedYear !== 'all' && entry.yearLabel !== selectedYear) return false;
     const dt = entry.document.docType;
     if (filter === 'attention') {
-      return entry.abnormalLabs.length > 0 || entry.document.attentionFindingCount > 0 || entry.document.status === 'ready_with_attention';
+      return getEntryAttentionState(entry) !== 'normal';
     }
     if (filter === 'imaging_pathology') {
       return dt === 'imaging' || dt === 'pathology' || dt === 'outpatient' || dt === 'discharge';
@@ -262,15 +281,16 @@ export function TimelineTab({ overview, onOpenEditDrawer }: TimelineTabProps) {
                 <span className="v4-pill v4-pill--neutral">{entries.length} 份</span>
               </div>
 
-              <div style={{ display: 'grid', gap: 10 }}>
+              <div className="v4-timeline-list">
                 {entries.map((entry) => {
                   const isExpanded = Boolean(expandedDocIds[entry.key]);
-                  const hasHighlight = entry.abnormalLabs.length > 0 || entry.document.attentionFindingCount > 0;
+                  const attnState = getEntryAttentionState(entry);
+                  const hasHighlight = attnState !== 'normal';
                   const title = entry.document.title || DOC_TYPE_LABELS[entry.document.docType] || entry.document.displayName;
                   const highlightLine = pickKeyFindingLine(entry.findings);
                   return (
                     <article key={entry.key} className="v4-timeline-row">
-                      <div className="v4-date-box" aria-label={entry.document.examDate ?? '日期未标'}>
+                      <div className={`v4-date-box ${hasHighlight ? 'is-attention' : 'is-normal'}`} aria-label={entry.document.examDate ?? '日期未标'}>
                         <strong>{entry.dayParts.day}</strong>
                         <span>{entry.dayParts.month}</span>
                         <small>{entry.dayParts.year}</small>
@@ -286,19 +306,24 @@ export function TimelineTab({ overview, onOpenEditDrawer }: TimelineTabProps) {
                             )}
                           </div>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                            {hasHighlight ? (
+                            {attnState === 'failed' ? (
+                              <span className="v4-pill v4-pill--urgent">提取失败</span>
+                            ) : attnState === 'abnormal' ? (
                               <span className="v4-pill v4-pill--attention">
                                 {entry.document.attentionFindingCount > 0 ? `${entry.document.attentionFindingCount} 项关注` : ''}
                                 {entry.document.attentionFindingCount > 0 && entry.abnormalLabs.length > 0 ? ' · ' : ''}
                                 {entry.abnormalLabs.length > 0 ? `${entry.abnormalLabs.length} 项异常` : ''}
                               </span>
+                            ) : attnState === 'verify' ? (
+                              <span className="v4-pill v4-pill--attention">待核对</span>
                             ) : (
                               <span className="v4-pill v4-pill--normal">平稳</span>
                             )}
                             <button
                               type="button"
                               className="secondary-button"
-                              style={{ minHeight: 38, fontSize: 14 }}
+                              style={{ minHeight: 44, fontSize: 14 }}
+                              aria-expanded={isExpanded}
                               onClick={() => toggleExpand(entry.key)}
                             >
                               {isExpanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
@@ -365,9 +390,15 @@ export function TimelineTab({ overview, onOpenEditDrawer }: TimelineTabProps) {
                                         <td>{lab.valueText} {lab.unit ?? ''}</td>
                                         <td>{lab.refText ?? '—'}</td>
                                         <td>
-                                          {lab.abnormalFlag !== 'normal' && lab.abnormalFlag !== 'negative' && lab.abnormalFlag !== 'unknown'
-                                            ? <span className="v4-pill v4-pill--attention">异常</span>
-                                            : <span className="v4-pill v4-pill--normal">平稳</span>}
+                                          {lab.needsAttention ? (
+                                            <span className="v4-pill v4-pill--attention">待核对</span>
+                                          ) : lab.abnormalFlag !== 'normal' && lab.abnormalFlag !== 'negative' && lab.abnormalFlag !== 'unknown' ? (
+                                            <span className="v4-pill v4-pill--attention">异常</span>
+                                          ) : lab.abnormalFlag === 'unknown' ? (
+                                            <span className="v4-pill v4-pill--attention">待核对</span>
+                                          ) : (
+                                            <span className="v4-pill v4-pill--normal">平稳</span>
+                                          )}
                                         </td>
                                         <td>
                                           <button

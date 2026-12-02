@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { ArrowDownRight, ArrowRight, ArrowUpRight } from 'lucide-react';
-import type { V4AssessmentSystemView, V4LabTrendSeriesView } from '@contracts';
+import type { V4AssessmentSystemView, V4LabTrendPointView, V4LabTrendSeriesView } from '@contracts';
 
 export function SystemStatusDistributionBar({
   systems,
@@ -72,39 +72,59 @@ export function ReferenceRangeGauge({ series }: { series: V4LabTrendSeriesView }
   const high = series.refHigh;
   const isAbnormal = latest.abnormalFlag === 'high' || latest.abnormalFlag === 'low'
     || latest.abnormalFlag === 'positive' || latest.abnormalFlag === 'abnormal';
+  const isKnownNormal = latest.abnormalFlag === 'normal' || latest.abnormalFlag === 'negative';
   const delta = computeDeltaDirection(series);
 
-  // 计算标尺范围 [minScale, maxScale] 与绿色正常区区间 [greenLeft%, greenWidth%]
+  // 计算统一坐标映射：同时容纳测量值与有效参考边界，绿区严格按真实坐标绘制不强制加宽覆盖越界点
   let showRuler = false;
+  let showGreenZone = false;
   let greenLeftPct = 20;
   let greenWidthPct = 60;
   let markerPct = 50;
+  let lowTickPct: number | null = null;
+  let highTickPct: number | null = null;
 
   if (val !== null && (low !== null || high !== null)) {
     showRuler = true;
-    const baseLow = low ?? 0;
-    const baseHigh = high ?? Math.max(val * 1.4, baseLow * 2, 10);
-    const bandSpan = Math.max(baseHigh - baseLow, 0.001);
-    const minScale = low !== null
-      ? Math.min(baseLow - bandSpan * 0.45, val - bandSpan * 0.15)
-      : Math.min(0, val);
-    const maxScale = high !== null
-      ? Math.max(baseHigh + bandSpan * 0.45, val + bandSpan * 0.15)
-      : Math.max(baseLow * 2.2, val * 1.25);
-    const fullSpan = Math.max(maxScale - minScale, 0.001);
+    const activeBounds = [low, high].filter((v): v is number => v !== null);
+    const allKeyVals = [val, ...activeBounds];
+    const spanAnchor = activeBounds.length === 2
+      ? Math.max(Math.abs(activeBounds[1]! - activeBounds[0]!), 1e-6)
+      : Math.max(Math.abs(activeBounds[0]! - val), Math.abs(activeBounds[0]!) * 0.4, 1);
+    const minVal = Math.min(...allKeyVals);
+    const maxVal = Math.max(...allKeyVals);
+    const margin = Math.max((maxVal - minVal) * 0.22, spanAnchor * 0.3, 1e-6);
+    const minScale = minVal - margin;
+    const maxScale = maxVal + margin;
+    const fullSpan = Math.max(maxScale - minScale, 1e-6);
 
-    const clampPct = (v: number) => Math.min(96, Math.max(4, ((v - minScale) / fullSpan) * 100));
-    const gStart = low !== null ? clampPct(low) : 0;
-    const gEnd = high !== null ? clampPct(high) : 100;
-    greenLeftPct = gStart;
-    greenWidthPct = Math.max(8, gEnd - gStart);
-    markerPct = clampPct(val);
+    const toPct = (v: number) => Math.min(97, Math.max(3, ((v - minScale) / fullSpan) * 100));
+    const gStart = low !== null ? toPct(low) : 3;
+    const gEnd = high !== null ? toPct(high) : 97;
+    const zoneStart = Math.min(gStart, gEnd);
+    const zoneEnd = Math.max(gStart, gEnd);
+    const rawWidth = zoneEnd - zoneStart;
+
+    lowTickPct = low !== null ? gStart : null;
+    highTickPct = high !== null ? gEnd : null;
+    showGreenZone = rawWidth >= 1.5;
+    greenLeftPct = zoneStart;
+    greenWidthPct = rawWidth;
+    markerPct = toPct(val);
   }
+
+  const valueToneClass = isAbnormal ? 'is-attention' : isKnownNormal ? 'is-normal' : 'is-neutral';
+  const hasRefInfo = low !== null || high !== null || Boolean(series.refText?.trim());
+  const fallbackStatusText = isAbnormal
+    ? '超出参考区'
+    : isKnownNormal
+      ? '在参考区'
+      : (hasRefInfo ? '状态待核对' : '参考范围未标');
 
   return (
     <div className="v4-gauge">
       <div className="v4-gauge__top">
-        <span className={`v4-gauge__value ${isAbnormal ? 'is-attention' : 'is-normal'}`}>
+        <span className={`v4-gauge__value ${valueToneClass}`}>
           {latest.valueText}
           {series.unit && <small>{series.unit}</small>}
         </span>
@@ -112,18 +132,22 @@ export function ReferenceRangeGauge({ series }: { series: V4LabTrendSeriesView }
           {delta === 'up' && <><ArrowUpRight size={15} /> 较前升高</>}
           {delta === 'down' && <><ArrowDownRight size={15} /> 较前下降</>}
           {delta === 'flat' && <><ArrowRight size={15} /> 基本持平</>}
-          {delta === null && (isAbnormal ? '超出参考区' : '在参考区')}
+          {delta === null && fallbackStatusText}
         </span>
       </div>
 
       {showRuler && (
-        <div className="v4-gauge__track" role="img" aria-label={`${series.displayName}当前 ${latest.valueText}，参考范围 ${series.refText ?? ''}`}>
+        <div className="v4-gauge__track" role="img" aria-label={`${series.displayName}当前 ${latest.valueText}，参考范围 ${series.refText ?? '未标'}`}>
+          {showGreenZone && (
+            <div
+              className="v4-gauge__normal-zone"
+              style={{ left: `${greenLeftPct}%`, width: `${greenWidthPct}%` }}
+            />
+          )}
+          {lowTickPct !== null && <span className="v4-gauge__tick" style={{ left: `${lowTickPct}%` }} aria-hidden="true" />}
+          {highTickPct !== null && <span className="v4-gauge__tick" style={{ left: `${highTickPct}%` }} aria-hidden="true" />}
           <div
-            className="v4-gauge__normal-zone"
-            style={{ left: `${greenLeftPct}%`, width: `${greenWidthPct}%` }}
-          />
-          <div
-            className={`v4-gauge__marker ${isAbnormal ? 'is-attention' : 'is-normal'}`}
+            className={`v4-gauge__marker ${valueToneClass}`}
             style={{ left: `${markerPct}%` }}
           />
         </div>
@@ -143,32 +167,184 @@ function shortDateLabel(raw: string): string {
   return `${m[1]!.slice(2)}-${m[2]}`;
 }
 
+interface ChartCoord {
+  x: number;
+  y: number;
+}
+
+/**
+ * 单调三次 Hermite 插值曲线（Fritsch-Carlson），兼顾顺滑观感与严格保形、绝不产生数值过冲。
+ */
+function buildSmoothPath(coords: readonly ChartCoord[]): string {
+  const n = coords.length;
+  if (n === 0) return '';
+  if (n === 1) return `M${coords[0]!.x.toFixed(1)},${coords[0]!.y.toFixed(1)}`;
+  if (n === 2) {
+    return `M${coords[0]!.x.toFixed(1)},${coords[0]!.y.toFixed(1)} L${coords[1]!.x.toFixed(1)},${coords[1]!.y.toFixed(1)}`;
+  }
+
+  const dx: number[] = [];
+  const secants: number[] = [];
+  for (let i = 0; i < n - 1; i += 1) {
+    const dxi = coords[i + 1]!.x - coords[i]!.x;
+    const dyi = coords[i + 1]!.y - coords[i]!.y;
+    dx.push(dxi);
+    secants.push(Math.abs(dxi) < 1e-6 ? 0 : dyi / dxi);
+  }
+
+  const tangents = new Array<number>(n).fill(0);
+  tangents[0] = secants[0]!;
+  tangents[n - 1] = secants[n - 2]!;
+  for (let i = 1; i < n - 1; i += 1) {
+    const s0 = secants[i - 1]!;
+    const s1 = secants[i]!;
+    tangents[i] = s0 * s1 <= 0 ? 0 : (s0 + s1) / 2;
+  }
+
+  for (let i = 0; i < n - 1; i += 1) {
+    const s = secants[i]!;
+    if (Math.abs(s) < 1e-9) {
+      tangents[i] = 0;
+      tangents[i + 1] = 0;
+    } else {
+      const alpha = tangents[i]! / s;
+      const beta = tangents[i + 1]! / s;
+      const norm = Math.hypot(alpha, beta);
+      if (norm > 3) {
+        const scale = 3 / norm;
+        tangents[i] = scale * alpha * s;
+        tangents[i + 1] = scale * beta * s;
+      }
+    }
+  }
+
+  const segments = [`M${coords[0]!.x.toFixed(1)},${coords[0]!.y.toFixed(1)}`];
+  for (let i = 0; i < n - 1; i += 1) {
+    const p0 = coords[i]!;
+    const p1 = coords[i + 1]!;
+    const step = dx[i]!;
+    const cp1x = p0.x + step / 3;
+    const cp1y = p0.y + (tangents[i]! * step) / 3;
+    const cp2x = p1.x - step / 3;
+    const cp2y = p1.y - (tangents[i + 1]! * step) / 3;
+    segments.push(
+      `C${cp1x.toFixed(1)},${cp1y.toFixed(1)} ${cp2x.toFixed(1)},${cp2y.toFixed(1)} ${p1.x.toFixed(1)},${p1.y.toFixed(1)}`
+    );
+  }
+  return segments.join(' ');
+}
+
+function extractValidYearMonth(raw: string): string | null {
+  const m = /^(\d{4}-\d{2})/.exec(raw.trim());
+  return m ? m[1]! : null;
+}
+
 export function TrendLineChart({
   series,
-  onSelectLatest
+  onSelectPoint,
+  canSelectPoint
 }: {
   series: V4LabTrendSeriesView;
-  onSelectLatest?(): void;
+  onSelectPoint?(pt: V4LabTrendPointView): void;
+  canSelectPoint?(pt: V4LabTrendPointView): boolean;
 }) {
+  const rawUid = useId();
+  const safeUid = rawUid.replace(/[^a-zA-Z0-9_-]/g, '');
+  const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [expandedBeadGroupIdx, setExpandedBeadGroupIdx] = useState<number | null>(null);
+  if (series.points.length === 0) return null;
+
   const numericPoints = series.points
     .map((p, idx) => ({ p, idx }))
     .filter((entry): entry is { p: typeof series.points[number]; idx: number } => entry.p.numericValue !== null);
 
-  // 非数值型（例如 阴性 → 阳性 → 阴性）：渲染为清晰的串珠状态轨迹图
+  // 非数值型（例如 阴性 → 阳性 → 阴性）：仅对有效年月且相邻同值同标志折叠，并保留组内全部记录入口
   if (numericPoints.length < 2) {
+    const collapsedBeads: Array<{
+      yearMonth: string | null;
+      label: string;
+      shortDate: string;
+      abnormalFlag: string;
+      isAbn: boolean;
+      pts: V4LabTrendPointView[];
+    }> = [];
+    for (const pt of series.points) {
+      const ym = extractValidYearMonth(pt.date);
+      const sd = shortDateLabel(pt.date);
+      const isAbn = pt.abnormalFlag !== 'normal' && pt.abnormalFlag !== 'negative' && pt.abnormalFlag !== 'unknown';
+      const prev = collapsedBeads[collapsedBeads.length - 1];
+      if (ym !== null && prev && prev.yearMonth === ym && prev.label === pt.valueText && prev.abnormalFlag === pt.abnormalFlag) {
+        prev.pts.push(pt);
+      } else {
+        collapsedBeads.push({ yearMonth: ym, label: pt.valueText, shortDate: sd, abnormalFlag: pt.abnormalFlag, isAbn, pts: [pt] });
+      }
+    }
+
+    const activeGroup = expandedBeadGroupIdx !== null ? collapsedBeads[expandedBeadGroupIdx] ?? null : null;
+
     return (
-      <div className="v4-bead-timeline" aria-label={`${series.displayName}历次状态变化`}>
-        {series.points.map((pt, idx) => {
-          const isAbn = pt.abnormalFlag !== 'normal' && pt.abnormalFlag !== 'negative' && pt.abnormalFlag !== 'unknown';
-          return (
-            <div key={`${pt.date}-${idx}`} className="v4-bead-item">
-              <span className={`v4-bead-dot ${isAbn ? 'is-attention' : 'is-normal'}`} />
-              <strong style={{ fontSize: 13 }}>{pt.valueText}</strong>
-              <small style={{ fontSize: 12, color: 'var(--warm-600)' }}>{shortDateLabel(pt.date)}</small>
-            </div>
-          );
-        })}
+      <div style={{ display: 'grid', gap: 8 }}>
+        <div className="v4-bead-timeline" aria-label={`${series.displayName}历次状态变化`}>
+          {collapsedBeads.map((bead, idx) => {
+            const selectablePts = onSelectPoint
+              ? bead.pts.filter((p) => !canSelectPoint || canSelectPoint(p))
+              : [];
+            const isMulti = selectablePts.length > 1;
+            const firstSelectable = selectablePts[0];
+            return (
+              <div key={`${bead.shortDate}-${bead.label}-${idx}`} className="v4-bead-item">
+                <span className="v4-bead-track" aria-hidden="true" />
+                {selectablePts.length > 0 ? (
+                  <button
+                    type="button"
+                    className="v4-bead-btn"
+                    aria-expanded={isMulti ? expandedBeadGroupIdx === idx : undefined}
+                    aria-label={isMulti
+                      ? `${bead.shortDate} ${bead.label} 共 ${bead.pts.length} 次，展开逐条查看原件`
+                      : `${firstSelectable!.date} ${bead.label}，查看原件`}
+                    onClick={() => {
+                      if (isMulti) {
+                        setExpandedBeadGroupIdx((cur) => (cur === idx ? null : idx));
+                      } else if (firstSelectable) {
+                        onSelectPoint?.(firstSelectable);
+                      }
+                    }}
+                  >
+                    <span className={`v4-bead-dot ${bead.isAbn ? 'is-attention' : 'is-normal'}`} />
+                  </button>
+                ) : (
+                  <span className={`v4-bead-dot ${bead.isAbn ? 'is-attention' : 'is-normal'}`} />
+                )}
+                <strong style={{ fontSize: 13 }}>
+                  {bead.label}
+                  {bead.pts.length > 1 && <small className="v4-bead-count">×{bead.pts.length}</small>}
+                </strong>
+                <small style={{ fontSize: 12, color: 'var(--warm-600)' }}>{bead.shortDate}</small>
+              </div>
+            );
+          })}
+        </div>
+
+        {activeGroup && onSelectPoint && (
+          <div className="v4-bead-picker" role="region" aria-label={`${activeGroup.shortDate} 组内检查原件`}>
+            {activeGroup.pts.map((pt, i) => {
+              const canOpen = !canSelectPoint || canSelectPoint(pt);
+              return (
+                <button
+                  key={`${pt.date}-${i}`}
+                  type="button"
+                  className="secondary-button"
+                  style={{ minHeight: 44, fontSize: 13 }}
+                  disabled={!canOpen}
+                  onClick={() => onSelectPoint(pt)}
+                >
+                  {pt.date} · {pt.valueText}（对照原图）
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
     );
   }
@@ -197,11 +373,11 @@ export function TrendLineChart({
     pt: item.p
   }));
 
-  const linePath = coords.map((c, i) => `${i === 0 ? 'M' : 'L'}${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
+  const linePath = buildSmoothPath(coords);
   const areaPath = `${linePath} L${coords[coords.length - 1]!.x.toFixed(1)},${(pad.top + plotH).toFixed(1)} L${coords[0]!.x.toFixed(1)},${(pad.top + plotH).toFixed(1)} Z`;
 
   const strokeColor = series.hasAbnormal ? '#D4910A' : '#3B9B6F';
-  const fillId = `v4-area-${series.seriesKey.replace(/[^a-zA-Z0-9]/g, '')}`;
+  const fillId = `v4-area-${safeUid}`;
 
   const bandTopVal = series.refHigh !== null ? Math.min(series.refHigh, yMax) : yMax;
   const bandBotVal = series.refLow !== null ? Math.max(series.refLow, yMin) : yMin;
@@ -209,7 +385,10 @@ export function TrendLineChart({
   const bandY = yOf(bandTopVal);
   const bandH = Math.max(0, yOf(bandBotVal) - bandY);
 
-  const activeCoord = hoverIdx !== null ? coords[hoverIdx] : coords[coords.length - 1]!;
+  const persistedIndex = selectedIdx !== null && selectedIdx < coords.length ? selectedIdx : coords.length - 1;
+  const activeIndex = hoverIdx !== null && hoverIdx < coords.length ? hoverIdx : persistedIndex;
+  const selectedCoord = coords[persistedIndex] ?? null;
+  const activeCoord = coords[activeIndex] ?? selectedCoord;
   const labelIndices = new Set<number>([0, coords.length - 1]);
   if (coords.length >= 4) labelIndices.add(Math.floor((coords.length - 1) / 2));
 
@@ -223,7 +402,7 @@ export function TrendLineChart({
       >
         <defs>
           <linearGradient id={fillId} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor={strokeColor} stopOpacity="0.18" />
+            <stop offset="0%" stopColor={strokeColor} stopOpacity="0.2" />
             <stop offset="100%" stopColor={strokeColor} stopOpacity="0.01" />
           </linearGradient>
         </defs>
@@ -272,6 +451,19 @@ export function TrendLineChart({
           {Number(yMin.toFixed(1))}
         </text>
 
+        {/* 悬浮准星参考线 */}
+        {activeCoord && (
+          <line
+            x1={activeCoord.x}
+            x2={activeCoord.x}
+            y1={pad.top}
+            y2={pad.top + plotH}
+            stroke="#CFC8BE"
+            strokeWidth="1"
+            strokeDasharray="3 3"
+          />
+        )}
+
         <path d={areaPath} fill={`url(#${fillId})`} />
         <path
           d={linePath}
@@ -285,16 +477,47 @@ export function TrendLineChart({
 
         {coords.map((c, idx) => {
           const isAbn = c.pt.abnormalFlag !== 'normal' && c.pt.abnormalFlag !== 'negative' && c.pt.abnormalFlag !== 'unknown';
-          const isHovered = hoverIdx === idx || (hoverIdx === null && idx === coords.length - 1);
+          const isHovered = activeIndex === idx;
           const dotStroke = isAbn ? '#C75C3A' : '#3B9B6F';
+          const pointSelectable = Boolean(onSelectPoint && (!canSelectPoint || canSelectPoint(c.pt)));
           return (
             <g
               key={`${c.pt.date}-${idx}`}
-              style={{ cursor: 'pointer' }}
+              className="v4-trend-point"
+              role={pointSelectable ? 'button' : undefined}
+              tabIndex={0}
+              aria-label={`${c.pt.date} 数值 ${c.pt.valueText}${series.unit ? ` ${series.unit}` : ''}${pointSelectable ? '，点击对照该次原图' : ''}`}
+              style={{ cursor: pointSelectable ? 'pointer' : 'default' }}
               onMouseEnter={() => setHoverIdx(idx)}
               onMouseLeave={() => setHoverIdx(null)}
-              onClick={onSelectLatest}
+              onFocus={() => setSelectedIdx(idx)}
+              onClick={() => {
+                setSelectedIdx(idx);
+                if (pointSelectable) onSelectPoint?.(c.pt);
+              }}
+              onKeyDown={(e) => {
+                if ((e.key === 'Enter' || e.key === ' ') && pointSelectable) {
+                  e.preventDefault();
+                  setSelectedIdx(idx);
+                  onSelectPoint?.(c.pt);
+                }
+              }}
             >
+              {isHovered && (
+                <circle
+                  cx={c.x}
+                  cy={c.y}
+                  r="9"
+                  fill={isAbn ? 'rgba(199, 92, 58, 0.16)' : 'rgba(59, 155, 111, 0.18)'}
+                />
+              )}
+              <circle
+                cx={c.x}
+                cy={c.y}
+                r="14"
+                fill="transparent"
+                className="v4-trend-point-ring"
+              />
               <circle
                 cx={c.x}
                 cy={c.y}
@@ -319,14 +542,50 @@ export function TrendLineChart({
         })}
       </svg>
 
-      {activeCoord && (
+      {activeCoord && selectedCoord && (
         <div className="v4-trend-svg-foot">
-          <span>
-            {activeCoord.pt.date}：<strong>{activeCoord.pt.valueText}</strong> {series.unit ?? ''}
-          </span>
-          {hasRefBand && (
-            <span style={{ color: '#2B7A55' }}>绿区为参考正常范围</span>
-          )}
+          <div style={{ display: 'grid', gap: 2 }}>
+            <span>
+              {activeCoord.pt.date}：<strong>{activeCoord.pt.valueText}</strong> {series.unit ?? ''}
+            </span>
+            {hasRefBand && (
+              <span style={{ color: '#2B7A55' }}>绿区为参考正常范围</span>
+            )}
+          </div>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            {coords.length > 1 && (
+              <>
+                <button
+                  type="button"
+                  className="v4-mini-nav-btn"
+                  aria-label="选择更早一次记录"
+                  disabled={persistedIndex <= 0}
+                  onClick={() => setSelectedIdx(Math.max(0, persistedIndex - 1))}
+                >
+                  上一点
+                </button>
+                <button
+                  type="button"
+                  className="v4-mini-nav-btn"
+                  aria-label="选择更近一次记录"
+                  disabled={persistedIndex >= coords.length - 1}
+                  onClick={() => setSelectedIdx(Math.min(coords.length - 1, persistedIndex + 1))}
+                >
+                  下一点
+                </button>
+              </>
+            )}
+            {onSelectPoint && (!canSelectPoint || canSelectPoint(selectedCoord.pt)) && (
+              <button
+                type="button"
+                className="text-button"
+                style={{ fontSize: 13, padding: '0 6px' }}
+                onClick={() => onSelectPoint(selectedCoord.pt)}
+              >
+                查看 {shortDateLabel(selectedCoord.pt.date)} 原图
+              </button>
+            )}
+          </div>
         </div>
       )}
     </div>

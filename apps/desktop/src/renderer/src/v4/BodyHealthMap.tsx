@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { ChevronRight } from 'lucide-react';
 import type { V4AssessmentSystemView } from '@contracts';
+import bodyAtlasUrl from '../assets/body-atlas.webp';
 import {
   STATUS_SORT_WEIGHT,
   SYSTEM_LABELS,
@@ -20,19 +21,21 @@ interface AnatomicalSpot {
   x: number;
   y: number;
   labelSide: 'left' | 'right';
+  labelY: number;
 }
 
+// 基于 420×460 画布（居中 344×460 人体水彩图）标定的解剖热点与左右对齐标注位置（纵向间距 >=52 单位以保障 >=44px 触摸热区）
 const BODY_HOTSPOTS: readonly AnatomicalSpot[] = [
-  { systemId: 'neurological', x: 130, y: 34, labelSide: 'right' },
-  { systemId: 'sensory_oral', x: 130, y: 60, labelSide: 'left' },
-  { systemId: 'endocrine_metabolic', x: 130, y: 92, labelSide: 'right' },
-  { systemId: 'musculoskeletal', x: 96, y: 112, labelSide: 'left' },
-  { systemId: 'respiratory', x: 112, y: 146, labelSide: 'left' },
-  { systemId: 'cardiovascular', x: 148, y: 152, labelSide: 'right' },
-  { systemId: 'hepatobiliary', x: 108, y: 188, labelSide: 'left' },
-  { systemId: 'digestive', x: 138, y: 204, labelSide: 'right' },
-  { systemId: 'renal_urinary', x: 112, y: 234, labelSide: 'left' },
-  { systemId: 'reproductive', x: 130, y: 264, labelSide: 'right' }
+  { systemId: 'neurological', x: 210, y: 46, labelSide: 'right', labelY: 44 },
+  { systemId: 'sensory_oral', x: 198, y: 68, labelSide: 'left', labelY: 64 },
+  { systemId: 'endocrine_metabolic', x: 210, y: 100, labelSide: 'right', labelY: 98 },
+  { systemId: 'musculoskeletal', x: 158, y: 114, labelSide: 'left', labelY: 118 },
+  { systemId: 'respiratory', x: 186, y: 148, labelSide: 'left', labelY: 170 },
+  { systemId: 'cardiovascular', x: 216, y: 146, labelSide: 'right', labelY: 152 },
+  { systemId: 'hepatobiliary', x: 188, y: 186, labelSide: 'left', labelY: 222 },
+  { systemId: 'digestive', x: 224, y: 192, labelSide: 'right', labelY: 206 },
+  { systemId: 'renal_urinary', x: 188, y: 214, labelSide: 'left', labelY: 274 },
+  { systemId: 'reproductive', x: 210, y: 248, labelSide: 'right', labelY: 260 }
 ];
 
 const SIDE_SYSTEM_IDS = ['hematology_immune', 'dermatological', 'other'] as const;
@@ -43,7 +46,42 @@ function shortenChip(fact: string): string {
   return `${withoutRef.slice(0, 27)}…`;
 }
 
+function statusPalette(status: string): { main: string; glowIdSuffix: string; pillBg: string; pillStroke: string } {
+  if (status === 'urgent') {
+    return {
+      main: '#C75C3A',
+      glowIdSuffix: 'urgent',
+      pillBg: '#FBEAE4',
+      pillStroke: '#C75C3A'
+    };
+  }
+  if (status === 'attention') {
+    return {
+      main: '#D4910A',
+      glowIdSuffix: 'attention',
+      pillBg: '#FDF4E3',
+      pillStroke: '#D4910A'
+    };
+  }
+  if (status === 'no_data') {
+    return {
+      main: '#9C9690',
+      glowIdSuffix: 'neutral',
+      pillBg: '#F5F3F0',
+      pillStroke: '#CFC9C0'
+    };
+  }
+  return {
+    main: '#3B9B6F',
+    glowIdSuffix: 'normal',
+    pillBg: '#E8F5EE',
+    pillStroke: '#3B9B6F'
+  };
+}
+
 export function BodyHealthMap({ systems, onSelectSystem }: BodyHealthMapProps) {
+  const rawUid = useId();
+  const uid = rawUid.replace(/[^a-zA-Z0-9_-]/g, '');
   const sysById = new Map(systems.map((s) => [s.systemId, s]));
   const sortedSystems = [...systems].sort(
     (a, b) => (STATUS_SORT_WEIGHT[a.status] ?? 9) - (STATUS_SORT_WEIGHT[b.status] ?? 9)
@@ -63,106 +101,183 @@ export function BodyHealthMap({ systems, onSelectSystem }: BodyHealthMapProps) {
     .filter((s): s is V4AssessmentSystemView => Boolean(s));
 
   return (
-    <div className="v4-body-map" aria-label="交互式人体器官健康图谱">
+    <div className="v4-body-map-wrap" aria-label="交互式人体器官健康图谱">
+      <div className="v4-body-map">
       <div className="v4-body-map__stage">
-        <svg
-          className="v4-body-map__svg"
-          viewBox="0 0 260 360"
-          role="img"
-          aria-label="人体器官状态示意图"
-        >
-          {/* 柔和有机风格人体正面轮廓（非临床解剖，暖灰底色） */}
-          <path
-            d="M130 16 C146 16 156 28 156 46 C156 62 147 76 139 81 L142 94 C162 98 184 106 191 124 L204 202 C206 214 198 220 190 218 C184 217 180 210 178 198 L169 144 L165 218 L173 332 C174 344 166 350 156 350 C147 350 142 342 141 330 L134 252 L126 252 L119 330 C118 342 113 350 104 350 C94 350 86 344 87 332 L95 218 L91 144 L82 198 C80 210 76 217 70 218 C62 220 54 214 56 202 L69 124 C76 106 98 98 118 94 L121 81 C113 76 104 62 104 46 C104 28 114 16 130 16 Z"
-            fill="#F3F0EA"
-            stroke="#D6D0C7"
-            strokeWidth="2"
-            strokeLinejoin="round"
+        <div className="v4-body-map__canvas">
+          <img
+            src={bodyAtlasUrl}
+            alt="人体器官分布温润水彩示意图"
+            className="v4-body-map__img"
+            draggable={false}
           />
-          {/* 轻柔中线参考，助长辈快速定位胸部与腹部区域 */}
-          <path
-            d="M130 98 L130 250 M96 168 Q130 175 164 168"
-            fill="none"
-            stroke="#E3DDD4"
-            strokeWidth="1.2"
-            strokeDasharray="3 4"
-          />
+          <svg
+            className="v4-body-map__overlay"
+            viewBox="0 0 420 460"
+            role="group"
+            aria-label="器官系统交互标注"
+          >
+            <defs>
+              <radialGradient id={`v4-glow-normal-${uid}`} cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stopColor="#3B9B6F" stopOpacity="0.4" />
+                <stop offset="100%" stopColor="#3B9B6F" stopOpacity="0" />
+              </radialGradient>
+              <radialGradient id={`v4-glow-attention-${uid}`} cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stopColor="#D4910A" stopOpacity="0.46" />
+                <stop offset="100%" stopColor="#D4910A" stopOpacity="0" />
+              </radialGradient>
+              <radialGradient id={`v4-glow-urgent-${uid}`} cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stopColor="#C75C3A" stopOpacity="0.48" />
+                <stop offset="100%" stopColor="#C75C3A" stopOpacity="0" />
+              </radialGradient>
+              <radialGradient id={`v4-glow-neutral-${uid}`} cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stopColor="#9C9690" stopOpacity="0.34" />
+                <stop offset="100%" stopColor="#9C9690" stopOpacity="0" />
+              </radialGradient>
+            </defs>
 
+            {visibleHotspots.map((spot) => {
+              const sys = sysById.get(spot.systemId)!;
+              const isSelected = sys.systemId === activeSystem.systemId;
+              const isAttention = sys.status === 'attention';
+              const isUrgent = sys.status === 'urgent';
+              const palette = statusPalette(sys.status);
+              const glowId = `v4-glow-${palette.glowIdSuffix}-${uid}`;
+              const statusText = systemStatusLabel(sys.status);
+
+              const isLeft = spot.labelSide === 'left';
+              const pillWidth = 108;
+              const pillHeight = 30;
+              const pillX = isLeft ? 2 : 310;
+              const pillY = spot.labelY - pillHeight / 2;
+              const pillEdgeX = isLeft ? pillX + pillWidth : pillX;
+              const elbowX = isLeft ? 124 : 296;
+              const leaderPath = `M${spot.x},${spot.y} L${elbowX},${spot.labelY} L${pillEdgeX},${spot.labelY}`;
+              const labelTextX = isLeft ? pillX + pillWidth - 21 : pillX + 21;
+              const dotX = isLeft ? pillX + pillWidth - 11 : pillX + 11;
+
+              return (
+                <g
+                  key={spot.systemId}
+                  className={`v4-hotspot ${isSelected ? 'is-selected' : 'is-dimmed'}`}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`${SYSTEM_LABELS[sys.systemId] ?? sys.systemId}，${statusText}，点击查看详情`}
+                  onMouseEnter={() => setFocusedSystemId(sys.systemId)}
+                  onFocus={() => setFocusedSystemId(sys.systemId)}
+                  onClick={() => onSelectSystem(sys.systemId)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onSelectSystem(sys.systemId);
+                    }
+                  }}
+                >
+                  <title>{`${SYSTEM_LABELS[sys.systemId] ?? sys.systemId} · ${statusText}`}</title>
+                  {/* 肘形引导折线 */}
+                  <path
+                    d={leaderPath}
+                    fill="none"
+                    stroke={isSelected ? palette.main : '#C9C2B8'}
+                    strokeWidth={isSelected ? 1.8 : 1.1}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+
+                  {/* 选中或需关注时的器官径向柔光晕与呼吸环（不拦截相邻点击） */}
+                  {(isSelected || isAttention || isUrgent) && (
+                    <circle
+                      cx={spot.x}
+                      cy={spot.y}
+                      r={isSelected ? 22 : 15}
+                      fill={`url(#${glowId})`}
+                      pointerEvents="none"
+                      className={`v4-hotspot-halo ${isAttention || isUrgent ? 'v4-hotspot-pulse' : ''}`}
+                    />
+                  )}
+                  {isSelected && (
+                    <circle
+                      cx={spot.x}
+                      cy={spot.y}
+                      r="10.5"
+                      fill="none"
+                      stroke={palette.main}
+                      strokeWidth="1.8"
+                      pointerEvents="none"
+                      className="v4-hotspot-halo"
+                    />
+                  )}
+
+                  {/* 解剖落点圆点 */}
+                  <circle
+                    cx={spot.x}
+                    cy={spot.y}
+                    r={isSelected ? 6.5 : 5}
+                    fill={palette.main}
+                    stroke="#FFFFFF"
+                    strokeWidth="2"
+                  />
+
+                  {/* >=44px 等效触摸扩大热区 */}
+                  <rect
+                    x={pillX - 2}
+                    y={spot.labelY - 24}
+                    width={pillWidth + 4}
+                    height="48"
+                    rx="16"
+                    fill="transparent"
+                  />
+
+                  {/* 外侧对齐文字胶囊 */}
+                  <rect
+                    x={pillX}
+                    y={pillY}
+                    width={pillWidth}
+                    height={pillHeight}
+                    rx="15"
+                    fill={isSelected ? palette.pillBg : 'rgba(255, 255, 255, 0.94)'}
+                    stroke={isSelected ? palette.pillStroke : '#DDD7CE'}
+                    strokeWidth={isSelected ? 1.6 : 1}
+                    className="v4-hotspot-pill"
+                  />
+                  <circle cx={dotX} cy={spot.labelY} r="4" fill={palette.main} />
+                  <text
+                    x={labelTextX}
+                    y={spot.labelY + 4.5}
+                    textAnchor={isLeft ? 'end' : 'start'}
+                    fontSize="13"
+                    fontWeight={isSelected ? 700 : 600}
+                    fill={isSelected ? '#2C2824' : '#48423D'}
+                  >
+                    {SYSTEM_SHORT_LABELS[sys.systemId] ?? sys.systemId}
+                  </text>
+                </g>
+              );
+            })}
+          </svg>
+        </div>
+
+        {/* 图谱窄屏退化时接管的 >=44px 可换行按钮组（桌面宽图模式下隐藏） */}
+        <div className="v4-body-map__compact-pills" aria-label="人体器官系统快捷列表">
           {visibleHotspots.map((spot) => {
             const sys = sysById.get(spot.systemId)!;
             const isSelected = sys.systemId === activeSystem.systemId;
-            const isAttention = sys.status === 'attention';
-            const isUrgent = sys.status === 'urgent';
-            const fill = isUrgent ? '#C75C3A' : isAttention ? '#D4910A' : '#3B9B6F';
-            const ring = isUrgent ? 'rgba(199, 92, 58, 0.22)' : isAttention ? 'rgba(212, 145, 10, 0.24)' : 'rgba(59, 155, 111, 0.2)';
-            const labelX = spot.labelSide === 'left' ? spot.x - 18 : spot.x + 18;
-            const anchor = spot.labelSide === 'left' ? 'end' : 'start';
             return (
-              <g
+              <button
                 key={spot.systemId}
-                className="v4-hotspot"
-                role="button"
-                tabIndex={0}
-                aria-label={`${SYSTEM_LABELS[sys.systemId] ?? sys.systemId}，${systemStatusLabel(sys.status)}`}
+                type="button"
+                className={`v4-side-organ-btn ${isSelected ? 'is-active' : ''}`}
                 onMouseEnter={() => setFocusedSystemId(sys.systemId)}
                 onFocus={() => setFocusedSystemId(sys.systemId)}
                 onClick={() => onSelectSystem(sys.systemId)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    onSelectSystem(sys.systemId);
-                  }
-                }}
               >
-                <line
-                  x1={spot.x}
-                  y1={spot.y}
-                  x2={labelX}
-                  y2={spot.y}
-                  stroke={isSelected ? fill : '#CFC9C0'}
-                  strokeWidth={isSelected ? 1.8 : 1.1}
-                />
-                {(isAttention || isUrgent) && (
-                  <circle
-                    cx={spot.x}
-                    cy={spot.y}
-                    r={isSelected ? 15 : 12}
-                    fill={ring}
-                    className="v4-hotspot-pulse"
-                  />
-                )}
-                {isSelected && (
-                  <circle
-                    cx={spot.x}
-                    cy={spot.y}
-                    r="11.5"
-                    fill="none"
-                    stroke={fill}
-                    strokeWidth="2"
-                  />
-                )}
-                <circle
-                  cx={spot.x}
-                  cy={spot.y}
-                  r={isSelected ? 7.5 : 6.5}
-                  fill={fill}
-                  stroke="#FFFFFF"
-                  strokeWidth="2"
-                />
-                <text
-                  x={spot.labelSide === 'left' ? labelX - 3 : labelX + 3}
-                  y={spot.y + 4}
-                  textAnchor={anchor}
-                  fontSize="11.5"
-                  fontWeight={isSelected ? 700 : 600}
-                  fill={isSelected ? '#2C2824' : '#5C5650'}
-                >
-                  {SYSTEM_SHORT_LABELS[sys.systemId] ?? sys.systemId}
-                </text>
-              </g>
+                <span className={`v4-dot v4-dot--${sys.status}`} aria-hidden="true" />
+                <span>{SYSTEM_SHORT_LABELS[sys.systemId] ?? sys.systemId}</span>
+                <small style={{ color: 'var(--warm-600)' }}>{systemStatusLabel(sys.status)}</small>
+              </button>
             );
           })}
-        </svg>
+        </div>
 
         {visibleSideSystems.length > 0 && (
           <div className="v4-body-map__side-pills" aria-label="全身循环与皮肤系统">
@@ -174,10 +289,12 @@ export function BodyHealthMap({ systems, onSelectSystem }: BodyHealthMapProps) {
                   type="button"
                   className={`v4-side-organ-btn ${isSelected ? 'is-active' : ''}`}
                   onMouseEnter={() => setFocusedSystemId(sys.systemId)}
+                  onFocus={() => setFocusedSystemId(sys.systemId)}
                   onClick={() => onSelectSystem(sys.systemId)}
                 >
                   <SystemIcon systemId={sys.systemId} size={15} />
                   <span>{SYSTEM_SHORT_LABELS[sys.systemId] ?? sys.systemId}</span>
+                  <small style={{ color: 'var(--warm-600)' }}>{systemStatusLabel(sys.status)}</small>
                   <span className={`v4-dot v4-dot--${sys.status}`} aria-hidden="true" />
                 </button>
               );
@@ -187,7 +304,7 @@ export function BodyHealthMap({ systems, onSelectSystem }: BodyHealthMapProps) {
       </div>
 
       <div className="v4-body-map__preview" aria-live="polite">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <span className={`v4-organ-badge v4-organ-badge--${activeSystem.status}`}>
               <SystemIcon systemId={activeSystem.systemId} size={20} />
@@ -219,9 +336,9 @@ export function BodyHealthMap({ systems, onSelectSystem }: BodyHealthMapProps) {
           </div>
         )}
 
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginTop: 'auto', paddingTop: 4 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginTop: 'auto', paddingTop: 4 }}>
           <span style={{ fontSize: 13, color: 'var(--warm-600)' }}>
-            悬停图中圆点切换预览，点击查看图表
+            悬停胶囊或圆点切换预览
           </span>
           <button
             type="button"
@@ -232,6 +349,7 @@ export function BodyHealthMap({ systems, onSelectSystem }: BodyHealthMapProps) {
             查看图表与依据 <ChevronRight size={17} />
           </button>
         </div>
+      </div>
       </div>
     </div>
   );

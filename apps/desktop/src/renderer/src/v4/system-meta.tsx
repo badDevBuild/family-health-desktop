@@ -16,6 +16,7 @@ import {
   type LucideIcon
 } from 'lucide-react';
 import type {
+  V4AssessmentSystemView,
   V4ClinicalFindingView,
   V4DocType,
   V4MemberDocumentSummaryView
@@ -140,6 +141,59 @@ export function SystemIcon({
     case 'dermatological': return <Sparkles size={size} style={style} />;
     default: return <Stethoscope size={size} style={style} />;
   }
+}
+
+export function normalizeRendererSystemId(raw: string | null | undefined): string {
+  const cleaned = typeof raw === 'string' ? raw.trim().toLowerCase().replace(/[\s-]+/g, '_') : '';
+  return cleaned && Object.prototype.hasOwnProperty.call(SYSTEM_LABELS, cleaned) ? cleaned : 'other';
+}
+
+export function mergeAssessmentSystems(
+  systems: readonly V4AssessmentSystemView[]
+): V4AssessmentSystemView[] {
+  const merged = new Map<string, V4AssessmentSystemView>();
+  for (const sys of systems) {
+    const sid = normalizeRendererSystemId(sys.systemId);
+    const existing = merged.get(sid);
+    if (!existing) {
+      merged.set(sid, {
+        ...sys,
+        systemId: sid,
+        keyFacts: [...sys.keyFacts],
+        sourceRefs: [...sys.sourceRefs]
+      });
+      continue;
+    }
+
+    const incomingWeight = STATUS_SORT_WEIGHT[sys.status] ?? 9;
+    const existingWeight = STATUS_SORT_WEIGHT[existing.status] ?? 9;
+    const preferIncoming = incomingWeight < existingWeight;
+    const primary = preferIncoming ? sys : existing;
+    const secondary = preferIncoming ? existing : sys;
+
+    const mergedFacts = [...new Set([...primary.keyFacts, ...secondary.keyFacts])];
+    const mergedRefs = [...new Set([...primary.sourceRefs, ...secondary.sourceRefs])];
+    const extraHeadline = secondary.headline && secondary.headline !== primary.headline
+      ? `${secondary.headline}。`
+      : '';
+    const mergedSummary = [primary.summary, extraHeadline, secondary.summary]
+      .filter((part, idx, arr) => Boolean(part && part.trim()) && arr.indexOf(part) === idx)
+      .join(' ');
+    const mergedAdvice = [primary.advice, secondary.advice]
+      .filter((part, idx, arr): part is string => Boolean(part && part.trim()) && arr.indexOf(part) === idx)
+      .join('；') || null;
+
+    merged.set(sid, {
+      systemId: sid,
+      status: primary.status,
+      headline: primary.headline,
+      summary: mergedSummary,
+      keyFacts: mergedFacts,
+      advice: mergedAdvice,
+      sourceRefs: mergedRefs
+    });
+  }
+  return [...merged.values()];
 }
 
 export function systemStatusLabel(status: string): string {

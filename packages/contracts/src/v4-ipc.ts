@@ -234,6 +234,7 @@ export interface V4LabTrendPointView {
   refText: string | null;
   abnormalFlag: V4AbnormalFlag;
   sourceDocIds: string[];
+  sourceLabIds?: string[];
   needsAttention: boolean;
 }
 

@@ -35,6 +35,7 @@ export interface LabTrendPoint {
   refText: string | null;
   abnormalFlag: AbnormalFlag;
   sourceDocIds: string[];
+  sourceLabIds?: string[];
   needsAttention: boolean;
 }
 
@@ -387,20 +388,25 @@ export function buildNormalizedLabTrends(labs: readonly NormalizedLabResult[]): 
     dated.sort((a, b) => (a.examDate ?? '').localeCompare(b.examDate ?? ''));
     const points: LabTrendPoint[] = [];
 
-    const toPoint = (item: NormalizedLabResult, dateLabel: string): LabTrendPoint => ({
-      date: dateLabel,
-      valueText: item.convertedFromUnit
-        ? formatConvertedValueText(item.normalizedValue, item.comparator, item.valueText)
-        : item.valueText,
-      numericValue: item.normalizedValue,
-      unit: item.normalizedUnit ?? item.unit,
-      refLow: item.normalizedRefLow,
-      refHigh: item.normalizedRefHigh,
-      refText: item.normalizedRefText,
-      abnormalFlag: item.abnormalFlag,
-      sourceDocIds: [item.documentId],
-      needsAttention: item.needsAttention
-    });
+    const toPoint = (item: NormalizedLabResult, dateLabel: string): LabTrendPoint => {
+      const maybeId = (item as { id?: unknown }).id;
+      const sourceLabIds = typeof maybeId === 'string' && maybeId ? [maybeId] : undefined;
+      return {
+        date: dateLabel,
+        valueText: item.convertedFromUnit
+          ? formatConvertedValueText(item.normalizedValue, item.comparator, item.valueText)
+          : item.valueText,
+        numericValue: item.normalizedValue,
+        unit: item.normalizedUnit ?? item.unit,
+        refLow: item.normalizedRefLow,
+        refHigh: item.normalizedRefHigh,
+        refText: item.normalizedRefText,
+        abnormalFlag: item.abnormalFlag,
+        sourceDocIds: [item.documentId],
+        ...(sourceLabIds ? { sourceLabIds } : {}),
+        needsAttention: item.needsAttention
+      };
+    };
 
     for (const item of dated) {
       const date = item.examDate!;
@@ -414,6 +420,12 @@ export function buildNormalizedLabTrends(labs: readonly NormalizedLabResult[]): 
 
       if (existingSameDay) {
         existingSameDay.sourceDocIds.push(item.documentId);
+        const maybeId = (item as { id?: unknown }).id;
+        if (typeof maybeId === 'string' && maybeId) {
+          existingSameDay.sourceLabIds = existingSameDay.sourceLabIds
+            ? [...existingSameDay.sourceLabIds, maybeId]
+            : [maybeId];
+        }
         // 仅当新记录更清晰且非待核时同步升级清晰度/异常标志/参考区间
         if (existingSameDay.abnormalFlag === 'unknown' && item.abnormalFlag !== 'unknown') {
           existingSameDay.abnormalFlag = item.abnormalFlag;

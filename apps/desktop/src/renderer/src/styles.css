@@ -2,7 +2,7 @@
 
 :root {
   color-scheme: light;
-  font-family: "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif;
+  font-family: -apple-system, "SF Pro Text", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif;
   color: #2c2824;
   background: #fafaf8;
   font-synthesis: none;
@@ -28,7 +28,7 @@
 
 * { box-sizing: border-box; }
 html, body, #root { width: 100%; height: 100%; margin: 0; overflow: clip; }
-body { min-width: 0; min-height: 0; font-size: 16px; line-height: 1.6; background: #fafaf8; color: #2c2824; }
+body { min-width: 0; min-height: 0; font-size: 16px; line-height: 1.65; font-feature-settings: "tnum" 1; text-wrap: pretty; background: #fafaf8; color: #2c2824; }
 button, input, select { font: inherit; }
 button { color: inherit; }
 button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible, a:focus-visible { outline: 3px solid var(--primary-dark); outline-offset: 3px; }
@@ -60,7 +60,8 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .topbar__actions { display: flex; align-items: center; gap: 8px; }
 .icon-button { width: 44px; height: 44px; position: relative; display: grid; place-items: center; padding: 0; border: 0; border-radius: 12px; color: var(--warm-600); background: transparent; cursor: pointer; }
 .icon-button:hover { color: var(--warm-900); background: var(--warm-100); }
-.ai-state { min-height: 44px; display: flex; align-items: center; gap: 8px; padding: 0 12px; border: 1px solid var(--warm-600); border-radius: 12px; color: var(--warm-600); background: #fff; cursor: pointer; }
+.ai-state { min-height: 44px; display: flex; align-items: center; gap: 8px; padding: 0 12px; border: 1px solid #d5d0c7; border-radius: 12px; color: var(--warm-700); background: #fff; cursor: pointer; transition: 150ms ease-out; }
+.ai-state:hover { border-color: #bdb6ab; background: var(--warm-50); }
 .ai-state__dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warning); box-shadow: 0 0 0 4px var(--warning-bg); }
 .ai-state.is-connected .ai-state__dot { background: var(--primary); box-shadow: 0 0 0 4px var(--primary-light); }
 .ai-state.is-connecting .ai-state__dot { animation: pulse 1.6s ease-in-out infinite; }
@@ -75,8 +76,8 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .primary-button, .secondary-button { min-height: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 0 16px; border-radius: 12px; font-weight: 650; cursor: pointer; }
 .primary-button { border: 1px solid var(--primary-dark); color: #fff; background: var(--primary-dark); box-shadow: var(--shadow); }
 .primary-button:disabled { opacity: .6; cursor: not-allowed; }
-.secondary-button { border: 1px solid var(--warm-600); color: var(--warm-900); background: #fff; }
-.secondary-button:hover { border-color: #d2cec8; background: var(--warm-100); }
+.secondary-button { border: 1px solid #d5d0c7; color: var(--warm-900); background: #fff; transition: 150ms ease-out; }
+.secondary-button:hover { border-color: #bdb6ab; background: var(--warm-50); }
 .secondary-button:disabled { opacity: .55; cursor: not-allowed; }
 .button-row { display: flex; flex-wrap: wrap; gap: 8px; }
 .danger-text { color: #9f3f32; }

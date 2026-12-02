@@ -248,7 +248,7 @@ export class FactsRepositoryV4 {
     const labs = this.listLabResults(memberId).map((lab) => {
       if (lab.canonicalCode) return lab;
       const renorm = softNormalizeLabResult(lab.documentId, lab);
-      return renorm.canonicalCode ? renorm : lab;
+      return renorm.canonicalCode ? { ...lab, ...renorm, id: lab.id } : lab;
     });
     return buildNormalizedLabTrends(labs);
   }

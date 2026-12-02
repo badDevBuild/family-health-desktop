@@ -376,7 +376,7 @@ export class V4AppService {
     for (const f of clinicalFindings) {
       const cur = findingStatsByDoc.get(f.documentId) ?? { total: 0, attention: 0 };
       cur.total += 1;
-      if (f.severityHint === 'attention' || f.severityHint === 'urgent' || f.needsAttention) {
+      if (f.severityHint === 'attention' || f.severityHint === 'urgent') {
         cur.attention += 1;
       }
       findingStatsByDoc.set(f.documentId, cur);

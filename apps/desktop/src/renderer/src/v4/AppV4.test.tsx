@@ -127,6 +127,32 @@ function installMockV4Bridge() {
         needsAttention: true,
         attentionReason: '末位反光建议核对',
         userEdited: false
+      },
+      {
+        id: 'lab-prev',
+        documentId: 'doc-1',
+        memberId: 'm1',
+        rawName: '低密度脂蛋白胆固醇',
+        canonicalCode: 'loinc-like-ldl-c',
+        displayName: '低密度脂蛋白胆固醇',
+        systemId: 'cardiovascular',
+        valueText: '3.6',
+        numericValue: 3.6,
+        unit: 'mmol/L',
+        normalizedValue: 3.6,
+        normalizedUnit: 'mmol/L',
+        convertedFromUnit: null,
+        refLow: 0,
+        refHigh: 3.4,
+        refText: '< 3.4',
+        abnormalFlag: 'high',
+        examDate: '2025-03-18',
+        specimen: '血清',
+        pageNumber: 2,
+        regionHint: '第2页历史血脂栏',
+        needsAttention: false,
+        attentionReason: null,
+        userEdited: false
       }
     ],
     labTrends: [
@@ -141,8 +167,8 @@ function installMockV4Bridge() {
         refText: '< 3.4',
         hasAbnormal: true,
         points: [
-          { date: '2025-03-18', valueText: '3.6', numericValue: 3.6, unit: 'mmol/L', refLow: 0, refHigh: 3.4, refText: '< 3.4', abnormalFlag: 'high', sourceDocIds: ['doc-1'], needsAttention: false },
-          { date: '2026-03-18', valueText: '4.1', numericValue: 4.1, unit: 'mmol/L', refLow: 0, refHigh: 3.4, refText: '< 3.4', abnormalFlag: 'high', sourceDocIds: ['doc-1'], needsAttention: true }
+          { date: '2025-03-18', valueText: '3.6', numericValue: 3.6, unit: 'mmol/L', refLow: 0, refHigh: 3.4, refText: '< 3.4', abnormalFlag: 'high', sourceDocIds: ['doc-1'], sourceLabIds: ['lab-prev'], needsAttention: false },
+          { date: '2026-03-18', valueText: '4.1', numericValue: 4.1, unit: 'mmol/L', refLow: 0, refHigh: 3.4, refText: '< 3.4', abnormalFlag: 'high', sourceDocIds: ['doc-1'], sourceLabIds: ['lab-1'], needsAttention: true }
         ]
       }
     ],
@@ -311,8 +337,25 @@ describe('AppV4 温暖卡片壳层、临床叙事、原图对照微调与知情�
     expect(screen.getByText(/不替代医生面诊/)).toBeTruthy();
     expect(screen.getByText('甲状腺彩超')).toBeTruthy();
 
-    // 切到化验指标并打开原图对照抽屉保存微调
+    // 切到化验指标并验证同指标双图表渐变 ID 唯一与引用匹配，随后打开原图对照抽屉保存微调
     fireEvent.click(screen.getByRole('button', { name: /检验指标与趋势/ }));
+    const gradientsBeforeLeave = Array.from(document.querySelectorAll('linearGradient'));
+    expect(gradientsBeforeLeave.length).toBeGreaterThanOrEqual(2);
+    const gradientIds = gradientsBeforeLeave.map((el) => el.getAttribute('id'));
+    expect(new Set(gradientIds).size).toBe(gradientIds.length);
+    for (const grad of gradientsBeforeLeave) {
+      const svg = grad.closest('svg');
+      const gid = grad.getAttribute('id');
+      expect(gid).toBeTruthy();
+      expect(svg?.querySelector(`path[fill="url(#${gid})"]`)).toBeTruthy();
+    }
+    // 验证同份报告按历史点（25-03）精确打开第 2 页原件并可通过 Escape 关闭归还焦点
+    fireEvent.click(screen.getAllByRole('button', { name: '选择更早一次记录' })[0]!);
+    fireEvent.click(await screen.findByRole('button', { name: '查看 25-03 原图' }));
+    expect(await screen.findByText(/第2页历史血脂栏/)).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '原图对照与微调' })).toBeNull());
+
     fireEvent.click(await screen.findByRole('button', { name: /核对原图/ }));
     const valInput = await screen.findByLabelText('检查结果');
     fireEvent.change(valInput, { target: { value: '4.12' } });
@@ -326,13 +369,16 @@ describe('AppV4 温暖卡片壳层、临床叙事、原图对照微调与知情�
     fireEvent.click(screen.getByRole('button', { name: /知情并开始整理/ }));
     await waitFor(() => expect(processAll).toHaveBeenLastCalledWith({ consentAcceptedRecipient: 'Google Gemini API' }));
 
-    // 切回“健康总览”，验证人体交互图谱、趋势标尺图与身体系统钻取、检查时间轴及日常生活指南四标签
+    // 切回“健康总览”，验证精细人体插画图谱、趋势标尺图与身体系统钻取、检查时间轴及日常生活指南四标签
     fireEvent.click(screen.getByRole('button', { name: /健康总览/ }));
     expect(await screen.findByLabelText('交互式人体器官健康图谱')).toBeTruthy();
+    expect(screen.getByAltText('人体器官分布温润水彩示意图')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /心血管.*点击查看详情/ })).toBeTruthy();
     expect(screen.getByText('关键指标走势一眼看')).toBeTruthy();
     const digestiveCardBtn = await screen.findByRole('button', { name: /慢性浅表性胃炎伴糜烂/ });
     fireEvent.click(digestiveCardBtn);
-    expect(await screen.findByText('2026-07-02 胃镜提示慢性浅表性胃炎伴糜烂')).toBeTruthy();
+    expect(await screen.findByText('胃镜提示慢性浅表性胃炎伴糜烂')).toBeTruthy();
+    expect(screen.getByText('2026-07-02')).toBeTruthy();
     expect(screen.getByText(/携带胃镜及病理结果至消化内科确认后续复查周期/)).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: /检查时间轴/ }));
