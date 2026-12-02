@@ -107,7 +107,8 @@ export function createSchedulerStoreAdapter(store: V4HealthStore): V4SchedulerSt
         expectedMember: {
           id: expected.id,
           displayName: expected.displayName,
-          aliases: expected.aliases
+          aliases: expected.aliases,
+          birthYear: expected.birthYear
         },
         allMembers: allMembers.map((m) => ({
           id: m.id,

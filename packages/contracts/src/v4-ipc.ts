@@ -296,12 +296,31 @@ export interface V4ActionItemView {
   userScheduleText: string | null;
 }
 
+export type V4LifestyleDomain = 'diet' | 'exercise' | 'sleep' | 'daily_habits' | 'supplements';
+
+export interface V4LifestyleGuideItemView {
+  id: string;
+  domain: V4LifestyleDomain;
+  title: string;
+  recommendation: string;
+  why?: string | null;
+  caution?: string | null;
+  sourceRefs: string[];
+}
+
+export interface V4LifestyleGuideView {
+  summary?: string | null;
+  topPriorities: string[];
+  items: V4LifestyleGuideItemView[];
+}
+
 export interface V4AssessmentSystemView {
   systemId: string;
   status: 'normal' | 'attention' | 'urgent' | 'no_data';
   headline: string;
   summary: string;
   keyFacts: string[];
+  advice?: string | null;
   sourceRefs: string[];
 }
 
@@ -330,6 +349,24 @@ export interface V4PublishedAssessmentView {
   };
   systems: V4AssessmentSystemView[];
   crossSystemInsights: V4CrossSystemInsightView[];
+  lifestyleGuide?: V4LifestyleGuideView | null;
+  sourceRefMap?: Record<string, string>;
+}
+
+export interface V4MemberDocumentSummaryView {
+  id: string;
+  displayName: string;
+  docType: V4DocType;
+  title: string | null;
+  organization: string | null;
+  department: string | null;
+  examDate: string | null;
+  pageCount: number;
+  status: V4DocumentStatus;
+  labCount: number;
+  abnormalLabCount: number;
+  findingCount: number;
+  attentionFindingCount: number;
 }
 
 export interface V4AttentionItemView {
@@ -351,6 +388,7 @@ export interface V4MemberOverview {
   publishedAssessment: V4PublishedAssessmentView | null;
   assessmentJobStatus: V4JobStatus | null;
   assessmentJobError: string | null;
+  documents?: V4MemberDocumentSummaryView[];
   labResults: V4LabResultView[];
   labTrends: V4LabTrendSeriesView[];
   clinicalFindings: V4ClinicalFindingView[];

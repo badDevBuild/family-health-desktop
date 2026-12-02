@@ -175,12 +175,19 @@ export function applySafetyGuard(
     }
     const refRes = filterValidRefs(sys.sourceRefs, pageCountMap, validNoteRefs);
     strippedInvalidRefs += refRes.strippedCount;
+    let safeAdvice: string | null | undefined = undefined;
+    if (sys.advice) {
+      const advRes = sanitizeProseParagraph(sys.advice, removedReasons);
+      removedCount += advRes.removed;
+      safeAdvice = advRes.text || null;
+    }
     return {
       ...sys,
       // 严禁回退 sys.headline（整句违规被删除时必须给安全固定文案）
       headline: sysHead.text || '本系统健康关注点',
       summary: sysSum.text || '本系统相关记录已纳入整理，建议结合线下随访观察。',
       keyFacts: safeFacts,
+      ...(safeAdvice !== undefined ? { advice: safeAdvice } : {}),
       sourceRefs: refRes.kept
     };
   });
@@ -228,6 +235,58 @@ export function applySafetyGuard(
     });
   }
 
+  let safeLifestyleGuide = draft.lifestyleGuide ?? null;
+  if (safeLifestyleGuide) {
+    let guideSummary: string | null = null;
+    if (safeLifestyleGuide.summary) {
+      const sumRes = sanitizeProseParagraph(safeLifestyleGuide.summary, removedReasons);
+      removedCount += sumRes.removed;
+      guideSummary = sumRes.text || null;
+    }
+
+    const safePriorities: string[] = [];
+    for (const p of safeLifestyleGuide.topPriorities) {
+      const cleaned = cleanInternalArtifacts(p);
+      if (!cleaned) continue;
+      const violation = detectClinicalRedlineViolation(cleaned);
+      if (violation) {
+        removedCount += 1;
+        removedReasons.push(violation);
+      } else {
+        safePriorities.push(cleaned);
+      }
+    }
+
+    const safeGuideItems = [];
+    for (const item of safeLifestyleGuide.items) {
+      const combined = `${item.title} ${item.recommendation} ${item.why ?? ''} ${item.caution ?? ''}`;
+      const violation = detectClinicalRedlineViolation(combined);
+      if (violation) {
+        removedCount += 1;
+        removedReasons.push(violation);
+        continue;
+      }
+      const refRes = filterValidRefs(item.sourceRefs, pageCountMap, validNoteRefs);
+      strippedInvalidRefs += refRes.strippedCount;
+      const cleanedWhy = item.why ? cleanInternalArtifacts(item.why) : null;
+      const cleanedCaution = item.caution ? cleanInternalArtifacts(item.caution) : null;
+      safeGuideItems.push({
+        ...item,
+        title: cleanInternalArtifacts(item.title),
+        recommendation: cleanInternalArtifacts(item.recommendation),
+        ...(cleanedWhy ? { why: cleanedWhy } : {}),
+        ...(cleanedCaution ? { caution: cleanedCaution } : {}),
+        sourceRefs: refRes.kept
+      });
+    }
+
+    safeLifestyleGuide = {
+      ...(guideSummary ? { summary: guideSummary } : {}),
+      topPriorities: safePriorities,
+      items: safeGuideItems
+    };
+  }
+
   return {
     draft: {
       overview: {
@@ -237,7 +296,8 @@ export function applySafetyGuard(
       },
       systems,
       crossSystemInsights,
-      actions
+      actions,
+      lifestyleGuide: safeLifestyleGuide
     },
     removedCount,
     removedReasons: [...new Set(removedReasons)],

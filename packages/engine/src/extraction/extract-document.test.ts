@@ -1,3 +1,7 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createCanvas } from '@napi-rs/canvas';
 import { describe, expect, it } from 'vitest';
 import { type ChunkExtractionOutput } from '../contracts.js';
 import { ModelError, type ModelClient, type StructuredRequest } from '../ai/model-client.js';
@@ -211,5 +215,210 @@ describe('extractDocument 多页身份冲突、页码对齐、去重与子区间
       })
     ).rejects.toMatchObject({ code: 'auth_failed', callsMade: 2 });
     expect(siblingAborted).toBe(true);
+  });
+
+  it('单页纯图影像文档触发高阶视觉复核并纠偏年份，带文字层多页体检不额外复核，无复核模型时对年龄年份冲突标待核', async () => {
+    const singlePhotoDoc: PreparedDocument = {
+      documentId: 'doc-photo-gi',
+      displayName: 'photo.jpg',
+      kind: 'jpeg',
+      sha256: 'sha-photo',
+      pageCount: 1,
+      pages: [
+        { pageNumber: 1, sourcePageNumber: 1, imagePath: '/tmp/gi.jpg', mediaType: 'image/jpeg', width: 1200, height: 1600, byteSize: 50000, isOverlapSlice: false }
+      ],
+      batches: [{ batchIndex: 0, startPage: 1, endPage: 1, pages: [] }],
+      warnings: []
+    };
+    singlePhotoDoc.batches[0]!.pages = [singlePhotoDoc.pages[0]!];
+
+    const callsByModel: string[] = [];
+    const client: ModelClient = {
+      channelKey: 'gemini:flash',
+      recipient: 'Mock',
+      defaultConcurrency: 2,
+      async checkConnection() {
+        return { ok: true, latencyMs: 1, recipient: 'Mock', modelId: 'flash', message: 'ok' };
+      },
+      async generateStructured<T>(req: StructuredRequest<T>) {
+        const usedModel = req.modelOverride ?? 'flash';
+        callsByModel.push(usedModel);
+        const examDate = usedModel === 'pro' ? '2026-07-02' : '2020-07-02';
+        return {
+          data: req.schema.parse(makeChunk({
+            documentMeta: {
+              docType: 'imaging',
+              title: '电子胃镜检查报告单',
+              organization: '示例医院',
+              department: '消化内镜中心',
+              examDate,
+              reportDate: examDate,
+              patientName: '张三',
+              patientGender: '男',
+              patientAge: '37岁'
+            },
+            clinicalFindings: [{
+              kind: 'imaging',
+              title: '电子胃镜检查',
+              department: '消化内镜中心',
+              bodyPart: '胃',
+              examDate,
+              startPage: 1,
+              endPage: 1,
+              findings: '胃窦粘膜充血伴糜烂',
+              impression: '慢性浅表性胃炎伴糜烂',
+              recommendations: null,
+              keyMetrics: {},
+              severityHint: 'attention',
+              needsAttention: false,
+              attentionReason: null
+            }]
+          })),
+          modelId: usedModel,
+          latencyMs: 1,
+          httpCallsMade: 1
+        };
+      }
+    };
+
+    const verifiedRes = await extractDocument({
+      prepared: singlePhotoDoc,
+      client,
+      verifyModelOverride: 'pro',
+      expectedMember: { id: 'm1', displayName: '张三', birthYear: 1989 },
+      allMembers: [{ id: 'm1', displayName: '张三' }]
+    });
+    expect(callsByModel).toEqual(['flash', 'pro']);
+    expect(verifiedRes.callsMade).toBe(2);
+    expect(verifiedRes.documentMeta.examDate).toBe('2026-07-02');
+    expect(verifiedRes.clinicalFindings[0]!.examDate).toBe('2026-07-02');
+
+    // 带 PDF 文字层的多页体检报告不额外触发 Pro 复核
+    callsByModel.length = 0;
+    const textPdfDoc: PreparedDocument = {
+      documentId: 'doc-pdf-checkup',
+      displayName: 'checkup.pdf',
+      kind: 'pdf',
+      sha256: 'sha-pdf',
+      pageCount: 1,
+      pages: [
+        { pageNumber: 1, sourcePageNumber: 1, imagePath: '/tmp/c1.jpg', mediaType: 'image/jpeg', width: 1000, height: 1400, byteSize: 40000, isOverlapSlice: false, nativeText: '年度体检 血压 118/76' }
+      ],
+      batches: [{ batchIndex: 0, startPage: 1, endPage: 1, pages: [] }],
+      warnings: []
+    };
+    textPdfDoc.batches[0]!.pages = [textPdfDoc.pages[0]!];
+    const pdfRes = await extractDocument({
+      prepared: textPdfDoc,
+      client,
+      verifyModelOverride: 'pro',
+      expectedMember: { id: 'm1', displayName: '张三', birthYear: 1989 },
+      allMembers: [{ id: 'm1', displayName: '张三' }]
+    });
+    expect(callsByModel).toEqual(['flash']);
+    expect(pdfRes.callsMade).toBe(1);
+
+    // 未配 verifyModelOverride 且 1989+37=2026 与 2020 相差 6 年时自动标待核对
+    const unverifiedMismatch = await extractDocument({
+      prepared: singlePhotoDoc,
+      client,
+      expectedMember: { id: 'm1', displayName: '张三', birthYear: 1989 },
+      allMembers: [{ id: 'm1', displayName: '张三' }]
+    });
+    expect(unverifiedMismatch.clinicalFindings[0]!.needsAttention).toBe(true);
+    expect(unverifiedMismatch.clinicalFindings[0]!.attentionReason).toContain('年份');
+  });
+
+  it('真实高分辨率纯图触发高阶复核时，附带页眉与页脚 22% 局部放大图共 3 张且保留原页码', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'v4-crop-test-'));
+    try {
+      const imgPath = join(dir, 'page-001.jpg');
+      const canvas = createCanvas(800, 1200);
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, 800, 1200);
+      await writeFile(imgPath, canvas.toBuffer('image/jpeg', 90));
+
+      const doc: PreparedDocument = {
+        documentId: 'doc-real-img',
+        displayName: 'gi.jpg',
+        kind: 'jpeg',
+        sha256: 'sha-real',
+        pageCount: 1,
+        pages: [
+          { pageNumber: 1, sourcePageNumber: 1, imagePath: imgPath, mediaType: 'image/jpeg', width: 800, height: 1200, byteSize: 10_000, isOverlapSlice: false }
+        ],
+        batches: [{ batchIndex: 0, startPage: 1, endPage: 1, pages: [] }],
+        warnings: []
+      };
+      doc.batches[0]!.pages = [doc.pages[0]!];
+
+      const verifyImagePageNums: number[] = [];
+      let verifyImageCount = 0;
+      const client: ModelClient = {
+        channelKey: 'gemini:flash',
+        recipient: 'Mock',
+        defaultConcurrency: 1,
+        async checkConnection() {
+          return { ok: true, latencyMs: 1, recipient: 'Mock', modelId: 'flash', message: 'ok' };
+        },
+        async generateStructured<T>(req: StructuredRequest<T>) {
+          if (req.modelOverride === 'pro') {
+            verifyImageCount = req.images?.length ?? 0;
+            for (const img of req.images ?? []) {
+              if (img.pageNumber !== undefined) verifyImagePageNums.push(img.pageNumber);
+            }
+          }
+          return {
+            data: req.schema.parse(makeChunk({
+              documentMeta: {
+                docType: 'imaging',
+                title: '胃镜检查报告单',
+                organization: '示例医院',
+                department: '消化内镜',
+                examDate: req.modelOverride === 'pro' ? '2026-07-02' : '2020-07-02',
+                reportDate: null,
+                patientName: '张三',
+                patientGender: null,
+                patientAge: null
+              },
+              clinicalFindings: [{
+                kind: 'imaging',
+                title: '胃镜检查',
+                department: '消化内镜',
+                bodyPart: '胃',
+                examDate: req.modelOverride === 'pro' ? '2026-07-02' : '2020-07-02',
+                startPage: 1,
+                endPage: 1,
+                findings: '胃窦糜烂',
+                impression: '慢性浅表性胃炎伴糜烂',
+                recommendations: null,
+                keyMetrics: {},
+                severityHint: 'attention',
+                needsAttention: false,
+                attentionReason: null
+              }]
+            })),
+            modelId: req.modelOverride ?? 'flash',
+            latencyMs: 1,
+            httpCallsMade: 1
+          };
+        }
+      };
+
+      const res = await extractDocument({
+        prepared: doc,
+        client,
+        verifyModelOverride: 'pro',
+        expectedMember: { id: 'm1', displayName: '张三' },
+        allMembers: [{ id: 'm1', displayName: '张三' }]
+      });
+
+      expect(verifyImageCount).toBe(3);
+      expect(verifyImagePageNums).toEqual([1, 1, 1]);
+      expect(res.documentMeta.examDate).toBe('2026-07-02');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

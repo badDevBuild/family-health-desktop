@@ -303,7 +303,7 @@ describe('成员综合 2 步流水线、红线闭环、脱敏边界与驳回保�
     }
   });
 
-  it('推理模型在综合步骤自动提升 maxOutputTokens 至 32768，常规模型保持 16384', async () => {
+  it('推理模型在综合步骤自动提升 maxOutputTokens 至 40960，常规模型保持 16384', async () => {
     const input = buildMemberAnalysisInput({
       analysisDate: '2026-04-01',
       member: { relation: '本人', birthYear: 1990, genderContext: '男' },
@@ -359,6 +359,64 @@ describe('成员综合 2 步流水线、红线闭环、脱敏边界与驳回保�
       hasNewMaterial: true
     });
 
-    expect(recordedMaxTokens).toEqual([32_768, 16_384]);
+    expect(recordedMaxTokens).toEqual([40_960, 16_384]);
+  });
+
+  it('lifestyleGuide 与 sys.advice 支持安全过滤（移除违规中药/处方，保留膳食与常规补充剂核对）与 removeIds 联动切除', () => {
+    const draft: MemberAssessmentDraftV4 = {
+      overview: { headline: '总体平稳', summary: '建议定期随访胃炎与甲状腺指标。', limitations: [] },
+      systems: [
+        {
+          systemId: 'digestive',
+          status: 'attention',
+          headline: '浅表性胃炎伴糜烂需消化内科随访',
+          summary: '胃窦活检提示轻度活动性胃炎。',
+          keyFacts: ['2026-07-02 胃镜见胃窦粘膜糜烂'],
+          advice: '建议携带病理到消化内科复诊；可考虑服用奥美拉唑20mg。',
+          sourceRefs: ['D1#p1']
+        }
+      ],
+      crossSystemInsights: [],
+      actions: [],
+      lifestyleGuide: {
+        summary: '日常三餐温和护胃，保持规律作息。',
+        topPriorities: ['清淡温软饮食', '建议服用六味地黄丸调理'],
+        items: [
+          {
+            id: 'life-diet',
+            domain: 'diet',
+            title: '温和护胃三餐微调',
+            recommendation: '减少辛辣与咖啡刺激，晚餐八分饱，睡前两小时不进食。',
+            why: '帮助减轻胃窦粘膜刺激。',
+            caution: '出现明显反酸胃痛请及时就医。',
+            sourceRefs: ['D1']
+          },
+          {
+            id: 'life-sup-safe',
+            domain: 'supplements',
+            title: '现有维生素与鱼油复诊核对',
+            recommendation: '日常维持现有维生素D与鱼油，下次门诊带包装请医生核对用量。',
+            why: '避免重复叠加补充剂。',
+            caution: null,
+            sourceRefs: ['D1', 'D1#p99']
+          },
+          {
+            id: 'life-tcm-bad',
+            domain: 'diet',
+            title: '中成药养胃',
+            recommendation: '建议服用党参泡水并配合汤剂调理脾胃。',
+            why: null,
+            caution: null,
+            sourceRefs: ['D1']
+          }
+        ]
+      }
+    };
+
+    const guarded = applySafetyGuard(draft, new Map([['D1', 1]]), new Set());
+    expect(guarded.draft.systems[0]!.advice).toBe('建议携带病理到消化内科复诊；');
+    expect(guarded.draft.lifestyleGuide?.topPriorities).toEqual(['清淡温软饮食']);
+    expect(guarded.draft.lifestyleGuide?.items.map((i) => i.id)).toEqual(['life-diet', 'life-sup-safe']);
+    expect(guarded.draft.lifestyleGuide?.items[1]!.sourceRefs).toEqual(['D1']);
   });
 });

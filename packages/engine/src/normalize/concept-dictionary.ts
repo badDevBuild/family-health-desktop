@@ -363,7 +363,7 @@ const fallbackSystemMatchers: ReadonlyArray<[BodySystemId, RegExp]> = [
   ['endocrine_metabolic', /甲状腺|血糖|葡萄糖|糖化|胰岛素|体重指数|bmi|尿酸|tsh|ft3|ft4/i],
   ['hepatobiliary', /肝|胆|谷丙|谷草|转氨酶|胆红素|白蛋白|ggt|alt|ast/i],
   ['renal_urinary', /肾|尿|肌酐|尿素|egfr|前列腺|膀胱|输尿管/i],
-  ['digestive', /胃|肠|幽门|便潜血|消化|胰|淀粉酶|脂肪酶/i],
+  ['digestive', /胃|肠|食管|贲门|幽门|十二指肠|结肠|直肠|盲肠|回肠|大肠|小肠|肛门|痔疮|胃镜|肠镜|内镜|胃炎|肠炎|胃息肉|肠息肉|胃底腺息肉|便潜血|粪便隐血|消化|胰|淀粉酶|脂肪酶/i],
   ['respiratory', /肺|呼吸|胸部|fev|fvc/i],
   ['hematology_immune', /白细胞|红细胞|血红蛋白|血小板|中性粒|淋巴|抗体|免疫/i],
   ['musculoskeletal', /骨|关节|肌肉|脊柱|颈椎|腰椎/i],
@@ -378,10 +378,14 @@ const fallbackSystemMatchers: ReadonlyArray<[BodySystemId, RegExp]> = [
  * 这不是语义猜测；无匹配时返回空集，由上层按资料类型决定是否应当全局生效。
  */
 export function linkTextToSystems(text: string): BodySystemId[] {
-  // “电脑验光”等设备名称里的“脑”不是身体部位；仍保留脑电图、脑神经等真实检查词。
+  // “电脑验光”里的“脑”不是神经系统；“结肠肝曲/未见胆汁反流”不应误归肝胆系统。
   const normalized = text.normalize('NFKC').replace(/电脑|電腦/g, '');
+  const hepatobiliaryMasked = normalized
+    .replace(/结肠肝曲|肝曲/g, '结肠')
+    .replace(/(?:未见|无|不伴)[^，。；\n]{0,4}胆汁反流/g, '');
+
   return fallbackSystemMatchers
-    .filter(([, matcher]) => matcher.test(normalized))
+    .filter(([systemId, matcher]) => matcher.test(systemId === 'hepatobiliary' ? hepatobiliaryMasked : normalized))
     .map(([systemId]) => systemId);
 }
 

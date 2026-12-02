@@ -378,7 +378,15 @@ function removeIdsFromDraft(draft: MemberAssessmentDraftV4, removeIds: readonly 
   return {
     ...draft,
     crossSystemInsights: draft.crossSystemInsights.filter((i) => !removeSet.has(i.id)),
-    actions: draft.actions.filter((a) => !removeSet.has(a.id))
+    actions: draft.actions.filter((a) => !removeSet.has(a.id)),
+    ...(draft.lifestyleGuide
+      ? {
+        lifestyleGuide: {
+          ...draft.lifestyleGuide,
+          items: draft.lifestyleGuide.items.filter((item) => !removeSet.has(item.id))
+        }
+      }
+      : {})
   };
 }
 
@@ -414,7 +422,7 @@ const THINKING_MODEL_RE = /(?:qwen3|deepseek-r1|gemini-2\.5|gemini-3|\bo1\b|\bo3
 /** 为内置思考链与正式 JSON 共用预算的推理模型放宽 Step A 输出上限 */
 export function resolveAssessMaxOutputTokens(modelId: string | undefined, explicit?: number): number {
   if (explicit !== undefined) return explicit;
-  if (modelId && THINKING_MODEL_RE.test(modelId)) return 32_768;
+  if (modelId && THINKING_MODEL_RE.test(modelId)) return 40_960;
   return 16_384;
 }
 

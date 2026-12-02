@@ -93,4 +93,45 @@ describe('V4 Contracts 容错解析与结构化提取', () => {
     expect(draft.systems[0]!.systemId).toBe('renal_urinary');
     expect(draft.crossSystemInsights[0]!.relatedSystems).toEqual(['cardiovascular', 'endocrine_metabolic']);
   });
+
+  it('仅含检查结论/印象、findings 为空的内镜截图记录可完整解析并保留结论与日期', () => {
+    const raw = JSON.stringify({
+      isMedicalDocument: true,
+      documentMeta: {
+        docType: 'imaging',
+        title: '检查报告',
+        examDate: '2021-05-17'
+      },
+      labResults: [],
+      clinicalFindings: [
+        {
+          kind: 'imaging',
+          title: '内镜检查',
+          bodyPart: '胃',
+          examDate: '2021-05-17',
+          startPage: 1,
+          findings: null,
+          impression: '慢性浅表性胃炎',
+          severityHint: 'attention'
+        },
+        {
+          kind: 'invalid_kind_fallback',
+          title: '结肠内镜',
+          examDate: '2021-05-17',
+          startPage: 1,
+          findings: '',
+          impression: '所见结肠粘膜未见明显异常',
+          severityHint: 'normal'
+        }
+      ]
+    });
+
+    const parsed = parseStructuredJson(raw, ChunkExtractionOutputSchema);
+    expect(parsed.clinicalFindings).toHaveLength(2);
+    expect(parsed.clinicalFindings[0]!.findings).toBe('慢性浅表性胃炎');
+    expect(parsed.clinicalFindings[0]!.impression).toBe('慢性浅表性胃炎');
+    expect(parsed.clinicalFindings[0]!.examDate).toBe('2021-05-17');
+    expect(parsed.clinicalFindings[1]!.findings).toBe('所见结肠粘膜未见明显异常');
+    expect(parsed.clinicalFindings[1]!.impression).toBe('所见结肠粘膜未见明显异常');
+  });
 });

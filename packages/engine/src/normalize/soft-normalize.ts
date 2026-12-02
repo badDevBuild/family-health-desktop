@@ -309,8 +309,11 @@ export function softNormalizeClinicalFinding(
   documentId: string,
   finding: ExtractedClinicalFinding
 ): NormalizedClinicalFinding {
-  const textForSystem = `${finding.title} ${finding.department ?? ''} ${finding.bodyPart ?? ''} ${finding.findings} ${finding.impression ?? ''}`;
-  const systemIds = linkTextToSystems(textForSystem);
+  // 三级优先级归类：优先由检查标题/科室/部位确定主系统，再结合印象与所见正文，防止正文中偶发词抢占主系统
+  const tier1 = linkTextToSystems(`${finding.title} ${finding.department ?? ''} ${finding.bodyPart ?? ''}`);
+  const tier2 = linkTextToSystems(finding.impression ?? '');
+  const tier3 = linkTextToSystems(finding.findings);
+  const systemIds = [...new Set([...tier1, ...tier2, ...tier3])];
   return {
     ...finding,
     documentId,

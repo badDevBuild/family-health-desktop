@@ -17,6 +17,8 @@ import {
   type V4DocumentsQueuePayload,
   type V4EventPayloadMap,
   type V4ImportFilesResult,
+  type V4LifestyleGuideView,
+  type V4MemberDocumentSummaryView,
   type V4MemberNoteView,
   type V4MemberOverview,
   type V4MemberSummary,
@@ -351,6 +353,76 @@ export class V4AppService {
     const assessJobs = this.store.jobs.listAssessmentJobs(member.id);
     const latestAssessJob = assessJobs[0] ?? null;
 
+    const labResults = this.store.facts.listLabResults(member.id).map((l) => ({
+      ...l,
+      displayName: l.canonicalName ?? l.rawName,
+      systemId: l.systemIds[0] ?? 'other'
+    }));
+    const clinicalFindings = this.store.facts.listClinicalFindings(member.id).map((f) => ({
+      ...f,
+      systemId: f.systemIds[0] ?? 'other'
+    }));
+
+    const labStatsByDoc = new Map<string, { total: number; abnormal: number }>();
+    for (const l of labResults) {
+      const cur = labStatsByDoc.get(l.documentId) ?? { total: 0, abnormal: 0 };
+      cur.total += 1;
+      if (l.abnormalFlag !== 'normal' && l.abnormalFlag !== 'negative' && l.abnormalFlag !== 'unknown') {
+        cur.abnormal += 1;
+      }
+      labStatsByDoc.set(l.documentId, cur);
+    }
+    const findingStatsByDoc = new Map<string, { total: number; attention: number }>();
+    for (const f of clinicalFindings) {
+      const cur = findingStatsByDoc.get(f.documentId) ?? { total: 0, attention: 0 };
+      cur.total += 1;
+      if (f.severityHint === 'attention' || f.severityHint === 'urgent' || f.needsAttention) {
+        cur.attention += 1;
+      }
+      findingStatsByDoc.set(f.documentId, cur);
+    }
+
+    const memberDocs = this.store.documents
+      .listDocuments({ memberId: member.id, includeExcluded: false })
+      .filter((d) => d.status !== 'non_medical')
+      .map((d): V4MemberDocumentSummaryView => {
+        const ls = labStatsByDoc.get(d.id);
+        const fs = findingStatsByDoc.get(d.id);
+        return {
+          id: d.id,
+          displayName: d.displayName,
+          docType: d.docType,
+          title: d.title,
+          organization: d.organization,
+          department: d.department,
+          examDate: d.examDate,
+          pageCount: Math.max(1, d.pageCount),
+          status: d.status,
+          labCount: ls?.total ?? 0,
+          abnormalLabCount: ls?.abnormal ?? 0,
+          findingCount: fs?.total ?? 0,
+          attentionFindingCount: fs?.attention ?? 0
+        };
+      })
+      .sort((a, b) => (b.examDate ?? '').localeCompare(a.examDate ?? ''));
+
+    const rawGuide = publishedView?.snapshot.draft.lifestyleGuide ?? null;
+    const lifestyleGuide: V4LifestyleGuideView | null = rawGuide
+      ? {
+        summary: rawGuide.summary ?? null,
+        topPriorities: rawGuide.topPriorities,
+        items: rawGuide.items.map((item) => ({
+          id: item.id,
+          domain: item.domain,
+          title: item.title,
+          recommendation: item.recommendation,
+          why: item.why ?? null,
+          caution: item.caution ?? null,
+          sourceRefs: item.sourceRefs
+        }))
+      }
+      : null;
+
     const overview: V4MemberOverview = {
       member: this.mapMemberSummary(member),
       publishedAssessment: publishedView
@@ -365,22 +437,21 @@ export class V4AppService {
           publishedAt: publishedView.snapshot.publishedAt,
           safetyRemovedCount: publishedView.snapshot.safetyRemovedCount,
           overview: publishedView.snapshot.draft.overview,
-          systems: publishedView.snapshot.draft.systems,
-          crossSystemInsights: publishedView.snapshot.draft.crossSystemInsights
+          systems: publishedView.snapshot.draft.systems.map((sys) => ({
+            ...sys,
+            advice: sys.advice ?? null
+          })),
+          crossSystemInsights: publishedView.snapshot.draft.crossSystemInsights,
+          lifestyleGuide,
+          sourceRefMap: publishedView.snapshot.sourceRefMap
         }
         : null,
       assessmentJobStatus: latestAssessJob?.status ?? null,
       assessmentJobError: latestAssessJob?.status === 'failed' ? latestAssessJob.errorMessage : null,
-      labResults: this.store.facts.listLabResults(member.id).map((l) => ({
-        ...l,
-        displayName: l.canonicalName ?? l.rawName,
-        systemId: l.systemIds[0] ?? 'other'
-      })),
+      documents: memberDocs,
+      labResults,
       labTrends: this.store.facts.getNormalizedLabTrends(member.id),
-      clinicalFindings: this.store.facts.listClinicalFindings(member.id).map((f) => ({
-        ...f,
-        systemId: f.systemIds[0] ?? 'other'
-      })),
+      clinicalFindings,
       notes: this.store.members.listNotes(member.id).map((n) => ({
         id: n.id,
         memberId: n.memberId,

@@ -57,9 +57,9 @@ export class DocumentPreparationError extends Error {
   }
 }
 
-const MAX_LONG_EDGE_PX = 2_048;
+const MAX_LONG_EDGE_PX = 2_560;
 const TALL_READABLE_WIDTH_PX = 1_500;
-const JPEG_QUALITY = 88;
+const JPEG_QUALITY = 92;
 const DEFAULT_MAX_PAGES_PER_BATCH = 6;
 const DEFAULT_MAX_BATCH_BYTES = 4 * 1024 * 1024;
 const MAX_TXT_BATCH_CHARS = 24_000;

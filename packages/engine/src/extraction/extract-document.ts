@@ -1,3 +1,8 @@
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createCanvas, loadImage } from '@napi-rs/canvas';
 import {
   ChunkExtractionOutputSchema,
   type ChunkExtractionOutput,
@@ -6,13 +11,14 @@ import {
   type ExtractedLabResult
 } from '../contracts.js';
 import { ModelError, type ModelClient, type ModelImageInput } from '../ai/model-client.js';
-import type { PageBatch, PreparedDocument } from '../ingestion/prepare-document.js';
+import type { PageBatch, PreparedDocument, PreparedPage } from '../ingestion/prepare-document.js';
 import { buildExtractionUserPrompt, EXTRACTION_PROMPT_VERSION, EXTRACTION_SYSTEM_PROMPT } from './prompts.js';
 
 export interface MemberIdentityProfile {
   id: string;
   displayName: string;
   aliases?: readonly string[];
+  birthYear?: number | null;
 }
 
 export interface DocumentIdentityResolution {
@@ -445,13 +451,215 @@ function countCallsFromError(err: unknown): number {
   return 1;
 }
 
-/** 提取单个自然页组，支持断点/子区间覆盖复用、取消传播、真实 callsMade 记账与超时/超限二分拆分 */
+const PHOTO_VERIFY_DOC_TYPES = new Set(['imaging', 'pathology', 'discharge', 'outpatient']);
+
+/** 结合成员出生年份与原件印制年龄交叉校验检查日期年份（相差 >= 2 年视为可疑） */
+export function hasAgeYearMismatch(meta: DocumentMeta, birthYear?: number | null): boolean {
+  if (!birthYear || !meta.patientAge || !meta.examDate) return false;
+  const yearMatch = /^(\d{4})/.exec(meta.examDate.trim());
+  const ageMatch = /(\d{1,3})/.exec(meta.patientAge.trim());
+  if (!yearMatch || !ageMatch) return false;
+  const examYear = Number.parseInt(yearMatch[1]!, 10);
+  const age = Number.parseInt(ageMatch[1]!, 10);
+  if (!Number.isFinite(examYear) || !Number.isFinite(age) || age <= 0 || age >= 120) return false;
+  const expectedYear = birthYear + age;
+  return Math.abs(examYear - expectedYear) >= 2;
+}
+
+/** 仅对无 PDF 文字层的 1～2 页纯照片/截图（关键影像/病理/待核/年龄日期冲突）触发高阶视觉复核 */
+export function shouldProVerifyPhotoBatch(
+  batch: PageBatch,
+  output: ChunkExtractionOutput,
+  birthYear?: number | null
+): boolean {
+  if (batch.nativeTextOnly || batch.pages.length === 0 || batch.pages.length > 2) return false;
+  if (batch.pages.some((p) => Boolean(p.nativeText))) return false;
+  const hasCriticalClinical = output.isMedicalDocument
+    && (PHOTO_VERIFY_DOC_TYPES.has(output.documentMeta.docType) || output.clinicalFindings.length > 0);
+  const hasAttention = output.labResults.some((l) => l.needsAttention)
+    || output.clinicalFindings.some((f) => f.needsAttention);
+  return hasCriticalClinical || hasAttention || hasAgeYearMismatch(output.documentMeta, birthYear);
+}
+
+function flagAgeDateMismatch(output: ChunkExtractionOutput, birthYear?: number | null): ChunkExtractionOutput {
+  if (!hasAgeYearMismatch(output.documentMeta, birthYear)) return output;
+  const reason = '检查日期年份与年龄/出生年份推算偏差较大，请对照原图核对';
+  if (output.clinicalFindings.length > 0) {
+    return {
+      ...output,
+      clinicalFindings: output.clinicalFindings.map((f, idx) =>
+        idx === 0 ? { ...f, needsAttention: true, attentionReason: f.attentionReason ?? reason } : f
+      )
+    };
+  }
+  if (output.labResults.length > 0) {
+    return {
+      ...output,
+      labResults: output.labResults.map((l, idx) =>
+        idx === 0 ? { ...l, needsAttention: true, attentionReason: l.attentionReason ?? reason } : l
+      )
+    };
+  }
+  return output;
+}
+
+/** 为 1～2 页纯拍照图片裁切顶部 22% 页眉与底部 22% 页脚局部放大图，帮助高阶视觉模型辨认边缘小字检查日期 */
+export async function buildHeaderFooterCrops(
+  pages: readonly PreparedPage[],
+  tempDir: string
+): Promise<ModelImageInput[]> {
+  const crops: ModelImageInput[] = [];
+  for (const page of pages) {
+    if (!existsSync(page.imagePath)) continue;
+    try {
+      const buf = await readFile(page.imagePath);
+      const img = await loadImage(buf);
+      if (img.width <= 0 || img.height < 600) continue;
+
+      const bands = [
+        { name: `header-p${page.pageNumber}.jpg`, y: 0, h: Math.max(1, Math.round(img.height * 0.22)) },
+        {
+          name: `footer-p${page.pageNumber}.jpg`,
+          y: Math.floor(img.height * 0.78),
+          h: Math.max(1, img.height - Math.floor(img.height * 0.78))
+        }
+      ];
+
+      for (const band of bands) {
+        const canvas = createCanvas(img.width, band.h);
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, img.width, band.h);
+        ctx.drawImage(img, 0, band.y, img.width, band.h, 0, 0, img.width, band.h);
+        const outPath = join(tempDir, band.name);
+        await writeFile(outPath, canvas.toBuffer('image/jpeg', 94), { mode: 0o600 });
+        crops.push({
+          path: outPath,
+          mimeType: 'image/jpeg',
+          pageNumber: page.pageNumber
+        });
+      }
+    } catch {
+      // 单测虚拟路径或解码异常时静默跳过局部裁切，保留全页原图发送
+    }
+  }
+  return crops;
+}
+
+async function maybeVerifyPhotoBatch(params: {
+  prepared: PreparedDocument;
+  documentRef: string;
+  batch: PageBatch;
+  primaryAligned: ChunkExtractionOutput;
+  client: ModelClient;
+  modelIdKey: string;
+  expectedBirthYear?: number | null;
+  verifyClient?: ModelClient;
+  verifyModelOverride?: string;
+  schedule: ExtractionTaskRunner;
+  getCachedChunk?: ChunkCacheLookup;
+  saveCachedChunk?: ChunkCacheSave;
+  abortController: AbortController;
+  trackedCalls: number;
+  trackedAttempts: number;
+}): Promise<{ output: ChunkExtractionOutput; callsMade: number; maxAttempts: number }> {
+  let { trackedCalls, trackedAttempts } = params;
+  let finalOutput = params.primaryAligned;
+  const canVerifyWithPro = Boolean(params.verifyClient || params.verifyModelOverride)
+    && params.verifyModelOverride !== params.modelIdKey
+    && shouldProVerifyPhotoBatch(params.batch, params.primaryAligned, params.expectedBirthYear);
+
+  if (canVerifyWithPro && !params.abortController.signal.aborted) {
+    const vClient = params.verifyClient ?? params.client;
+    const vModelKey = `${params.verifyModelOverride?.trim() || vClient.channelKey}::verify-hf`;
+    let verifiedChunk: ChunkExtractionOutput | null = null;
+    if (params.getCachedChunk) {
+      verifiedChunk = await params.getCachedChunk({
+        documentId: params.prepared.documentId,
+        sourceSha256: params.prepared.sha256,
+        modelId: vModelKey,
+        startPage: params.batch.startPage,
+        endPage: params.batch.endPage,
+        promptVersion: EXTRACTION_PROMPT_VERSION
+      });
+    }
+    if (!verifiedChunk) {
+      const tempDir = await mkdtemp(join(tmpdir(), 'v4-hf-'));
+      try {
+        const fullImages: ModelImageInput[] = params.batch.pages.map((p) => ({
+          path: p.imagePath,
+          mimeType: p.mediaType,
+          pageNumber: p.pageNumber
+        }));
+        const cropImages = await buildHeaderFooterCrops(params.batch.pages, tempDir);
+        const verifyImages = [...fullImages, ...cropImages];
+        const baseUserPrompt = buildExtractionUserPrompt({
+          documentRef: params.documentRef,
+          batch: params.batch,
+          totalPages: params.prepared.pageCount
+        });
+        const cropNote = cropImages.length > 0
+          ? '随整页原图附带的局部横条为同一页的顶部页眉放大图与底部页脚放大图（仅用于看清页眉页脚小字日期与姓名年龄，不是新增页码，pageNumber/startPage 仍填原页码）。请以放大图中清晰可见的四位年份数字为准，逐位核对检查日期/报告日期及全部临床结论/病理印象。'
+          : '请重点放大并逐位核对页眉与页脚的完整检查日期/报告日期四位年份数字（仔细区分 0/3/5/6/8/9）、受检者年龄以及全部临床结论/病理印象，若画面仅有结论无所见，请将结论同时写入 findings 与 impression。';
+        const verifyRes = await params.schedule(
+          () =>
+            vClient.generateStructured({
+              purpose: 'extract',
+              systemPrompt: EXTRACTION_SYSTEM_PROMPT,
+              userPrompt: `${baseUserPrompt}\n\n[高阶原图复核提示] ${cropNote}`,
+              images: verifyImages,
+              schema: ChunkExtractionOutputSchema,
+              maxOutputTokens: 32_768,
+              signal: params.abortController.signal,
+              ...(params.verifyModelOverride ? { modelOverride: params.verifyModelOverride } : {})
+            }),
+          (attemptErr) => {
+            trackedCalls += countCallsFromError(attemptErr);
+            trackedAttempts += 1;
+          }
+        );
+        trackedCalls += verifyRes.value.httpCallsMade;
+        trackedAttempts = Math.max(trackedAttempts, verifyRes.attempts);
+        verifiedChunk = alignChunkPageNumbers(verifyRes.value.data, params.batch);
+        if (params.saveCachedChunk) {
+          await params.saveCachedChunk({
+            documentId: params.prepared.documentId,
+            sourceSha256: params.prepared.sha256,
+            modelId: vModelKey,
+            startPage: params.batch.startPage,
+            endPage: params.batch.endPage,
+            promptVersion: EXTRACTION_PROMPT_VERSION,
+            output: verifiedChunk
+          });
+        }
+      } catch {
+        // 复核失败不影响主流程，降级保留初提结果并在年份异常时提示核对
+      } finally {
+        await rm(tempDir, { recursive: true, force: true });
+      }
+    }
+    if (verifiedChunk) {
+      finalOutput = verifiedChunk;
+    }
+  }
+
+  return {
+    output: flagAgeDateMismatch(finalOutput, params.expectedBirthYear),
+    callsMade: trackedCalls,
+    maxAttempts: trackedAttempts
+  };
+}
+
+/** 提取单个自然页组，支持断点/子区间覆盖复用、纯图高阶复核、取消传播、真实 callsMade 记账与超时/超限二分拆分 */
 async function extractSingleBatchWithSplit(params: {
   prepared: PreparedDocument;
   documentRef: string;
   batch: PageBatch;
   client: ModelClient;
   modelIdKey: string;
+  expectedBirthYear?: number | null;
+  verifyClient?: ModelClient;
+  verifyModelOverride?: string;
   schedule: ExtractionTaskRunner;
   getCachedChunk?: ChunkCacheLookup;
   cachedChunksList?: ReadonlyArray<{ startPage: number; endPage: number; output: ChunkExtractionOutput }>;
@@ -466,6 +674,9 @@ async function extractSingleBatchWithSplit(params: {
     batch,
     client,
     modelIdKey,
+    expectedBirthYear,
+    verifyClient,
+    verifyModelOverride,
     schedule,
     getCachedChunk,
     cachedChunksList,
@@ -489,7 +700,24 @@ async function extractSingleBatchWithSplit(params: {
       promptVersion: EXTRACTION_PROMPT_VERSION
     });
     if (cached) {
-      return { outputs: [alignChunkPageNumbers(cached, batch)], callsMade: 0, maxAttempts: 1 };
+      const verified = await maybeVerifyPhotoBatch({
+        prepared,
+        documentRef,
+        batch,
+        primaryAligned: alignChunkPageNumbers(cached, batch),
+        client,
+        modelIdKey,
+        expectedBirthYear: expectedBirthYear ?? null,
+        ...(verifyClient ? { verifyClient } : {}),
+        ...(verifyModelOverride ? { verifyModelOverride } : {}),
+        schedule,
+        getCachedChunk,
+        ...(saveCachedChunk ? { saveCachedChunk } : {}),
+        abortController,
+        trackedCalls: 0,
+        trackedAttempts: 1
+      });
+      return { outputs: [verified.output], callsMade: verified.callsMade, maxAttempts: verified.maxAttempts };
     }
   }
 
@@ -522,7 +750,7 @@ async function extractSingleBatchWithSplit(params: {
           }),
           images,
           schema: ChunkExtractionOutputSchema,
-          maxOutputTokens: 16_384,
+          maxOutputTokens: 32_768,
           signal: abortController.signal,
           ...(modelOverride ? { modelOverride } : {})
         }),
@@ -546,7 +774,30 @@ async function extractSingleBatchWithSplit(params: {
         output: aligned
       });
     }
-    return { outputs: [aligned], callsMade: trackedCalls, maxAttempts: trackedAttempts };
+
+    const verified = await maybeVerifyPhotoBatch({
+      prepared,
+      documentRef,
+      batch,
+      primaryAligned: aligned,
+      client,
+      modelIdKey,
+      expectedBirthYear: expectedBirthYear ?? null,
+      ...(verifyClient ? { verifyClient } : {}),
+      ...(verifyModelOverride ? { verifyModelOverride } : {}),
+      schedule,
+      ...(getCachedChunk ? { getCachedChunk } : {}),
+      ...(saveCachedChunk ? { saveCachedChunk } : {}),
+      abortController,
+      trackedCalls,
+      trackedAttempts
+    });
+
+    return {
+      outputs: [verified.output],
+      callsMade: verified.callsMade,
+      maxAttempts: verified.maxAttempts
+    };
   } catch (error) {
     const failedCalls = error instanceof ExtractionRunError
       ? error.callsMade
@@ -614,6 +865,8 @@ export async function extractDocument(params: {
   prepared: PreparedDocument;
   documentRef?: string;
   client: ModelClient;
+  verifyClient?: ModelClient;
+  verifyModelOverride?: string;
   expectedMember: MemberIdentityProfile;
   allMembers: readonly MemberIdentityProfile[];
   schedule?: ExtractionTaskRunner;
@@ -655,6 +908,9 @@ export async function extractDocument(params: {
           batch,
           client: params.client,
           modelIdKey,
+          expectedBirthYear: params.expectedMember.birthYear ?? null,
+          ...(params.verifyClient ? { verifyClient: params.verifyClient } : {}),
+          ...(params.verifyModelOverride ? { verifyModelOverride: params.verifyModelOverride } : {}),
           schedule,
           abortController,
           ...(params.getCachedChunk ? { getCachedChunk: params.getCachedChunk } : {}),

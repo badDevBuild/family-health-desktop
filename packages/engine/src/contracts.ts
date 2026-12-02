@@ -250,8 +250,18 @@ export const ExtractedLabResultSchema = z.object({
 });
 export type ExtractedLabResult = z.infer<typeof ExtractedLabResultSchema>;
 
+/** 饮食与日常生活指南五大领域（与 LIFESTYLE-GUIDE-DESIGN.md 对齐） */
+export const LIFESTYLE_DOMAINS = [
+  'diet',
+  'exercise',
+  'sleep',
+  'daily_habits',
+  'supplements'
+] as const;
+export type LifestyleDomain = (typeof LIFESTYLE_DOMAINS)[number];
+
 /** 单条临床叙事/非化验报告发现输出 */
-export const ExtractedClinicalFindingSchema = z.object({
+const ExtractedClinicalFindingRawSchema = z.object({
   kind: z.preprocess((v) => (typeof v === 'string' ? v.trim().toLowerCase() : v), z.enum(CLINICAL_FINDING_KINDS).catch('other')),
   title: requiredText,
   department: nullishString,
@@ -278,6 +288,21 @@ export const ExtractedClinicalFindingSchema = z.object({
   needsAttention: optionalBoolean,
   attentionReason: nullishString
 });
+
+export const ExtractedClinicalFindingSchema = z.preprocess((raw) => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const obj = raw as Record<string, unknown>;
+  const findingsText = typeof obj.findings === 'string' ? obj.findings.trim() : '';
+  if (findingsText) return raw;
+  const impressionText = typeof obj.impression === 'string' ? obj.impression.trim() : '';
+  const recText = typeof obj.recommendations === 'string' ? obj.recommendations.trim() : '';
+  const fallback = impressionText || recText;
+  if (!fallback) return raw;
+  return {
+    ...obj,
+    findings: fallback
+  };
+}, ExtractedClinicalFindingRawSchema);
 export type ExtractedClinicalFinding = z.infer<typeof ExtractedClinicalFindingSchema>;
 
 /** 文档级元数据 */
@@ -360,20 +385,31 @@ function parseClinicalFindingsTolerant(raw: unknown): ExtractedClinicalFinding[]
       const obj = item as Record<string, unknown>;
       const title = typeof obj.title === 'string' ? obj.title.trim() : '';
       const findings = typeof obj.findings === 'string' ? obj.findings.trim() : '';
-      if (title || findings) {
+      const impression = typeof obj.impression === 'string' && obj.impression.trim() ? obj.impression.trim() : null;
+      const recommendations = typeof obj.recommendations === 'string' && obj.recommendations.trim() ? obj.recommendations.trim() : null;
+      const department = typeof obj.department === 'string' && obj.department.trim() ? obj.department.trim() : null;
+      const bodyPart = typeof obj.bodyPart === 'string' && obj.bodyPart.trim() ? obj.bodyPart.trim() : null;
+      const examDate = typeof obj.examDate === 'string' && obj.examDate.trim() ? obj.examDate.trim() : null;
+      const startPage = positivePageInt.safeParse(obj.startPage);
+      const kindParsed = z.enum(CLINICAL_FINDING_KINDS).safeParse(typeof obj.kind === 'string' ? obj.kind.trim().toLowerCase() : obj.kind);
+      const sevParsed = z.enum(SEVERITY_HINTS).safeParse(typeof obj.severityHint === 'string' ? obj.severityHint.trim().toLowerCase() : obj.severityHint);
+      const keyMetricsParsed = safeKeyMetricsSchema.safeParse(obj.keyMetrics);
+      const resolvedFindings = findings || impression || recommendations || title;
+
+      if (title || resolvedFindings) {
         out.push({
-          kind: 'other',
+          kind: kindParsed.success ? kindParsed.data : 'other',
           title: title || '临床记录（待核对）',
-          department: null,
-          bodyPart: null,
-          examDate: null,
-          startPage: 1,
+          department,
+          bodyPart,
+          examDate,
+          startPage: startPage.success ? startPage.data : 1,
           endPage: null,
-          findings: findings || title,
-          impression: null,
-          recommendations: null,
-          keyMetrics: {},
-          severityHint: 'unknown',
+          findings: resolvedFindings,
+          impression,
+          recommendations,
+          keyMetrics: keyMetricsParsed.success ? keyMetricsParsed.data : {},
+          severityHint: sevParsed.success ? sevParsed.data : 'unknown',
           needsAttention: true,
           attentionReason: '该临床条目结构不完整，请对照原图核对'
         });
@@ -403,6 +439,7 @@ export const MemberSystemAssessmentSchema = z.object({
   headline: requiredText,
   summary: requiredText,
   keyFacts: safeStringArray,
+  advice: nullishString.optional(),
   sourceRefs: safeStringArray
 });
 export type MemberSystemAssessment = z.infer<typeof MemberSystemAssessmentSchema>;
@@ -432,6 +469,30 @@ export const MemberActionItemV4Schema = z.object({
 });
 export type MemberActionItemV4 = z.infer<typeof MemberActionItemV4Schema>;
 
+export const LifestyleGuideItemV4Schema = z.object({
+  id: requiredText,
+  domain: z.preprocess((v) => {
+    if (typeof v !== 'string') return 'daily_habits';
+    const norm = v.trim().toLowerCase();
+    if (norm === 'activity') return 'exercise';
+    if (norm === 'daily_routine' || norm === 'habits') return 'daily_habits';
+    return norm;
+  }, z.enum(LIFESTYLE_DOMAINS).catch('daily_habits')),
+  title: requiredText,
+  recommendation: requiredText,
+  why: nullishString.optional(),
+  caution: nullishString.optional(),
+  sourceRefs: safeStringArray
+});
+export type LifestyleGuideItemV4 = z.infer<typeof LifestyleGuideItemV4Schema>;
+
+export const LifestyleGuideV4Schema = z.object({
+  summary: nullishString.optional(),
+  topPriorities: safeStringArray,
+  items: z.preprocess((v) => (Array.isArray(v) ? v : []), z.array(LifestyleGuideItemV4Schema))
+});
+export type LifestyleGuideV4 = z.infer<typeof LifestyleGuideV4Schema>;
+
 export const MemberAssessmentDraftV4Schema = z.object({
   overview: z.object({
     headline: requiredText,
@@ -440,7 +501,8 @@ export const MemberAssessmentDraftV4Schema = z.object({
   }),
   systems: z.preprocess((v) => (Array.isArray(v) ? v : []), z.array(MemberSystemAssessmentSchema)),
   crossSystemInsights: z.preprocess((v) => (Array.isArray(v) ? v : []), z.array(MemberCrossSystemInsightSchema)),
-  actions: z.preprocess((v) => (Array.isArray(v) ? v : []), z.array(MemberActionItemV4Schema))
+  actions: z.preprocess((v) => (Array.isArray(v) ? v : []), z.array(MemberActionItemV4Schema)),
+  lifestyleGuide: z.preprocess((v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : null), LifestyleGuideV4Schema.nullable()).optional()
 });
 export type MemberAssessmentDraftV4 = z.infer<typeof MemberAssessmentDraftV4Schema>;
 

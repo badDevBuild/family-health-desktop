@@ -277,10 +277,15 @@ export class PersistentV4Scheduler {
       );
       this.store.savePreparedPages(job.documentId, prepared);
 
+      const shouldPassVerifyModel = Boolean(this.assessModelOverride)
+        && this.assessModelOverride !== (this.extractModelOverride ?? this.extractClient.modelId);
+      const shouldPassVerifyClient = shouldPassVerifyModel || this.assessClient !== this.extractClient;
       const extraction = await extractDocument({
         prepared,
         documentRef: job.documentId,
         client: this.extractClient,
+        ...(shouldPassVerifyClient ? { verifyClient: this.assessClient } : {}),
+        ...(shouldPassVerifyModel && this.assessModelOverride ? { verifyModelOverride: this.assessModelOverride } : {}),
         expectedMember: ctx.expectedMember,
         allMembers: ctx.allMembers,
         ...(this.extractModelOverride ? { modelOverride: this.extractModelOverride } : {}),

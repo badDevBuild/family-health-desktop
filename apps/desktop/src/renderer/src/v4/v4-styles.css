@@ -377,4 +377,199 @@
 @media (max-width: 1120px) {
   .v4-two-col { grid-template-columns: 1fr; }
   .v4-drawer__body { grid-template-columns: 1fr; }
+  .v4-system-layout { grid-template-columns: 1fr; }
+}
+
+/* 成员视图 4 标签导航 */
+.v4-subtabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px;
+  border-radius: 16px;
+  border: 1px solid var(--warm-200);
+  background: #fff;
+  box-shadow: var(--shadow);
+}
+
+.v4-subtab-btn {
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 16px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--warm-600);
+  font-size: 16px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: 150ms ease-out;
+}
+
+.v4-subtab-btn:hover {
+  background: var(--warm-100);
+  color: var(--warm-900);
+}
+
+.v4-subtab-btn.is-active {
+  background: var(--primary-light);
+  border-color: rgba(59, 155, 111, 0.35);
+  color: var(--primary-dark);
+}
+
+.v4-subtab-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(44, 40, 36, 0.08);
+  color: var(--warm-900);
+  font-style: normal;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.v4-subtab-btn.is-active .v4-subtab-badge {
+  background: #fff;
+  color: var(--primary-dark);
+}
+
+/* 总览页可点击器官系统卡片 */
+.v4-system-card-btn {
+  padding: 16px;
+  border: 1px solid var(--warm-200);
+  border-radius: 16px;
+  background: #fff;
+  display: grid;
+  gap: 8px;
+  align-content: start;
+  text-align: left;
+  cursor: pointer;
+  transition: 150ms ease-out;
+}
+
+.v4-system-card-btn:hover {
+  border-color: rgba(59, 155, 111, 0.5);
+  box-shadow: var(--shadow-hover);
+  transform: translateY(-1px);
+}
+
+/* 身体系统钻取页双栏布局 */
+.v4-system-layout {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.v4-system-rail {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 16px;
+  border: 1px solid var(--warm-200);
+  background: #fff;
+  box-shadow: var(--shadow);
+}
+
+.v4-system-rail__btn {
+  min-height: 54px;
+  padding: 10px 12px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: transparent;
+  display: grid;
+  gap: 4px;
+  text-align: left;
+  cursor: pointer;
+  transition: 150ms ease-out;
+}
+
+.v4-system-rail__btn:hover {
+  background: var(--warm-100);
+}
+
+.v4-system-rail__btn.is-active {
+  background: var(--primary-light);
+  border-color: rgba(59, 155, 111, 0.35);
+}
+
+.v4-system-detail {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+.v4-system-advice {
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid rgba(59, 155, 111, 0.25);
+  background: var(--primary-light);
+  color: var(--primary-dark);
+}
+
+.v4-keyfact-list {
+  margin: 0;
+  padding-left: 20px;
+  display: grid;
+  gap: 8px;
+  font-size: 15px;
+  line-height: 1.65;
+  color: var(--warm-800);
+}
+
+/* 检查时间轴 */
+.v4-timeline-year {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 4px 0;
+}
+
+.v4-timeline-year h3 {
+  margin: 0;
+  font-size: 20px;
+  color: var(--warm-900);
+}
+
+.v4-timeline-card {
+  padding: 16px 20px;
+  border: 1px solid var(--warm-200);
+  border-radius: 16px;
+  background: #fff;
+  box-shadow: var(--shadow);
+  display: grid;
+  gap: 10px;
+}
+
+/* 日常生活指南 */
+.v4-lifestyle-nav {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.v4-lifestyle-nav__btn {
+  min-height: 58px;
+  padding: 10px 14px;
+  border: 1px solid var(--warm-200);
+  border-radius: 12px;
+  background: var(--warm-50);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+  transition: 150ms ease-out;
+}
+
+.v4-lifestyle-nav__btn:hover {
+  border-color: rgba(59, 155, 111, 0.45);
+  background: var(--primary-light);
+}
+
+.v4-lifestyle-section {
+  display: grid;
+  gap: 14px;
 }

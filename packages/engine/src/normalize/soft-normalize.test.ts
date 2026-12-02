@@ -3,6 +3,7 @@ import { conceptDictionary } from './concept-dictionary.js';
 import type { ExtractedLabResult } from '../contracts.js';
 import {
   buildNormalizedLabTrends,
+  softNormalizeClinicalFinding,
   softNormalizeLabResult,
   TOP_12_UNIT_CONVERSIONS
 } from './soft-normalize.js';
@@ -166,5 +167,63 @@ describe('软标准化、单位换算对齐、参考区间同步与同日去重�
     expect(trends[0]!.points[0]!.sourceDocIds).toEqual(['doc-pdf', 'doc-shot']);
     expect(trends[0]!.points[0]!.abnormalFlag).toBe('high');
     expect(trends[0]!.points[0]!.needsAttention).toBe(false);
+  });
+
+  it('胃镜与肠镜结论含“未见胆汁反流”“结肠肝曲”时仍准确归属消化系统而非肝胆系统', () => {
+    const gastro = softNormalizeClinicalFinding('doc-gi-1', {
+      kind: 'imaging',
+      title: '无痛电子胃镜检查',
+      department: '消化内镜中心',
+      bodyPart: '胃',
+      examDate: '2026-07-02',
+      startPage: 1,
+      endPage: 1,
+      findings: '胃体见微小息肉已冷切除，胃窦粘膜充血伴糜烂，幽门未见胆汁反流',
+      impression: '1. 慢性浅表性胃炎伴糜烂 2. 胃息肉（已切除）',
+      recommendations: '定期复查',
+      keyMetrics: {},
+      severityHint: 'attention',
+      needsAttention: false,
+      attentionReason: null
+    });
+    expect(gastro.systemIds[0]).toBe('digestive');
+    expect(gastro.systemIds).not.toContain('hepatobiliary');
+
+    const colon = softNormalizeClinicalFinding('doc-gi-2', {
+      kind: 'imaging',
+      title: '无痛肠镜检查',
+      department: '消化内镜中心',
+      bodyPart: '结肠及回肠末端',
+      examDate: '2026-07-02',
+      startPage: 1,
+      endPage: 1,
+      findings: '盲肠、结肠肝曲、横结肠、直肠粘膜光滑未见肿物',
+      impression: '所见结肠、直肠粘膜未见明显异常',
+      recommendations: null,
+      keyMetrics: {},
+      severityHint: 'normal',
+      needsAttention: false,
+      attentionReason: null
+    });
+    expect(colon.systemIds[0]).toBe('digestive');
+    expect(colon.systemIds).not.toContain('hepatobiliary');
+
+    const pathology = softNormalizeClinicalFinding('doc-gi-3', {
+      kind: 'pathology',
+      title: '常规病理',
+      department: '消化内镜室',
+      bodyPart: '胃窦',
+      examDate: '2026-07-07',
+      startPage: 1,
+      endPage: 1,
+      findings: '胃窦粘膜活检组织一粒',
+      impression: '轻度慢性胃炎，活动性（1+）',
+      recommendations: null,
+      keyMetrics: {},
+      severityHint: 'attention',
+      needsAttention: false,
+      attentionReason: null
+    });
+    expect(pathology.systemIds[0]).toBe('digestive');
   });
 });

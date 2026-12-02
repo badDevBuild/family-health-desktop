@@ -37,12 +37,70 @@ function installMockV4Bridge() {
       safetyRemovedCount: 0,
       overview: { headline: '整体基本平稳', summary: '血脂略高建议复查', limitations: [] },
       systems: [
-        { systemId: 'cardiovascular', status: 'attention', headline: '血脂关注', summary: 'LDL 偏高', keyFacts: [], sourceRefs: ['D1#p1'] }
+        {
+          systemId: 'cardiovascular',
+          status: 'attention',
+          headline: '血脂关注',
+          summary: 'LDL 偏高，需定期复查血脂水平。',
+          keyFacts: ['2026-03-18 LDL 4.1 mmol/L，偏高于参考范围'],
+          advice: '建议 3 个月后空腹复查血脂四项。',
+          sourceRefs: ['D1#p1']
+        },
+        {
+          systemId: 'digestive',
+          status: 'attention',
+          headline: '慢性浅表性胃炎伴糜烂',
+          summary: '近期胃镜及病理提示轻度慢性胃炎活动性，饮食需温和规律。',
+          keyFacts: ['2026-07-02 胃镜提示慢性浅表性胃炎伴糜烂'],
+          advice: '携带胃镜及病理结果至消化内科确认后续复查周期。',
+          sourceRefs: ['D1#p1']
+        }
       ],
-      crossSystemInsights: []
+      crossSystemInsights: [],
+      lifestyleGuide: {
+        summary: '结合血脂与胃部炎症状态，日常饮食以温软清淡为主并坚持规律快走。',
+        topPriorities: ['三餐温和护胃，减少辛辣酒精刺激', '每周快走 3~4 次、每次 30 分钟'],
+        items: [
+          {
+            id: 'lg-diet-1',
+            domain: 'diet',
+            title: '温软清淡护胃饮食',
+            recommendation: '主食适量加入山药或燕麦，少吃煎炸辛辣与浓咖啡。',
+            why: '减少胃窦粘膜刺激同时控制血脂波动。',
+            caution: null,
+            sourceRefs: ['D1']
+          },
+          {
+            id: 'lg-ex-1',
+            domain: 'exercise',
+            title: '饭后温和快走',
+            recommendation: '餐后 1 小时后快走 30 分钟，每周 4 次。',
+            why: '帮助血脂代谢而不增加胃部反流负担。',
+            caution: null,
+            sourceRefs: ['D1']
+          }
+        ]
+      }
     },
     assessmentJobStatus: null,
     assessmentJobError: null,
+    documents: [
+      {
+        id: 'doc-1',
+        displayName: 'blood.pdf',
+        docType: 'checkup',
+        title: '2026 年度检查档案',
+        organization: '示例医院',
+        department: '体检中心',
+        examDate: '2026-03-18',
+        pageCount: 1,
+        status: 'ready_with_attention',
+        labCount: 1,
+        abnormalLabCount: 1,
+        findingCount: 1,
+        attentionFindingCount: 1
+      }
+    ],
     labResults: [
       {
         id: 'lab-1',
@@ -251,5 +309,20 @@ describe('AppV4 温暖卡片壳层、临床叙事、原图对照微调与知情�
     expect(await screen.findByText('确认本次报告解读方式')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /知情并开始整理/ }));
     await waitFor(() => expect(processAll).toHaveBeenLastCalledWith({ consentAcceptedRecipient: 'Google Gemini API' }));
+
+    // 切回“健康总览”，验证身体系统钻取（keyFacts + advice）、检查时间轴及日常生活指南四标签
+    fireEvent.click(screen.getByRole('button', { name: /健康总览/ }));
+    const digestiveCardBtn = await screen.findByRole('button', { name: /慢性浅表性胃炎伴糜烂/ });
+    fireEvent.click(digestiveCardBtn);
+    expect(await screen.findByText('2026-07-02 胃镜提示慢性浅表性胃炎伴糜烂')).toBeTruthy();
+    expect(screen.getByText('携带胃镜及病理结果至消化内科确认后续复查周期。')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /检查时间轴/ }));
+    expect(await screen.findByText('2026 年')).toBeTruthy();
+    expect(screen.getByText('2026 年度检查档案')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /日常生活指南/ }));
+    expect(await screen.findByText('温软清淡护胃饮食')).toBeTruthy();
+    expect(screen.getByText('饭后温和快走')).toBeTruthy();
   });
 });
