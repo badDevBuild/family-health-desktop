@@ -9,6 +9,7 @@ import {
   clampMaxOutputTokens,
   classifyHttpFailure,
   DirectHttpModelClient,
+  extractServerMaxOutputTokens,
   resolveProviderCapabilities
 } from './http-sse-driver.js';
 import { ModelError } from './model-client.js';
@@ -759,5 +760,380 @@ describe('DirectHttpModelClient & 4 种多模态 SSE / 非流式协议', () => {
     expect(body).not.toHaveProperty('response_format');
     const msgs = body?.['messages'] as Array<{ role: string; content: unknown }>;
     expect(typeof msgs[1]?.content).toBe('string');
+  });
+
+  it('已知纯文本模型带图调用在读取本地图片与发起 fetch 之前直接拦截，不外发体检原图', async () => {
+    const expectedPreflightMsg =
+      '当前所选模型为纯文本模型，不支持读取图片，请在模型设置中切换为多模态视觉模型（如 gemini-3.8-flash、gpt-5-mini、qwen3.5-plus、deepseek-flash 等）';
+
+    let fetchCalls = 0;
+    const client = new DirectHttpModelClient({
+      protocol: 'openai_compatible',
+      baseUrl: 'https://api.deepseek.com/v1',
+      apiKey: 'sk-mock-preflight',
+      model: 'deepseek-chat',
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return createSseResponse([
+          'data: {"choices":[{"delta":{"content":"{\\"ok\\":true,\\"value\\":1}"},"finish_reason":"stop"}]}\n\n'
+        ]);
+      }
+    });
+
+    // 传入不存在的路径也能证明在 encodeImagesBase64 读取文件之前即已拦截，且 fetch 零调用
+    await expect(
+      client.generateStructured({
+        purpose: 'extract',
+        systemPrompt: '提取 JSON',
+        userPrompt: '读图',
+        images: [{ path: '/Users/example/nonexistent-page.png', mimeType: 'image/png' }],
+        schema: SimpleSchema
+      })
+    ).rejects.toMatchObject({
+      code: 'fatal',
+      retryable: false,
+      httpCallsMade: 0,
+      safeMessage: expectedPreflightMsg
+    });
+    expect(fetchCalls).toBe(0);
+
+    // modelOverride 指向纯文本模型同样在发包前拦截
+    const visionDefaultClient = new DirectHttpModelClient({
+      protocol: 'openai_compatible',
+      baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      apiKey: 'sk-mock-qwen',
+      model: 'qwen3.5-plus',
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return createSseResponse([]);
+      }
+    });
+    await expect(
+      visionDefaultClient.generateStructured({
+        purpose: 'extract',
+        modelOverride: 'qwen-plus',
+        systemPrompt: '提取 JSON',
+        userPrompt: '读图',
+        images: [{ path: '/Users/example/nonexistent-page-2.png', mimeType: 'image/png' }],
+        schema: SimpleSchema
+      })
+    ).rejects.toMatchObject({
+      code: 'fatal',
+      retryable: false,
+      httpCallsMade: 0,
+      safeMessage: expectedPreflightMsg
+    });
+    expect(fetchCalls).toBe(0);
+
+    // 同一纯文本模型无图片时正常放行（例如综合分析或连通性测试）
+    const textOnlyRes = await client.generateStructured({
+      purpose: 'assess',
+      systemPrompt: '返回 JSON',
+      userPrompt: '纯文本分析',
+      schema: SimpleSchema
+    });
+    expect(textOnlyRes.data).toEqual({ ok: true, value: 1 });
+    expect(fetchCalls).toBe(1);
+  });
+
+  it('multimodal 报错匹配已收紧：仅拒绝多模态能力时命中视觉错误，普通参数报错不误伤且仍可自动降级重试', async () => {
+    const visionErrMsg =
+      '当前所选模型不支持图片输入，请在模型设置中切换为多模态视觉模型（如 gemini-3.8-flash、gpt-5-mini、qwen3.5-plus、deepseek-flash 等）';
+
+    // 明确的拒绝多模态提示依然命中视觉不支持分类
+    for (const body of [
+      JSON.stringify({ error: { message: 'This model is not multimodal' } }),
+      JSON.stringify({ error: { message: 'multimodal requests are not supported' } }),
+      JSON.stringify({ error: { message: 'unsupported multimodal content' } }),
+      JSON.stringify({ error: { message: 'model does not support vision' } })
+    ]) {
+      const err = classifyHttpFailure(400, body, new Headers());
+      expect(err.code).toBe('fatal');
+      expect(err.safeMessage).toBe(visionErrMsg);
+    }
+
+    // 仅偶然提及 multimodal 的普通 400/422 参数错误不得误判为不支持图片
+    const benignErr = classifyHttpFailure(
+      400,
+      JSON.stringify({ error: { message: 'multimodal model does not support response_format' } }),
+      new Headers()
+    );
+    expect(benignErr.safeMessage).not.toContain('不支持图片输入');
+
+    // 且此类提及 multimodal 的参数报错仍能正常触发 1 次参数降级重试并成功
+    const sentBodies: Array<Record<string, unknown>> = [];
+    const client = new DirectHttpModelClient({
+      protocol: 'openai_compatible',
+      baseUrl: 'https://api.deepseek.com/v1',
+      apiKey: 'sk-mock-mm-degrade',
+      model: 'deepseek-flash',
+      fetchImpl: async (_url, init) => {
+        sentBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        if (sentBodies.length === 1) {
+          return new Response(JSON.stringify({
+            error: { message: 'multimodal endpoint rejected max_tokens: 32768 and response_format' }
+          }), { status: 400, headers: { 'content-type': 'application/json' } });
+        }
+        return createSseResponse([
+          'data: {"choices":[{"delta":{"content":"{\\"ok\\":true,\\"value\\":66}"},"finish_reason":"stop"}]}\n\n'
+        ]);
+      }
+    });
+
+    const res = await client.generateStructured({
+      purpose: 'extract',
+      systemPrompt: '输出 JSON',
+      userPrompt: '测试不误伤',
+      maxOutputTokens: 32_768,
+      schema: SimpleSchema
+    });
+    expect(res.data).toEqual({ ok: true, value: 66 });
+    expect(res.httpCallsMade).toBe(2);
+    expect(sentBodies[1]).not.toHaveProperty('response_format');
+    expect(sentBodies[1]).toHaveProperty('max_tokens', 8_192);
+  });
+
+  it('Claude 5.x 首包即省略 temperature，Claude 4.x/3.x 仍保留 temperature', () => {
+    for (const model of ['claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5-5', 'claude-sonnet-5']) {
+      const caps = resolveProviderCapabilities('anthropic', 'https://api.anthropic.com', model);
+      expect(caps.supportsTemperature).toBe(false);
+      const payload = buildProtocolPayload({
+        protocol: 'anthropic',
+        baseUrl: 'https://api.anthropic.com',
+        apiKey: 'sk-ant-mock',
+        model,
+        systemPrompt: 'sys',
+        userPrompt: 'usr',
+        encodedImages: [],
+        maxOutputTokens: 16_384,
+        temperature: 0.1
+      });
+      expect(payload.body).not.toHaveProperty('temperature');
+    }
+
+    // OpenRouter 聚合的 anthropic/claude-sonnet-5.5 同样首包省略 temperature
+    const orClaude5 = buildProtocolPayload({
+      protocol: 'openai_compatible',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      apiKey: 'sk-or-mock',
+      model: 'anthropic/claude-sonnet-5.5',
+      systemPrompt: '输出 JSON',
+      userPrompt: 'usr',
+      encodedImages: [],
+      maxOutputTokens: 16_384,
+      temperature: 0.1
+    });
+    expect(orClaude5.body).not.toHaveProperty('temperature');
+
+    // Claude 4.x 与 3.x 继续保留 temperature
+    const claude4 = buildProtocolPayload({
+      protocol: 'anthropic',
+      baseUrl: 'https://api.anthropic.com',
+      apiKey: 'sk-ant-mock',
+      model: 'claude-sonnet-4-6',
+      systemPrompt: 'sys',
+      userPrompt: 'usr',
+      encodedImages: [],
+      maxOutputTokens: 16_384,
+      temperature: 0.1
+    });
+    expect(claude4.body).toHaveProperty('temperature', 0.1);
+  });
+
+  it('HTTP 413 与 context_too_large 优先于模态不支持判定，且含 multimodal 的 422 可选参数报错正常触发降级重试', async () => {
+    // HTTP 413（无论 JSON 或纯文本）即使正文含 multimodal/does not support multimodal 也必须归类为 context_too_large
+    const err413Json = classifyHttpFailure(
+      413,
+      JSON.stringify({ error: { message: 'Request too large: multimodal input rejected' } }),
+      new Headers()
+    );
+    expect(err413Json.code).toBe('context_too_large');
+
+    const err413Text = classifyHttpFailure(
+      413,
+      '413 Payload Too Large: multimodal image exceeds limit',
+      new Headers()
+    );
+    expect(err413Text.code).toBe('context_too_large');
+
+    const errCtxExceeded = classifyHttpFailure(
+      400,
+      JSON.stringify({ error: { code: 'context_length_exceeded', message: 'multimodal input rejected: too many tokens' } }),
+      new Headers()
+    );
+    expect(errCtxExceeded.code).toBe('context_too_large');
+
+    // 422 明确提示可选参数 response_format 在 multimodal 请求下不支持时，不误判为 fatal，正常走 1 次参数降级
+    const sentBodies: Array<Record<string, unknown>> = [];
+    const client = new DirectHttpModelClient({
+      protocol: 'openai_compatible',
+      baseUrl: 'https://api.deepseek.com/v1',
+      apiKey: 'sk-mock-422-mm',
+      model: 'deepseek-flash',
+      fetchImpl: async (_url, init) => {
+        sentBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        if (sentBodies.length === 1) {
+          return new Response(JSON.stringify({
+            error: { message: 'multimodal input does not support response_format' }
+          }), { status: 422, headers: { 'content-type': 'application/json' } });
+        }
+        return createSseResponse([
+          'data: {"choices":[{"delta":{"content":"{\\"ok\\":true,\\"value\\":42}"},"finish_reason":"stop"}]}\n\n'
+        ]);
+      }
+    });
+    const res = await client.generateStructured({
+      purpose: 'extract',
+      systemPrompt: '输出 JSON',
+      userPrompt: '测试 422 多模态可选参数降级',
+      schema: SimpleSchema
+    });
+    expect(res.data).toEqual({ ok: true, value: 42 });
+    expect(res.httpCallsMade).toBe(2);
+    expect(sentBodies[0]).toHaveProperty('response_format');
+    expect(sentBodies[1]).not.toHaveProperty('response_format');
+  });
+
+  it('extractServerMaxOutputTokens 精准解析服务端明示上限，并支持 Gemini maxOutputTokens 与首包 8192 对半降级', async () => {
+    expect(extractServerMaxOutputTokens('Valid range of max_tokens is [1, 4096]')).toBe(4_096);
+    expect(extractServerMaxOutputTokens('max_tokens must be <= 4096')).toBe(4_096);
+    expect(extractServerMaxOutputTokens('max_tokens must be at most 4096')).toBe(4_096);
+    expect(extractServerMaxOutputTokens('maxOutputTokens cannot exceed 4096')).toBe(4_096);
+    expect(extractServerMaxOutputTokens('Invalid request: maximum output tokens is 4,096')).toBe(4_096);
+    expect(extractServerMaxOutputTokens('max_tokens=16384 exceeds the maximum allowed value of 4096')).toBe(4_096);
+    expect(extractServerMaxOutputTokens('参数 max_tokens 超限，不能超过 4096')).toBe(4_096);
+    expect(extractServerMaxOutputTokens('max_tokens must be <= 64')).toBe(256);
+    expect(extractServerMaxOutputTokens('max_tokens must be <= 128000')).toBe(65_536);
+    expect(extractServerMaxOutputTokens('max_tokens: 8192 is invalid')).toBeNull();
+
+    // 1. Gemini maxOutputTokens 报错含明示上限 4096 时，精准降至 4096 并重试 1 次
+    const geminiBodies: Array<Record<string, unknown>> = [];
+    const geminiClient = new DirectHttpModelClient({
+      protocol: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: 'AIzaMockGeminiKey',
+      model: 'gemini-4-carbon',
+      fetchImpl: async (_url, init) => {
+        geminiBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        if (geminiBodies.length === 1) {
+          return new Response(JSON.stringify({
+            error: { message: 'Invalid value for generationConfig.maxOutputTokens: cannot exceed 4096' }
+          }), { status: 400, headers: { 'content-type': 'application/json' } });
+        }
+        return createSseResponse([
+          'data: {"candidates":[{"content":{"parts":[{"text":"{\\"ok\\":true,\\"value\\":12}"}]},"finishReason":"STOP"}]}\n\n'
+        ]);
+      }
+    });
+    const geminiRes = await geminiClient.generateStructured({
+      purpose: 'extract',
+      systemPrompt: '输出 JSON',
+      userPrompt: '测试 Gemini 上限降级',
+      maxOutputTokens: 32_768,
+      schema: SimpleSchema
+    });
+    expect(geminiRes.data).toEqual({ ok: true, value: 12 });
+    expect(geminiRes.httpCallsMade).toBe(2);
+    expect((geminiBodies[0]?.generationConfig as Record<string, unknown>)?.maxOutputTokens).toBe(32_768);
+    expect((geminiBodies[1]?.generationConfig as Record<string, unknown>)?.maxOutputTokens).toBe(4_096);
+
+    // 2. 首包已是 8192 且服务端未明示具体数字时，自动对半降至 4096 并重试 1 次
+    const halfBodies: Array<Record<string, unknown>> = [];
+    const halfClient = new DirectHttpModelClient({
+      protocol: 'openai_compatible',
+      baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      apiKey: 'sk-mock-qwen',
+      model: 'qwen3-vl-plus',
+      fetchImpl: async (_url, init) => {
+        halfBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        if (halfBodies.length === 1) {
+          return new Response(JSON.stringify({
+            error: { message: 'max_tokens is too large for this model' }
+          }), { status: 400, headers: { 'content-type': 'application/json' } });
+        }
+        return createSseResponse([
+          'data: {"choices":[{"delta":{"content":"{\\"ok\\":true,\\"value\\":24}"},"finish_reason":"stop"}]}\n\n'
+        ]);
+      }
+    });
+    const halfRes = await halfClient.generateStructured({
+      purpose: 'extract',
+      systemPrompt: '输出 JSON',
+      userPrompt: '测试 8192 对半降级',
+      maxOutputTokens: 32_768,
+      schema: SimpleSchema
+    });
+    expect(halfRes.data).toEqual({ ok: true, value: 24 });
+    expect(halfRes.httpCallsMade).toBe(2);
+    expect(halfBodies[0]?.max_tokens).toBe(8_192);
+    expect(halfBodies[1]?.max_tokens).toBe(4_096);
+  });
+
+  it('同步适配腾讯 TokenHub 域名与新 catalog 模型（hy4-flash/hy3-preview/deepseek-v4-pro/Qwen3-VL/GLM-4.6V/ernie-424b/gemini-4-carbon）', async () => {
+    const sampleImg = [{ mimeType: 'image/png', base64: 'AAAA' }];
+
+    // 腾讯 TokenHub 主域名与国际域名均归属 hunyuan，省略 stream_options 与 detail
+    for (const [baseUrl, model, expectedMax, expectRespFormatWithImg] of [
+      ['https://tokenhub.tencentmaas.com/v1', 'hy4-flash', 16_384, true],
+      ['https://tokenhub-intl.tencentmaas.com/v1', 'hy3-preview', 8_192, false]
+    ] as const) {
+      const caps = resolveProviderCapabilities('openai_compatible', baseUrl, model);
+      expect(caps.providerId).toBe('hunyuan');
+      expect(caps.maxOutputTokens).toBe(expectedMax);
+      expect(caps.supportsStreamOptions).toBe(false);
+      expect(caps.supportsImageDetail).toBe(false);
+
+      const payload = buildProtocolPayload({
+        protocol: 'openai_compatible',
+        baseUrl,
+        apiKey: 'sk-mock-tokenhub',
+        model,
+        systemPrompt: '输出 JSON',
+        userPrompt: '读图',
+        encodedImages: sampleImg,
+        maxOutputTokens: 32_768,
+        temperature: 0.1
+      });
+      expect(payload.body.max_tokens).toBe(expectedMax);
+      expect(payload.body).not.toHaveProperty('stream_options');
+      if (expectRespFormatWithImg) {
+        expect(payload.body.response_format).toEqual({ type: 'json_object' });
+      } else {
+        expect(payload.body).not.toHaveProperty('response_format');
+      }
+      const parts = (payload.body.messages as Array<{ content: unknown }>)[1]?.content as Array<Record<string, unknown>>;
+      expect(parts[1]?.image_url).toEqual({ url: 'data:image/png;base64,AAAA' });
+    }
+
+    // 新 catalog 其余模型上限核对
+    expect(resolveProviderCapabilities('openai_compatible', 'https://api.deepseek.com/v1', 'deepseek-v4-pro').maxOutputTokens).toBe(32_768);
+    expect(resolveProviderCapabilities('openai_compatible', 'https://api.siliconflow.cn/v1', 'Qwen/Qwen3-VL-32B-Instruct').maxOutputTokens).toBe(8_192);
+    expect(resolveProviderCapabilities('openai_compatible', 'https://api.siliconflow.cn/v1', 'Qwen/Qwen3-VL-8B-Instruct').maxOutputTokens).toBe(8_192);
+    expect(resolveProviderCapabilities('openai_compatible', 'https://api.siliconflow.cn/v1', 'zai-org/GLM-4.6V').maxOutputTokens).toBe(16_384);
+    expect(resolveProviderCapabilities('openai_compatible', 'https://qianfan.baidubce.com/v2', 'ernie-4.5-vl-424b-a47b').maxOutputTokens).toBe(8_192);
+    expect(resolveProviderCapabilities('gemini', 'https://generativelanguage.googleapis.com/v1beta', 'gemini-4-carbon').maxOutputTokens).toBe(32_768);
+
+    // deepseek-v4-pro 属于纯文本推理模型，带图调用同样在前置阶段直接拦截（0 次 fetch）
+    let fetchCalls = 0;
+    const dsV4Client = new DirectHttpModelClient({
+      protocol: 'openai_compatible',
+      baseUrl: 'https://api.deepseek.com/v1',
+      apiKey: 'sk-mock-dsv4',
+      model: 'deepseek-v4-pro',
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return createSseResponse([]);
+      }
+    });
+    await expect(
+      dsV4Client.generateStructured({
+        purpose: 'extract',
+        systemPrompt: '提取 JSON',
+        userPrompt: '读图',
+        images: [{ path: '/Users/example/nonexistent-v4.png', mimeType: 'image/png' }],
+        schema: SimpleSchema
+      })
+    ).rejects.toMatchObject({ code: 'fatal', retryable: false, httpCallsMade: 0 });
+    expect(fetchCalls).toBe(0);
   });
 });

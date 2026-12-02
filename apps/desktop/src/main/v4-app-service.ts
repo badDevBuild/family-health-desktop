@@ -189,6 +189,61 @@ function canonicalEndpointKey(protocol: V4ApiProtocol, baseUrl: string): string 
   return `v4h:${protocol}:${digest}`;
 }
 
+function extractOpenCodeProviders(cfg: {
+  model?: string | null;
+  assessModel?: string | null;
+  reviewModel?: string | null;
+}): string[] {
+  const providers = new Set<string>();
+  for (const raw of [cfg.model, cfg.assessModel, cfg.reviewModel]) {
+    const trimmed = raw?.trim() ?? '';
+    const slashIdx = trimmed.indexOf('/');
+    if (slashIdx > 0) {
+      const provider = trimmed.slice(0, slashIdx).trim().toLowerCase();
+      if (provider) providers.add(provider);
+    }
+  }
+  return [...providers].sort();
+}
+
+/** 构造用于知情同意校验的精确接收方端点键（HTTP 保持原 canonicalEndpointKey，CLI 额外绑定自定义可执行路径与 OpenCode 上游 provider） */
+function buildConsentEndpointKey(cfg: {
+  protocol: V4ApiProtocol;
+  baseUrl: string;
+  model?: string | null;
+  assessModel?: string | null;
+  reviewModel?: string | null;
+  cliExecutablePath?: string | null;
+}): string {
+  const baseKey = canonicalEndpointKey(cfg.protocol, cfg.baseUrl);
+  if (cfg.protocol !== 'cli_agent') {
+    return baseKey;
+  }
+  const suffixes: string[] = [];
+  const trimmedExecPath = cfg.cliExecutablePath?.trim() ?? '';
+  if (trimmedExecPath) {
+    const normalizedExecPath = trimmedExecPath.replace(/\\/g, '/');
+    const pathHash = createHash('sha256').update(normalizedExecPath).digest('hex').slice(0, 16);
+    suffixes.push(`bin=${pathHash}`);
+  }
+  const cliId = parseCliProviderFromBaseUrl(cfg.baseUrl);
+  if (cliId === 'opencode') {
+    const providers = extractOpenCodeProviders(cfg);
+    if (providers.length > 0) {
+      suffixes.push(`provider=${providers.join(',')}`);
+    }
+  }
+  if (suffixes.length === 0) {
+    return baseKey;
+  }
+  const combined = `${baseKey}|${suffixes.join('|')}`;
+  if (combined.length <= 120) {
+    return combined;
+  }
+  const digest = createHash('sha256').update(combined).digest('hex');
+  return `v4h:cli_agent:${digest}`;
+}
+
 function buildVaultProviderKey(protocol: V4ApiProtocol, baseUrl: string): string {
   return canonicalEndpointKey(protocol, baseUrl);
 }
@@ -567,7 +622,7 @@ export class V4AppService {
   private buildAiSettingsView(): V4AiSettingsView {
     const cfg = this.getStoredAiConfig();
     const consent = this.scrubLegacyConsentCredential();
-    const currentEndpoint = canonicalEndpointKey(cfg.protocol, cfg.baseUrl);
+    const currentEndpoint = buildConsentEndpointKey(cfg);
     const hasStoredApiKey = cfg.protocol === 'cli_agent'
       ? false
       : Boolean(this.getStoredApiKeyForConfig(cfg.protocol, cfg.baseUrl));
@@ -1277,6 +1332,14 @@ export class V4AppService {
     return { ok: true, data: this.buildAiSettingsView() };
   }
 
+  /** 异步获取模型设置：若本机 CLI 探测尚在进行或缓存过期则等待刷新完成后再返回最新状态 */
+  async getAiSettingsAsync(): Promise<V4Result<V4AiSettingsView>> {
+    if (this.cliDetector) {
+      await this.refreshDetectedClisAsync(false);
+    }
+    return this.getAiSettings();
+  }
+
   async saveAndTestAiSettings(rawInput: unknown): Promise<V4Result<V4AiSettingsView>> {
     const parsed = v4AiSaveAndTestInputSchema.safeParse(rawInput);
     if (!parsed.success) return fail('INVALID_INPUT', '请填写完整的模型接口地址与模型名称');
@@ -1368,7 +1431,7 @@ export class V4AppService {
       lastTestMessage,
       lastTestLatencyMs
     };
-    const nextEndpointKey = canonicalEndpointKey(nextCfg.protocol, nextCfg.baseUrl);
+    const nextEndpointKey = buildConsentEndpointKey(nextCfg);
     const prevProviderSecret = isCli ? null : this.vaultSecrets.getApiKey(providerKey);
     const prevLegacySecret = !isCli && legacyKey && legacyKey !== providerKey
       ? this.vaultSecrets.getApiKey(legacyKey)
@@ -1423,7 +1486,7 @@ export class V4AppService {
       // 提交前在事务内重新读取当前配置，避免异步连接测速交错导致基于过期配置误保留旧知情同意
       commitStoredCfg = this.store.jobs.getSetting<StoredAiConfig>(AI_SETTINGS_KEY);
       const prevEndpointKey = commitStoredCfg?.configured
-        ? canonicalEndpointKey(commitStoredCfg.protocol, commitStoredCfg.baseUrl)
+        ? buildConsentEndpointKey(commitStoredCfg)
         : null;
       const prevRecipient = commitStoredCfg?.configured ? commitStoredCfg.recipientLabel : null;
       if (prevEndpointKey !== nextEndpointKey || prevRecipient !== nextCfg.recipientLabel) {
@@ -1487,7 +1550,7 @@ export class V4AppService {
       return fail('INVALID_CLI_PROVIDER', '当前已保存的本机 CLI 地址不受支持，请在模型设置中重新选择');
     }
 
-    const currentEndpointKey = canonicalEndpointKey(cfg.protocol, cfg.baseUrl);
+    const currentEndpointKey = buildConsentEndpointKey(cfg);
     const effectiveKey = isCli
       ? ''
       : (this.getStoredApiKeyForConfig(cfg.protocol, cfg.baseUrl)
@@ -1515,7 +1578,7 @@ export class V4AppService {
       || consent.endpointKey !== currentEndpointKey
     ) {
       const safeConsentUrl = sanitizeEndpointUrlForDisplay(cfg.baseUrl);
-      const safeConsentKey = canonicalEndpointKey(cfg.protocol, safeConsentUrl);
+      const safeConsentKey = buildConsentEndpointKey({ ...cfg, baseUrl: safeConsentUrl });
       return fail(
         'CONSENT_REQUIRED',
         `即将向“${cfg.recipientLabel}”（${safeConsentUrl}）发送健康资料进行解读，请先确认知情同意`,

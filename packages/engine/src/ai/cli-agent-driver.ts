@@ -1,8 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process';
-import { accessSync, constants as fsConstants, readdirSync, statSync } from 'node:fs';
+import { accessSync, constants as fsConstants, readdirSync, readFileSync, statSync } from 'node:fs';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join, posix, win32 } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import {
   AI_CLI_PROVIDER_PRESETS,
   findCliProviderPreset,
@@ -27,12 +28,68 @@ const DEFAULT_CLI_TOTAL_MS = 300_000;
 const DEFAULT_CHECK_CONNECTION_MS = 45_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 5_000;
 const DEFAULT_KILL_GRACE_MS = 2_000;
+const EXIT_CLOSE_GRACE_MS = 150;
+const POST_SIGKILL_SETTLE_MS = 150;
 const PROBE_CACHE_TTL_MS = 30_000;
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024; // 16 MiB 防失控输出占满内存
+const MAX_PROBE_OUTPUT_BYTES = 32 * 1024;
+const MAX_SAFE_ARGV_BYTES_POSIX = 128 * 1024;
+const MAX_SAFE_ARGV_BYTES_WIN32 = 24 * 1024;
 
 // eslint-disable-next-line no-control-regex
 const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 const SEMVER_RE = /\bv?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b/;
+
+/** 跨平台安全系统环境变量白名单（严禁透传第三方 API Key 或无关敏感环境变量） */
+const BASE_SAFE_ENV_KEYS: readonly string[] = [
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  'TERM',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
+  'XDG_CACHE_HOME',
+  'XDG_STATE_HOME',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'NODE_EXTRA_CA_CERTS',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'no_proxy'
+];
+
+const WIN32_EXTRA_SAFE_ENV_KEYS: readonly string[] = [
+  'APPDATA',
+  'LOCALAPPDATA',
+  'USERPROFILE',
+  'SYSTEMROOT',
+  'COMSPEC',
+  'PATHEXT'
+];
+
+/** 仅放行当前目标 CLI 自有的 HOME/配置目录变量，不放行任何第三方 API Key 或跨厂路由变量 */
+const CLI_SPECIFIC_SAFE_ENV_KEYS: Readonly<Record<V4CliProviderId, readonly string[]>> = {
+  codex: ['CODEX_HOME'],
+  antigravity: ['ANTIGRAVITY_HOME', 'AGY_HOME'],
+  claude: ['CLAUDE_CONFIG_DIR'],
+  gemini: ['GEMINI_CLI_HOME'],
+  qwen: ['QWEN_HOME', 'QWEN_CODE_HOME'],
+  kimi: ['KIMI_HOME', 'KIMI_CONFIG_DIR'],
+  opencode: ['OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR'],
+  iflow: ['IFLOW_HOME'],
+  codebuddy: ['CODEBUDDY_HOME']
+};
 
 export interface CliProbeResult {
   ok: boolean;
@@ -53,7 +110,19 @@ export type CliSpawnFn = (
   options: SpawnOptionsWithoutStdio
 ) => ChildProcessWithoutNullStreams;
 
+export type KillProcessTreeFn = (
+  child: ChildProcessWithoutNullStreams,
+  signal: NodeJS.Signals
+) => void;
+
+export interface KillProcessTreeOptions {
+  platform?: NodeJS.Platform;
+  processKillImpl?: (pid: number, signal: NodeJS.Signals) => void;
+  spawnTaskkillImpl?: (command: string, args: readonly string[]) => void;
+}
+
 export interface BuildEnvOptions {
+  cliId?: V4CliProviderId;
   platform?: NodeJS.Platform;
   homeDir?: string;
   readdirSyncImpl?: (dirPath: string) => string[];
@@ -102,6 +171,7 @@ export interface CliAgentClientConfig {
   defaultConcurrency?: number;
   defaultTimeouts?: ModelTimeouts;
   spawnImpl?: CliSpawnFn;
+  killProcessTreeImpl?: KillProcessTreeFn;
   probeImpl?: CliProbeFn;
   env?: NodeJS.ProcessEnv;
   cwd?: string;
@@ -192,7 +262,7 @@ function readExistingPathEntries(
   return { existingKey, entries };
 }
 
-/** 构造跨平台补全 PATH 的 CLI 运行环境（不硬编码任何真实用户名） */
+/** 构造严格白名单过滤并跨平台补全 PATH 的 CLI 运行环境（不硬编码真实用户名，不透传无关密钥） */
 export function buildAugmentedCliEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
   options?: BuildEnvOptions
@@ -202,13 +272,41 @@ export function buildAugmentedCliEnv(
   const readdirImpl = options?.readdirSyncImpl ?? ((dirPath: string) => readdirSync(dirPath));
   const delimiter = platform === 'win32' ? ';' : ':';
 
-  const result: NodeJS.ProcessEnv = { ...baseEnv };
-  const { existingKey, entries } = readExistingPathEntries(baseEnv, platform);
+  const allowedKeys = new Set<string>(BASE_SAFE_ENV_KEYS);
+  if (platform === 'win32') {
+    for (const key of WIN32_EXTRA_SAFE_ENV_KEYS) {
+      allowedKeys.add(key);
+    }
+  }
+  if (options?.cliId) {
+    for (const key of CLI_SPECIFIC_SAFE_ENV_KEYS[options.cliId]) {
+      allowedKeys.add(key);
+    }
+  }
+
+  const allowedKeysLower = platform === 'win32'
+    ? new Set<string>([...allowedKeys].map((k) => k.toLowerCase()))
+    : null;
+
+  const result: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) continue;
+    if (key.toLowerCase() === 'path') continue;
+    if (platform === 'win32') {
+      if (allowedKeysLower?.has(key.toLowerCase())) {
+        result[key] = value;
+      }
+    } else if (allowedKeys.has(key)) {
+      result[key] = value;
+    }
+  }
+
+  const { entries } = readExistingPathEntries(baseEnv, platform);
 
   const extraDirs: string[] = [];
   if (platform === 'win32') {
-    const userProfile = baseEnv.USERPROFILE?.trim() || homeDir;
-    const appData = baseEnv.APPDATA?.trim() || win32.join(userProfile, 'AppData', 'Roaming');
+    const userProfile = result.USERPROFILE?.trim() || baseEnv.USERPROFILE?.trim() || homeDir;
+    const appData = result.APPDATA?.trim() || baseEnv.APPDATA?.trim() || win32.join(userProfile, 'AppData', 'Roaming');
     extraDirs.push(
       win32.join(appData, 'npm'),
       win32.join(userProfile, '.local', 'bin'),
@@ -248,14 +346,11 @@ export function buildAugmentedCliEnv(
   for (const dir of entries) addEntry(dir);
   for (const dir of extraDirs) addEntry(dir);
 
-  if (existingKey && existingKey !== 'PATH') {
-    delete result[existingKey];
-  }
   result.PATH = merged.join(delimiter);
   return result;
 }
 
-/** 校验可执行文件路径是否为常规可执行文件（拒绝空路径、目录与不可执行文件） */
+/** 校验可执行文件路径是否为常规可执行文件（拒绝空路径、目录与不可执行文件，返回脱敏安全诊断） */
 export function validateCliExecutablePath(
   targetPath: string,
   options?: ValidatePathOptions
@@ -265,7 +360,7 @@ export function validateCliExecutablePath(
     return { valid: false, reason: '自定义可执行文件路径不能为空' };
   }
   if (trimmed.includes('\0')) {
-    return { valid: false, reason: '可执行文件路径包含非法空字符' };
+    return { valid: false, reason: '可执行文件路径包含非法字符' };
   }
 
   const platform = options?.platform ?? process.platform;
@@ -279,28 +374,28 @@ export function validateCliExecutablePath(
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
     if (code === 'ENOENT') {
-      return { valid: false, reason: `指定的路径不存在：${trimmed}` };
+      return { valid: false, reason: '指定的可执行文件不存在' };
     }
     if (code === 'EACCES') {
-      return { valid: false, reason: `无权限访问指定路径：${trimmed}` };
+      return { valid: false, reason: '无权限访问指定的可执行文件' };
     }
-    return { valid: false, reason: `无法读取指定路径状态：${trimmed}` };
+    return { valid: false, reason: '无法读取指定的可执行文件状态' };
   }
 
   if (!info.isFile()) {
-    return { valid: false, reason: `可执行路径必须是常规文件，不能是目录：${trimmed}` };
+    return { valid: false, reason: '可执行路径必须是常规文件，不能是目录' };
   }
 
   if (platform !== 'win32') {
     const hasExecBit = (info.mode & 0o111) !== 0;
     if (!hasExecBit) {
-      return { valid: false, reason: `指定文件缺少可执行权限：${trimmed}` };
+      return { valid: false, reason: '指定文件缺少可执行权限' };
     }
     if (!useCustomStatOnly) {
       try {
         accessFn(trimmed, fsConstants.X_OK);
       } catch {
-        return { valid: false, reason: `当前用户对该文件没有可执行权限：${trimmed}` };
+        return { valid: false, reason: '当前用户对该文件没有可执行权限' };
       }
     }
   }
@@ -324,112 +419,472 @@ function extractVersionString(stdout: string, stderr: string): string | null {
   return first ? first.slice(0, 48) : null;
 }
 
-/** 默认轻量探测：以 shell:false 运行 `<candidate> --version`，超时按 SIGTERM -> SIGKILL 终止 */
-async function defaultProbeExecutable(
-  executablePath: string,
+/**
+ * 将 CLI 探测失败输出归一为固定安全的错误类型文案：
+ * 彻底禁止将原始 stderr 文本、堆栈、绝对路径或潜在凭据写入诊断或 IPC 视图。
+ */
+export function extractProbeErrorReason(
+  stderr: string,
+  stdout: string,
+  exitCode: number | null
+): string {
+  const lower = `${stripAnsi(stderr)}\n${stripAnsi(stdout)}`.toLowerCase();
+
+  if (/(?:enoent|cannot find module|err_module_not_found|missing optional dependency|missing native binary|command not found|not recognized as an internal)/.test(lower)) {
+    return '缺少运行依赖或安装不完整';
+  }
+  if (/(?:eacces|permission denied|access is denied)/.test(lower)) {
+    return '缺少可执行权限';
+  }
+  if (/(?:syntaxerror|typeerror|referenceerror|err_require_esm|unsupported node|node\.js version)/.test(lower)) {
+    return '脚本运行异常或 Node 运行环境不兼容';
+  }
+  if (/(?:bad cpu type|exec format error|enoexec|cannot execute binary)/.test(lower)) {
+    return '可执行文件架构与当前系统不兼容';
+  }
+  if (/(?:timed out|timeout|etimedout)/.test(lower)) {
+    return '版本探测超时';
+  }
+  if (/\be2big\b/.test(lower)) {
+    return '命令行参数长度超限';
+  }
+  if (/\beinval\b/.test(lower)) {
+    return '当前平台不支持直接启动该脚本格式';
+  }
+  return exitCode !== null ? `版本探测异常（退出码 ${exitCode}）` : '版本探测未能正常执行';
+}
+
+function classifySpawnErrnoSafeMessage(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  if (code === 'ENOENT') return '找不到候选可执行文件';
+  if (code === 'EACCES') return '缺少可执行权限';
+  if (code === 'ENOEXEC') return '可执行文件格式与当前系统不兼容';
+  if (code === 'EINVAL') return '当前平台不支持直接启动该脚本格式';
+  if (code === 'E2BIG') return '命令行参数长度超限';
+  return '无法启动候选程序';
+}
+
+export interface PrepareSpawnTargetOptions {
+  platform?: NodeJS.Platform;
+  nodeExecPath?: string;
+  readFileSyncImpl?: (filePath: string, encoding: 'utf8') => string;
+  statSyncImpl?: (targetPath: string) => FileStatLike;
+}
+
+export type PreparedSpawnTarget =
+  | { ok: true; command: string; args: string[] }
+  | { ok: false; reason: string };
+
+/**
+ * 解析 Windows npm/pnpm `.cmd`/`.bat` shim 中指向的相对 `.js`/`.mjs`/`.cjs` 入口，
+ * 严禁在 `win32` 下对 `.cmd`/`.bat` 使用 `shell: true` 或盲传 `shell: false`。
+ */
+export function resolveWindowsCmdShimTarget(
+  shimPath: string,
+  options?: Pick<PrepareSpawnTargetOptions, 'readFileSyncImpl' | 'statSyncImpl'>
+): string | null {
+  const readFn = options?.readFileSyncImpl ?? ((p: string, enc: 'utf8') => readFileSync(p, enc));
+  const statFn = options?.statSyncImpl ?? ((p: string) => statSync(p));
+
+  let content: string;
+  try {
+    content = readFn(shimPath, 'utf8').slice(0, 16_384);
+  } catch {
+    return null;
+  }
+
+  // 常见 npm/pnpm cmd-shim 形式："%dp0%\node_modules\@scope\pkg\bin\cli.js" 或 "%~dp0\..\pkg\bin\cli.mjs"
+  const pattern = /["']%(?:~?dp0|basedir)%\\([^"'\r\n<>|&^;]+?\.(?:m?c?js))["']/gi;
+  const shimDir = win32.dirname(shimPath);
+
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(content)) !== null) {
+    const relTarget = match[1]?.trim();
+    if (!relTarget || relTarget.includes('\0') || relTarget.includes('%')) {
+      continue;
+    }
+    const resolvedPath = win32.resolve(shimDir, relTarget);
+    try {
+      if (statFn(resolvedPath).isFile()) {
+        return resolvedPath;
+      }
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+/** 根据目标平台将可执行路径转换为可安全通过 `shell: false` 启动的 `(command, args)` */
+export function prepareSpawnTarget(
+  execPath: string,
   args: readonly string[],
-  options: { env: NodeJS.ProcessEnv; timeoutMs: number }
-): Promise<CliProbeResult> {
-  return new Promise<CliProbeResult>((resolve) => {
+  options?: PrepareSpawnTargetOptions
+): PreparedSpawnTarget {
+  const platform = options?.platform ?? process.platform;
+  if (platform === 'win32' && /\.(?:cmd|bat)$/i.test(execPath)) {
+    const jsEntry = resolveWindowsCmdShimTarget(execPath, options);
+    if (!jsEntry) {
+      return {
+        ok: false,
+        reason: 'Windows 批处理脚本不支持无 shell 直接执行，无法解析其 Node 入口'
+      };
+    }
+    return {
+      ok: true,
+      command: options?.nodeExecPath ?? process.execPath,
+      args: [jsEntry, ...args]
+    };
+  }
+  return {
+    ok: true,
+    command: execPath,
+    args: [...args]
+  };
+}
+
+function computeArgvByteLength(args: readonly string[]): number {
+  let total = 0;
+  for (const arg of args) {
+    total += Buffer.byteLength(arg, 'utf8') + 1;
+  }
+  return total;
+}
+
+function destroyChildStdio(child: ChildProcessWithoutNullStreams): void {
+  try {
+    child.stdin?.destroy();
+  } catch {
+    // 忽略已销毁流
+  }
+  try {
+    child.stdout?.destroy();
+  } catch {
+    // 忽略已销毁流
+  }
+  try {
+    child.stderr?.destroy();
+  } catch {
+    // 忽略已销毁流
+  }
+}
+
+/** 跨平台清理整棵子进程树（POSIX 杀独立进程组 `-pid`，Windows 调用 `taskkill /T /F /PID`） */
+export function defaultKillProcessTree(
+  child: ChildProcessWithoutNullStreams,
+  signal: NodeJS.Signals,
+  options?: KillProcessTreeOptions
+): void {
+  const platform = options?.platform ?? process.platform;
+  const pid = child.pid;
+
+  if (platform === 'win32') {
+    if (typeof pid === 'number' && pid > 0) {
+      const args = ['/T', '/F', '/PID', String(pid)];
+      if (options?.spawnTaskkillImpl) {
+        try {
+          options.spawnTaskkillImpl('taskkill', args);
+        } catch {
+          // 回退到直接结束子进程
+        }
+      } else {
+        try {
+          const killer = spawn('taskkill', args, {
+            shell: false,
+            stdio: 'ignore'
+          });
+          killer.on('error', () => {
+            // 忽略 taskkill 不可用
+          });
+          killer.unref();
+        } catch {
+          // 忽略启动失败
+        }
+      }
+    }
+    try {
+      child.kill(signal);
+    } catch {
+      // 进程可能已退出
+    }
+    return;
+  }
+
+  if (typeof pid === 'number' && pid > 0) {
+    const killFn = options?.processKillImpl ?? ((targetPid: number, sig: NodeJS.Signals) => {
+      process.kill(targetPid, sig);
+    });
+    try {
+      killFn(-pid, signal);
+      return;
+    } catch {
+      // 进程组不存在或非组长时回退到直接终止子进程
+    }
+  }
+
+  try {
+    child.kill(signal);
+  } catch {
+    // 进程可能已退出
+  }
+}
+
+interface ManagedChildRunResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  aborted: boolean;
+  spawnError: NodeJS.ErrnoException | null;
+}
+
+/**
+ * 探测与正式调用共用的安全子进程执行内核：
+ * - 先初始化全部定时器变量再启动子进程，根除同步抛错 TDZ 风险
+ * - POSIX 启用 detached: true + 整棵进程组清理（SIGTERM -> SIGKILL + destroy stdio + exit/兜底收尾）
+ * - 使用 StringDecoder('utf8') 避免多字节 UTF-8 跨块拆断乱码
+ */
+async function runManagedChildProcess(params: {
+  command: string;
+  args: readonly string[];
+  cwd?: string;
+  env: NodeJS.ProcessEnv;
+  stdinText: string | null;
+  timeoutMs: number;
+  killGraceMs: number;
+  maxOutputBytes: number;
+  startAt: number;
+  signal?: AbortSignal;
+  onProgress?: (event: { receivedBytes: number; elapsedMs: number }) => void;
+  spawnImpl: CliSpawnFn;
+  killProcessTreeImpl: KillProcessTreeFn;
+}): Promise<ManagedChildRunResult> {
+  return new Promise<ManagedChildRunResult>((resolve) => {
     let settled = false;
     let timedOut = false;
+    let aborted = false;
     let stdout = '';
     let stderr = '';
-    let killTimer: ReturnType<typeof setTimeout> | null = null;
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let receivedBytes = 0;
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
 
-    const finish = (result: CliProbeResult) => {
+    // 在任何回调或 spawn 调用前预先声明所有定时器，根除同步抛错引发的 TDZ ReferenceError
+    let totalTimer: ReturnType<typeof setTimeout> | null = null;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+    let exitFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    let postKillSettleTimer: ReturnType<typeof setTimeout> | null = null;
+    let onAbort: (() => void) | null = null;
+
+    const finish = (
+      exitCode: number | null,
+      spawnError: NodeJS.ErrnoException | null
+    ) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timeoutTimer);
+      if (totalTimer) clearTimeout(totalTimer);
       if (killTimer) clearTimeout(killTimer);
-      resolve(result);
+      if (exitFallbackTimer) clearTimeout(exitFallbackTimer);
+      if (postKillSettleTimer) clearTimeout(postKillSettleTimer);
+      if (onAbort && params.signal) {
+        params.signal.removeEventListener('abort', onAbort);
+      }
+      // 刷新 StringDecoder 末尾残留字节，防止多字节字符丢失
+      const stdoutTail = stdoutDecoder.end();
+      if (stdoutTail && stdoutBytes < params.maxOutputBytes) {
+        stdout += stdoutTail;
+      }
+      const stderrTail = stderrDecoder.end();
+      if (stderrTail && stderrBytes < params.maxOutputBytes) {
+        stderr += stderrTail;
+      }
+      resolve({ stdout, stderr, exitCode, timedOut, aborted, spawnError });
     };
 
     let child: ChildProcessWithoutNullStreams;
     try {
-      child = spawn(executablePath, [...args], {
+      // 安全底线：严禁使用 shell: true，所有参数经数组直传；POSIX 启用 detached: true 便于整组清理
+      child = params.spawnImpl(params.command, params.args, {
         shell: false,
-        env: options.env,
+        ...(process.platform !== 'win32' ? { detached: true } : {}),
+        ...(params.cwd ? { cwd: params.cwd } : {}),
+        env: params.env,
         stdio: ['pipe', 'pipe', 'pipe']
       });
     } catch (error) {
-      finish({
-        ok: false,
-        version: null,
-        exitCode: null,
-        errorMessage: error instanceof Error ? error.message : '无法启动候选程序'
-      });
+      finish(null, error as NodeJS.ErrnoException);
       return;
     }
 
+    const terminateChild = () => {
+      params.killProcessTreeImpl(child, 'SIGTERM');
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          params.killProcessTreeImpl(child, 'SIGKILL');
+          destroyChildStdio(child);
+          postKillSettleTimer = setTimeout(() => {
+            finish(null, null);
+          }, POST_SIGKILL_SETTLE_MS);
+        }, params.killGraceMs);
+      }
+    };
+
+    onAbort = () => {
+      aborted = true;
+      terminateChild();
+    };
+
+    if (params.signal) {
+      params.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    totalTimer = setTimeout(() => {
+      timedOut = true;
+      terminateChild();
+    }, params.timeoutMs);
+
     child.stdin.on('error', () => {
-      // 忽略早退导致的 EPIPE
+      // 子进程提前退出时忽略 EPIPE
     });
+    if (params.stdinText !== null) {
+      child.stdin.write(params.stdinText, 'utf8');
+    }
     child.stdin.end();
 
     child.stdout.on('data', (chunk: Buffer | string) => {
-      if (stdout.length < 16_384) {
-        stdout += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      const byteLen = typeof chunk === 'string' ? Buffer.byteLength(chunk, 'utf8') : chunk.length;
+      receivedBytes += byteLen;
+      if (stdoutBytes < params.maxOutputBytes) {
+        stdoutBytes += byteLen;
+        stdout += typeof chunk === 'string' ? chunk : stdoutDecoder.write(chunk);
       }
-    });
-    child.stderr.on('data', (chunk: Buffer | string) => {
-      if (stderr.length < 16_384) {
-        stderr += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-      }
+      params.onProgress?.({ receivedBytes, elapsedMs: Date.now() - params.startAt });
     });
 
-    const timeoutTimer = setTimeout(() => {
-      timedOut = true;
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // 进程可能已退出
+    child.stderr.on('data', (chunk: Buffer | string) => {
+      const byteLen = typeof chunk === 'string' ? Buffer.byteLength(chunk, 'utf8') : chunk.length;
+      receivedBytes += byteLen;
+      if (stderrBytes < params.maxOutputBytes) {
+        stderrBytes += byteLen;
+        stderr += typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk);
       }
-      killTimer = setTimeout(() => {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // 忽略已退出进程
-        }
-      }, 1_000);
-    }, options.timeoutMs);
+      params.onProgress?.({ receivedBytes, elapsedMs: Date.now() - params.startAt });
+    });
 
     child.on('error', (err) => {
-      finish({
-        ok: false,
-        version: null,
-        exitCode: null,
-        errorMessage: err.message
-      });
+      finish(null, err as NodeJS.ErrnoException);
+    });
+
+    child.on('exit', (code) => {
+      if (timedOut || aborted) {
+        destroyChildStdio(child);
+        finish(code, null);
+        return;
+      }
+      // 正常退出时给管道短暂排空窗口；若孙进程占用 stdout 拖住 close，则兜底销毁 stdio 收尾
+      if (!exitFallbackTimer) {
+        exitFallbackTimer = setTimeout(() => {
+          destroyChildStdio(child);
+          finish(code, null);
+        }, EXIT_CLOSE_GRACE_MS);
+      }
     });
 
     child.on('close', (code) => {
-      if (timedOut) {
-        finish({
-          ok: false,
-          version: null,
-          exitCode: code,
-          errorMessage: '版本探测超时'
-        });
-        return;
-      }
-      if (code === 0) {
-        finish({
-          ok: true,
-          version: extractVersionString(stdout, stderr),
-          exitCode: 0
-        });
-      } else {
-        const reason = stripAnsi(stderr || stdout).trim().split(/\r?\n/)[0]?.slice(0, 120) || `退出码 ${String(code)}`;
-        finish({
-          ok: false,
-          version: null,
-          exitCode: code,
-          errorMessage: reason
-        });
-      }
+      finish(code, null);
     });
   });
+}
+
+export interface DefaultProbeOptions {
+  env: NodeJS.ProcessEnv;
+  timeoutMs: number;
+  killGraceMs?: number;
+  platform?: NodeJS.Platform;
+  spawnImpl?: CliSpawnFn;
+  killProcessTreeImpl?: KillProcessTreeFn;
+  readFileSyncImpl?: (filePath: string, encoding: 'utf8') => string;
+  statSyncImpl?: (targetPath: string) => FileStatLike;
+  nodeExecPath?: string;
+}
+
+/** 默认轻量探测：与正式调用共用进程树清理、StringDecoder 与 Windows `.cmd` 安全解析 */
+export async function defaultProbeExecutable(
+  executablePath: string,
+  args: readonly string[],
+  options: DefaultProbeOptions
+): Promise<CliProbeResult> {
+  const prepared = prepareSpawnTarget(executablePath, args, {
+    ...(options.platform ? { platform: options.platform } : {}),
+    ...(options.readFileSyncImpl ? { readFileSyncImpl: options.readFileSyncImpl } : {}),
+    ...(options.statSyncImpl ? { statSyncImpl: options.statSyncImpl } : {}),
+    ...(options.nodeExecPath ? { nodeExecPath: options.nodeExecPath } : {})
+  });
+  if (!prepared.ok) {
+    return {
+      ok: false,
+      version: null,
+      exitCode: null,
+      errorMessage: prepared.reason
+    };
+  }
+
+  const spawnImpl: CliSpawnFn = options.spawnImpl ?? ((cmd, argv, opts) => spawn(cmd, [...argv], opts));
+  const killProcessTreeImpl: KillProcessTreeFn = options.killProcessTreeImpl
+    ?? (options.spawnImpl
+      ? (child, signal) => {
+          try {
+            child.kill(signal);
+          } catch {
+            // 进程可能已退出
+          }
+        }
+      : (child, signal) => defaultKillProcessTree(child, signal));
+
+  const runResult = await runManagedChildProcess({
+    command: prepared.command,
+    args: prepared.args,
+    env: options.env,
+    stdinText: null,
+    timeoutMs: options.timeoutMs,
+    killGraceMs: options.killGraceMs ?? 1_000,
+    maxOutputBytes: MAX_PROBE_OUTPUT_BYTES,
+    startAt: Date.now(),
+    spawnImpl,
+    killProcessTreeImpl
+  });
+
+  if (runResult.timedOut) {
+    return {
+      ok: false,
+      version: null,
+      exitCode: runResult.exitCode,
+      errorMessage: '版本探测超时'
+    };
+  }
+  if (runResult.spawnError) {
+    return {
+      ok: false,
+      version: null,
+      exitCode: null,
+      errorMessage: classifySpawnErrnoSafeMessage(runResult.spawnError)
+    };
+  }
+  if (runResult.exitCode === 0) {
+    return {
+      ok: true,
+      version: extractVersionString(runResult.stdout, runResult.stderr),
+      exitCode: 0
+    };
+  }
+  return {
+    ok: false,
+    version: null,
+    exitCode: runResult.exitCode,
+    errorMessage: extractProbeErrorReason(runResult.stderr, runResult.stdout, runResult.exitCode)
+  };
 }
 
 async function runCachedProbe(
@@ -446,9 +901,15 @@ async function runCachedProbe(
     }
   }
 
-  const probeFn = options?.probeImpl ?? defaultProbeExecutable;
   const timeoutMs = options?.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
-  const result = await probeFn(candidatePath, ['--version'], { env, timeoutMs });
+  const result = options?.probeImpl
+    ? await options.probeImpl(candidatePath, ['--version'], { env, timeoutMs })
+    : await defaultProbeExecutable(candidatePath, ['--version'], {
+        env,
+        timeoutMs,
+        ...(options?.platform ? { platform: options.platform } : {}),
+        ...(options?.statSyncImpl ? { statSyncImpl: options.statSyncImpl } : {})
+      });
   probeCache.set(candidatePath, {
     expiresAt: now + PROBE_CACHE_TTL_MS,
     result
@@ -540,6 +1001,7 @@ export async function resolveCliExecutable(
   const homeDir = options?.homeDir ?? homedir();
   const cwd = options?.cwd ?? process.cwd();
   const augmentedEnv = buildAugmentedCliEnv(options?.env ?? process.env, {
+    cliId,
     platform,
     homeDir,
     ...(options?.readdirSyncImpl ? { readdirSyncImpl: options.readdirSyncImpl } : {})
@@ -576,14 +1038,15 @@ export async function resolveCliExecutable(
         skippedCandidates: []
       };
     }
+    const safeReason = probe.errorMessage ?? '版本探测失败';
     return {
       cliId,
       commandName: preset.commandName,
       installed: false,
       executablePath: null,
       version: null,
-      diagnostic: `自定义可执行文件探测失败（${probe.errorMessage ?? `退出码 ${String(probe.exitCode)}`}）：${check.normalizedPath}`,
-      skippedCandidates: [{ path: check.normalizedPath, reason: probe.errorMessage ?? '探测失败' }]
+      diagnostic: `自定义可执行文件探测失败（${safeReason}）`,
+      skippedCandidates: [{ path: check.normalizedPath, reason: safeReason }]
     };
   }
 
@@ -696,12 +1159,6 @@ function buildCombinedPrompt(
   return parts.join('\n\n');
 }
 
-function appendStagedPathsToUserPrompt(userPrompt: string, stagedPaths: readonly string[]): string {
-  if (stagedPaths.length === 0) return userPrompt;
-  const list = stagedPaths.map((filePath, index) => `- 第 ${index + 1} 张图片：${filePath}`).join('\n');
-  return `${userPrompt.trim()}\n\n[本批待读取图片路径（仅限读取以下文件）]\n${list}`;
-}
-
 /** 为 9 款 CLI 精确构造命令参数、stdin 文本与独立输出文件路径 */
 export function buildCliCommandSpec(params: {
   cliId: V4CliProviderId;
@@ -745,33 +1202,37 @@ export function buildCliCommandSpec(params: {
     }
 
     case 'antigravity': {
+      // 本机 agy 实测验证：使用 --input-format stream-json --output-format stream-json 经 stdin 传入
+      // {"event":"user","message":{"content":...}}，使全部提示词完全不进入 argv，且始终启用 --sandbox、
+      // 严禁 --mode accept-edits 与 --dangerously-skip-permissions。
       const combinedPrompt = buildCombinedPrompt(params.systemPrompt, params.userPrompt, staged, staged.length > 0);
+      const readonlyGuard = staged.length > 0
+        ? `${combinedPrompt}\n\n[只读约束] 仅限只读查看上述暂存目录内的图片文件，严禁修改/新建任何文件或访问该目录之外的路径。`
+        : combinedPrompt;
       const args: string[] = [
-        '-p',
-        combinedPrompt,
+        '--input-format',
+        'stream-json',
         '--output-format',
-        'json',
+        'stream-json',
         '--disable-slash-commands',
         '--print-timeout',
-        `${timeoutSec}s`
+        `${timeoutSec}s`,
+        '--sandbox'
       ];
       if (staged.length > 0) {
-        args.push(
-          '--add-dir',
-          params.tempWorkDir,
-          '--mode',
-          'accept-edits',
-          '--dangerously-skip-permissions',
-          '--sandbox'
-        );
+        args.push('--add-dir', params.tempWorkDir);
       }
       if (model) {
         args.push('--model', model);
       }
-      return { args, stdinText: null, outFile: null };
+      const streamInputLine = `${JSON.stringify({ event: 'user', message: { content: readonlyGuard } })}\n`;
+      return { args, stdinText: streamInputLine, outFile: null };
     }
 
     case 'claude': {
+      // systemPrompt 与 userPrompt 合并经 stdin 发送，不再经 --system-prompt 暴露进 argv；
+      // 带图模式采用最小只读权限 --permission-mode dontAsk + Read(<tempWorkDir>/**)，严禁 bypassPermissions。
+      const combinedPrompt = buildCombinedPrompt(params.systemPrompt, params.userPrompt, staged, staged.length > 0);
       const args: string[] = [
         '-p',
         '--output-format',
@@ -784,32 +1245,32 @@ export function buildCliCommandSpec(params: {
           '--tools',
           'Read',
           '--allowedTools',
-          'Read',
+          `Read(${params.tempWorkDir}/**)`,
           '--permission-mode',
-          'bypassPermissions',
+          'dontAsk',
           '--add-dir',
           params.tempWorkDir
         );
       } else {
         args.push('--tools', '');
       }
-      args.push('--system-prompt', params.systemPrompt);
       if (model) {
         args.push('--model', model);
       }
       return {
         args,
-        stdinText: appendStagedPathsToUserPrompt(params.userPrompt, staged),
+        stdinText: combinedPrompt,
         outFile: null
       };
     }
 
     case 'gemini': {
+      // 本机 gemini --help 明确支持 -p/--prompt 与 stdin 拼接，长 prompt 改走 stdin 规避 ARG_MAX/E2BIG
       const combinedPrompt = buildCombinedPrompt(params.systemPrompt, params.userPrompt, staged, staged.length > 0);
       return {
         args: [
           '-p',
-          combinedPrompt,
+          '',
           '-o',
           'json',
           '--approval-mode',
@@ -817,22 +1278,23 @@ export function buildCliCommandSpec(params: {
           ...(staged.length > 0 ? ['--include-directories', params.tempWorkDir] : []),
           ...(model ? ['-m', model] : [])
         ],
-        stdinText: null,
+        stdinText: combinedPrompt,
         outFile: null
       };
     }
 
     case 'qwen': {
+      // Qwen Code CLI 沿用 gemini-cli 的 -p + stdin 机制，长 prompt 改走 stdin 规避 ARG_MAX/E2BIG
       const combinedPrompt = buildCombinedPrompt(params.systemPrompt, params.userPrompt, staged, staged.length > 0);
       return {
         args: [
           '-p',
-          combinedPrompt,
+          '',
           '-o',
           'json',
           ...(model ? ['-m', model] : [])
         ],
-        stdinText: null,
+        stdinText: combinedPrompt,
         outFile: null
       };
     }
@@ -854,6 +1316,7 @@ export function buildCliCommandSpec(params: {
     }
 
     case 'opencode': {
+      // 以 `--` 截断 yargs `-f` 数组选项并经 stdin 传入 prompt，避免 `-f` 吞掉末尾位置参数及大提示入 argv
       const combinedPrompt = buildCombinedPrompt(params.systemPrompt, params.userPrompt, staged, false);
       const fileFlags = staged.flatMap((filePath) => ['-f', filePath]);
       return {
@@ -863,9 +1326,9 @@ export function buildCliCommandSpec(params: {
           'json',
           ...(model ? ['-m', model] : []),
           ...fileFlags,
-          combinedPrompt
+          '--'
         ],
-        stdinText: null,
+        stdinText: combinedPrompt,
         outFile: null
       };
     }
@@ -1025,6 +1488,16 @@ export function classifyCliFailure(params: {
     });
   }
 
+  if (spawnErrorCode === 'E2BIG' || /\be2big\b/.test(lower)) {
+    return new ModelError({
+      code: 'context_too_large',
+      retryable: false,
+      safeMessage: `${preset.label} 输入内容超出操作系统命令行参数长度上限（E2BIG），需自动拆小页组或精简内容后重试`,
+      ...(httpCallsMade !== undefined ? { httpCallsMade } : {}),
+      cause
+    });
+  }
+
   if (spawnErrorCode === 'ENOENT' || spawnErrorCode === 'EACCES') {
     return new ModelError({
       code: 'fatal',
@@ -1154,7 +1627,30 @@ export function unwrapCliOutput(params: {
     }
 
     case 'antigravity': {
-      const envelope = tryParseJsonObject(cleanStdout);
+      // 优先解析 stream-json NDJSON 的终态 {"event":"result","result":{...}}，同时向后兼容单 JSON 外壳
+      const lines = cleanStdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+      let envelope: Record<string, unknown> | null = null;
+
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        const line = lines[i];
+        if (!line || !line.startsWith('{')) continue;
+        try {
+          const parsed: unknown = JSON.parse(line);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+          const obj = parsed as Record<string, unknown>;
+          if (obj.event === 'result' && obj.result && typeof obj.result === 'object' && !Array.isArray(obj.result)) {
+            envelope = obj.result as Record<string, unknown>;
+            break;
+          }
+        } catch {
+          continue;
+        }
+      }
+
+      if (!envelope) {
+        envelope = tryParseJsonObject(cleanStdout);
+      }
+
       if (!envelope) {
         throw classifyCliFailure({
           preset,
@@ -1375,6 +1871,7 @@ export class CliAgentModelClient implements ModelClient {
   private readonly preset: AiCliProviderPreset;
   private readonly configuredModel: string;
   private readonly spawnImpl: CliSpawnFn;
+  private readonly killProcessTreeImpl: KillProcessTreeFn;
   private readonly killGraceMs: number;
 
   constructor(config: CliAgentClientConfig) {
@@ -1395,6 +1892,16 @@ export class CliAgentModelClient implements ModelClient {
     this.modelId = resolvedModel || 'default';
     this.defaultConcurrency = config.defaultConcurrency ?? 1;
     this.spawnImpl = config.spawnImpl ?? ((cmd, args, opts) => spawn(cmd, [...args], opts));
+    this.killProcessTreeImpl = config.killProcessTreeImpl
+      ?? (config.spawnImpl
+        ? (child, signal) => {
+            try {
+              child.kill(signal);
+            } catch {
+              // 进程可能已退出
+            }
+          }
+        : (child, signal) => defaultKillProcessTree(child, signal));
     this.killGraceMs = config.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
   }
 
@@ -1450,119 +1957,45 @@ export class CliAgentModelClient implements ModelClient {
       });
     }
 
-    const rawResult = await new Promise<{
-      stdout: string;
-      stderr: string;
-      exitCode: number | null;
-      timedOut: boolean;
-      aborted: boolean;
-      spawnError: NodeJS.ErrnoException | null;
-    }>((resolve) => {
-      let settled = false;
-      let timedOut = false;
-      let aborted = false;
-      let stdout = '';
-      let stderr = '';
-      let receivedBytes = 0;
-      let killTimer: ReturnType<typeof setTimeout> | null = null;
-
-      let child: ChildProcessWithoutNullStreams;
-      try {
-        // 安全底线：严禁使用 shell: true，所有参数通过数组直传，cwd 限定在空隔离临时目录
-        child = this.spawnImpl(execPath, spec.args, {
-          shell: false,
-          cwd: tempWorkDir,
-          env: augmentedEnv,
-          stdio: ['pipe', 'pipe', 'pipe']
-        });
-      } catch (error) {
-        resolve({
-          stdout: '',
-          stderr: error instanceof Error ? error.message : '',
-          exitCode: null,
-          timedOut: false,
-          aborted: false,
-          spawnError: error as NodeJS.ErrnoException
-        });
-        return;
-      }
-
-      const terminateChild = () => {
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          // 进程可能已退出
-        }
-        if (!killTimer) {
-          killTimer = setTimeout(() => {
-            try {
-              child.kill('SIGKILL');
-            } catch {
-              // 忽略已退出进程
-            }
-          }, this.killGraceMs);
-        }
-      };
-
-      const onAbort = () => {
-        aborted = true;
-        terminateChild();
-      };
-
-      if (signal) {
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
-
-      const totalTimer = setTimeout(() => {
-        timedOut = true;
-        terminateChild();
-      }, totalMs);
-
-      const finish = (
-        exitCode: number | null,
-        spawnError: NodeJS.ErrnoException | null
-      ) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(totalTimer);
-        if (killTimer) clearTimeout(killTimer);
-        signal?.removeEventListener('abort', onAbort);
-        resolve({ stdout, stderr, exitCode, timedOut, aborted, spawnError });
-      };
-
-      child.stdin.on('error', () => {
-        // 子进程提前退出时忽略 EPIPE
+    const platform = this.config.resolveOptions?.platform ?? process.platform;
+    const prepared = prepareSpawnTarget(execPath, spec.args, {
+      platform,
+      ...(this.config.resolveOptions?.statSyncImpl ? { statSyncImpl: this.config.resolveOptions.statSyncImpl } : {})
+    });
+    if (!prepared.ok) {
+      throw new ModelError({
+        code: 'fatal',
+        retryable: false,
+        safeMessage: `${this.preset.label} 无法安全启动：${prepared.reason}`,
+        httpCallsMade
       });
-      if (spec.stdinText !== null) {
-        child.stdin.write(spec.stdinText, 'utf8');
-      }
-      child.stdin.end();
+    }
 
-      child.stdout.on('data', (chunk: Buffer | string) => {
-        const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-        receivedBytes += Buffer.byteLength(text, 'utf8');
-        if (stdout.length < MAX_OUTPUT_BYTES) {
-          stdout += text;
-        }
-        onProgress?.({ receivedBytes, elapsedMs: Date.now() - startAt });
+    // 针对仍需经 argv 传参的 CLI，在进入 OS spawn 前主动拦截超长命令行，避免触发 E2BIG 重试或暴露细节
+    const maxSafeArgvBytes = platform === 'win32' ? MAX_SAFE_ARGV_BYTES_WIN32 : MAX_SAFE_ARGV_BYTES_POSIX;
+    if (computeArgvByteLength(prepared.args) > maxSafeArgvBytes) {
+      throw new ModelError({
+        code: 'context_too_large',
+        retryable: false,
+        safeMessage: `${this.preset.label} 单次提示词超出命令行参数安全长度上限，需自动拆小页组或精简内容后重试`,
+        httpCallsMade
       });
+    }
 
-      child.stderr.on('data', (chunk: Buffer | string) => {
-        const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-        receivedBytes += Buffer.byteLength(text, 'utf8');
-        if (stderr.length < MAX_OUTPUT_BYTES) {
-          stderr += text;
-        }
-        onProgress?.({ receivedBytes, elapsedMs: Date.now() - startAt });
-      });
-
-      child.on('error', (err) => {
-        finish(null, err as NodeJS.ErrnoException);
-      });
-
-      child.on('close', (code) => {
-        finish(code, null);
-      });
+    const rawResult = await runManagedChildProcess({
+      command: prepared.command,
+      args: prepared.args,
+      cwd: tempWorkDir,
+      env: augmentedEnv,
+      stdinText: spec.stdinText,
+      timeoutMs: totalMs,
+      killGraceMs: this.killGraceMs,
+      maxOutputBytes: MAX_OUTPUT_BYTES,
+      startAt,
+      ...(signal ? { signal } : {}),
+      ...(onProgress ? { onProgress } : {}),
+      spawnImpl: this.spawnImpl,
+      killProcessTreeImpl: this.killProcessTreeImpl
     });
 
     if (rawResult.aborted || signal?.aborted) {
@@ -1637,10 +2070,12 @@ export class CliAgentModelClient implements ModelClient {
     }
 
     const resolved = await this.resolveExecutableOrThrow(httpCallsMade);
-    const totalMs = req.timeouts?.totalMs ?? this.config.defaultTimeouts?.totalMs ?? DEFAULT_CLI_TOTAL_MS;
+    const totalBudgetMs = req.timeouts?.totalMs ?? this.config.defaultTimeouts?.totalMs ?? DEFAULT_CLI_TOTAL_MS;
+    const deadlineAt = startAt + totalBudgetMs;
     const augmentedEnv = buildAugmentedCliEnv(
       this.config.env ?? this.config.resolveOptions?.env ?? process.env,
       {
+        cliId: this.preset.id,
         ...(this.config.resolveOptions?.platform ? { platform: this.config.resolveOptions.platform } : {}),
         ...(this.config.resolveOptions?.homeDir ? { homeDir: this.config.resolveOptions.homeDir } : {}),
         ...(this.config.resolveOptions?.readdirSyncImpl
@@ -1668,6 +2103,15 @@ export class CliAgentModelClient implements ModelClient {
             httpCallsMade
           });
         }
+        const remainingMs = deadlineAt - Date.now();
+        if (remainingMs <= 0) {
+          throw classifyCliFailure({
+            preset: this.preset,
+            rawText: '单次请求总时长预算耗尽',
+            timedOut: true,
+            httpCallsMade
+          });
+        }
         req.beforeSend?.();
         httpCallsMade += 1;
 
@@ -1681,7 +2125,7 @@ export class CliAgentModelClient implements ModelClient {
           userPrompt,
           tempWorkDir,
           stagedPaths,
-          totalMs,
+          totalMs: remainingMs,
           ...(outFile ? { outFile } : {})
         });
 
@@ -1690,7 +2134,7 @@ export class CliAgentModelClient implements ModelClient {
           spec,
           tempWorkDir,
           augmentedEnv,
-          totalMs,
+          totalMs: remainingMs,
           startAt,
           ...(req.signal ? { signal: req.signal } : {}),
           ...(req.onProgress ? { onProgress: req.onProgress } : {}),

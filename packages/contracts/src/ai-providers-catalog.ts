@@ -102,7 +102,7 @@ export const AI_HTTP_PROVIDER_PRESETS: readonly AiHttpProviderPreset[] = [
         maxOutputTokens: 32768
       },
       {
-        id: 'gemini-4-carbon-high',
+        id: 'gemini-4-carbon',
         label: 'Gemini 4 Carbon',
         tagline: '深度推理 · 适合疑难病历综合分析',
         vision: true,
@@ -293,16 +293,9 @@ export const AI_HTTP_PROVIDER_PRESETS: readonly AiHttpProviderPreset[] = [
         maxOutputTokens: 32768
       },
       {
-        id: 'deepseek-chat',
-        label: 'DeepSeek V3/Chat',
-        tagline: '纯文本 · 适合做综合分析模型',
-        vision: false,
-        maxOutputTokens: 8192
-      },
-      {
-        id: 'deepseek-reasoner',
-        label: 'DeepSeek R1/Reasoner',
-        tagline: '纯文本推理 · 适合综合分析模型',
+        id: 'deepseek-v4-pro',
+        label: 'DeepSeek V4 Pro',
+        tagline: '纯文本深度推理 · 适合综合分析模型',
         vision: false,
         maxOutputTokens: 32768
       }
@@ -451,29 +444,29 @@ export const AI_HTTP_PROVIDER_PRESETS: readonly AiHttpProviderPreset[] = [
   },
   {
     id: 'hunyuan',
-    label: '腾讯混元',
+    label: '腾讯混元 (TokenHub)',
     category: 'china',
     protocol: 'openai_compatible',
-    baseUrl: 'https://api.hunyuan.cloud.tencent.com/v1',
-    defaultModel: 'hunyuan-vision',
+    baseUrl: 'https://tokenhub.tencentmaas.com/v1',
+    defaultModel: 'hy4-flash',
     defaultConcurrency: 2,
-    recipientLabel: '腾讯混元 API',
-    apiKeyPlaceholder: '输入混元 API Key',
+    recipientLabel: '腾讯云 TokenHub API',
+    apiKeyPlaceholder: '输入 TokenHub API Key',
     requiresApiKey: true,
-    summary: '腾讯云混元兼容接口，适合国内医疗表单与影像报告',
+    summary: '腾讯云 TokenHub 兼容接口，适合国内医疗表单与影像报告',
     models: [
       {
-        id: 'hunyuan-vision',
-        label: 'Hunyuan Vision',
-        tagline: '推荐 · 中文化验单多模态识别',
+        id: 'hy4-flash',
+        label: 'Hunyuan HY4 Flash',
+        tagline: '推荐 · 新代 TokenHub 百万上下文多模态',
         recommended: true,
         vision: true,
-        maxOutputTokens: 8192
+        maxOutputTokens: 16384
       },
       {
-        id: 'hunyuan-turbos-vision',
-        label: 'Hunyuan TurboS Vision',
-        tagline: '高速加强视觉版',
+        id: 'hy3-preview',
+        label: 'Hunyuan HY3 Preview',
+        tagline: '兼容多模态视觉版',
         vision: true,
         maxOutputTokens: 8192
       }
@@ -501,9 +494,9 @@ export const AI_HTTP_PROVIDER_PRESETS: readonly AiHttpProviderPreset[] = [
         maxOutputTokens: 8192
       },
       {
-        id: 'qwen2.5-vl-72b-instruct',
-        label: 'Qwen2.5 VL 72B（千帆）',
-        tagline: '开源强视觉兼容版',
+        id: 'ernie-4.5-vl-424b-a47b',
+        label: 'ERNIE 4.5 VL 旗舰',
+        tagline: '复杂多页体检报告视觉版',
         vision: true,
         maxOutputTokens: 8192
       }
@@ -516,7 +509,7 @@ export const AI_HTTP_PROVIDER_PRESETS: readonly AiHttpProviderPreset[] = [
     category: 'router',
     protocol: 'openai_compatible',
     baseUrl: 'https://api.siliconflow.cn/v1',
-    defaultModel: 'Qwen/Qwen2.5-VL-72B-Instruct',
+    defaultModel: 'Qwen/Qwen3-VL-32B-Instruct',
     defaultConcurrency: 3,
     recipientLabel: '硅基流动 SiliconFlow',
     apiKeyPlaceholder: 'sk-...',
@@ -524,26 +517,26 @@ export const AI_HTTP_PROVIDER_PRESETS: readonly AiHttpProviderPreset[] = [
     summary: '国内开源多模态模型聚合平台，按量计费灵活切换',
     models: [
       {
-        id: 'Qwen/Qwen2.5-VL-72B-Instruct',
-        label: 'Qwen2.5 VL 72B',
-        tagline: '推荐 · 高精度开源读图',
+        id: 'Qwen/Qwen3-VL-32B-Instruct',
+        label: 'Qwen3 VL 32B',
+        tagline: '推荐 · 开源高精度读图与表格识别',
         recommended: true,
         vision: true,
         maxOutputTokens: 8192
       },
       {
-        id: 'Qwen/Qwen3-VL-32B-Instruct',
-        label: 'Qwen3 VL 32B',
-        tagline: '新代均衡视觉模型',
+        id: 'Qwen/Qwen3-VL-8B-Instruct',
+        label: 'Qwen3 VL 8B',
+        tagline: '轻量低成本多模态体验',
         vision: true,
         maxOutputTokens: 8192
       },
       {
-        id: 'Pro/Qwen/Qwen2.5-VL-7B-Instruct',
-        label: 'Qwen2.5 VL 7B (Pro)',
-        tagline: '极低成本极速体验',
+        id: 'zai-org/GLM-4.6V',
+        label: 'GLM-4.6V（硅基流动）',
+        tagline: '高清长图与复杂表单视觉版',
         vision: true,
-        maxOutputTokens: 8192
+        maxOutputTokens: 16384
       }
     ]
   },
@@ -991,7 +984,14 @@ const HTTP_HOST_ALIAS_RULES: ReadonlyArray<{
     presetId: 'minimax',
     hosts: ['api.minimax.io', 'api.minimaxi.com', 'api.minimax.chat']
   },
-  { presetId: 'hunyuan', hosts: ['api.hunyuan.cloud.tencent.com'] },
+  {
+    presetId: 'hunyuan',
+    hosts: [
+      'tokenhub.tencentmaas.com',
+      'tokenhub-intl.tencentmaas.com',
+      'api.hunyuan.cloud.tencent.com'
+    ]
+  },
   { presetId: 'qianfan', hosts: ['qianfan.baidubce.com', 'aip.baidubce.com'] },
   { presetId: 'siliconflow', hosts: ['api.siliconflow.cn', 'api.siliconflow.com'] },
   { presetId: 'openrouter', hosts: ['openrouter.ai', 'api.openrouter.ai'] }
@@ -1002,7 +1002,7 @@ const VISION_OVERRIDE_RE = /(?:^|[-_.:/])(?:vl|vision|omni)(?:$|[-_.:/\d])/i;
 const KNOWN_TEXT_ONLY_MODEL_PATTERNS: readonly RegExp[] = [
   // DeepSeek 纯文本系列（排除 deepseek-flash 与 deepseek-vl*）
   /^deepseek-(?:chat|reasoner|coder)(?:$|-)/,
-  /^deepseek-(?:v2(?:\.5)?|v3|r1)(?:$|-)/,
+  /^deepseek-(?:v2(?:\.5)?|v3|v4-pro|r1)(?:$|-)/,
   // 智谱 GLM-4 纯文本系列（排除 glm-4v / glm-4.5v / glm-4.6v）
   /^glm-3-turbo(?:$|-)/,
   /^glm-4(?:-(?:air|airx|flash|flashx|plus|long|0520|alltools)|\.5(?:-(?:air|flash|x))?)(?:$|-)/,

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { findHttpProviderPreset, hasUrlEmbeddedCredential } from '@contracts';
+import { findHttpProviderPreset, hasUrlEmbeddedCredential, isKnownTextOnlyModel } from '@contracts';
 import { z } from 'zod';
 import { parseStructuredJson } from '../contracts.js';
 import {
@@ -102,6 +102,8 @@ const DEFAULT_CAPABILITY_MAX_OUTPUT_TOKENS = 32_768;
 const DEGRADED_MAX_OUTPUT_TOKENS = 8_192;
 const VISION_UNSUPPORTED_SAFE_MESSAGE =
   '当前所选模型不支持图片输入，请在模型设置中切换为多模态视觉模型（如 gemini-3.8-flash、gpt-5-mini、qwen3.5-plus、deepseek-flash 等）';
+const TEXT_ONLY_MODEL_PREFLIGHT_SAFE_MESSAGE =
+  '当前所选模型为纯文本模型，不支持读取图片，请在模型设置中切换为多模态视觉模型（如 gemini-3.8-flash、gpt-5-mini、qwen3.5-plus、deepseek-flash 等）';
 
 /** 多厂商接口协议与模型能力画像 */
 export interface ProviderCapabilities {
@@ -157,7 +159,7 @@ function isOpenAiReasoningModel(model: string): boolean {
 /** 按模型前缀推导输出 token 上限（兜底自定义代理或未收录变体） */
 function resolveModelMaxOutputTokensByPrefix(shortLower: string): number | undefined {
   if (/^deepseek-chat(?:$|[-_.])/.test(shortLower)) return 8_192;
-  if (/^deepseek-(?:flash|reasoner)(?:$|[-_.])/.test(shortLower)) return 32_768;
+  if (/^deepseek-(?:flash|reasoner|v4-pro)(?:$|[-_.])/.test(shortLower)) return 32_768;
 
   if (shortLower.startsWith('qwen3.5')) return 32_768;
   if (/^qwen(?:-vl-(?:max|plus)(?:$|[-_.])|3-vl(?:$|[-_:])|2\.5-?vl(?:$|[-_:]))/.test(shortLower)) {
@@ -173,8 +175,10 @@ function resolveModelMaxOutputTokensByPrefix(shortLower: string): number | undef
   if (shortLower.startsWith('doubao-1-5-vision-')) return 8_192;
   if (shortLower.startsWith('doubao-seed-1-6-')) return 16_384;
 
+  if (/^hy4(?:$|[-_.])/.test(shortLower)) return 16_384;
   if (
-    shortLower.startsWith('hunyuan-vision')
+    /^hy3(?:$|[-_.])/.test(shortLower)
+    || shortLower.startsWith('hunyuan-vision')
     || shortLower.startsWith('hunyuan-turbos-vision')
     || shortLower.startsWith('ernie-')
   ) {
@@ -243,7 +247,11 @@ export function resolveProviderCapabilities(
     preset?.id === 'qianfan'
     || hostMatchesDomain(host, 'baidubce.com')
     || hostMatchesDomain(host, 'baiduqianfan.ai');
-  const isHunyuan = preset?.id === 'hunyuan' || hostMatchesDomain(host, 'hunyuan.cloud.tencent.com');
+  const isHunyuan =
+    preset?.id === 'hunyuan'
+    || hostMatchesDomain(host, 'tokenhub.tencentmaas.com')
+    || hostMatchesDomain(host, 'tokenhub-intl.tencentmaas.com')
+    || hostMatchesDomain(host, 'hunyuan.cloud.tencent.com');
   const isOpenRouter = preset?.id === 'openrouter' || hostMatchesDomain(host, 'openrouter.ai');
   const isOpenAi = preset?.id === 'openai' || hostMatchesDomain(host, 'openai.com');
   const isDeepSeek = preset?.id === 'deepseek' || hostMatchesDomain(host, 'deepseek.com');
@@ -280,8 +288,9 @@ export function resolveProviderCapabilities(
   const openAiReasoning = isOpenAiReasoningModel(shortLower);
   const isDeepSeekReasoner = /^deepseek-reasoner(?:$|[-_.])/.test(shortLower);
   const isKimiK2 = shortLower.startsWith('kimi-k2');
+  const isClaude5 = /^claude-(?:sonnet|haiku|opus)-5(?:[-._]|$)/i.test(shortLower);
 
-  const supportsTemperature = !(openAiReasoning || isDeepSeekReasoner || isKimiK2);
+  const supportsTemperature = !(openAiReasoning || isDeepSeekReasoner || isKimiK2 || isClaude5);
   const temperatureRange = isMiniMax || isZhipu ? { min: 0.05, max: 0.95 } : null;
 
   const isKnownNoVisionJsonObject =
@@ -289,6 +298,7 @@ export function resolveProviderCapabilities(
     || shortLower.startsWith('glm-4v')
     || /^glm-4\.[56]v(?:$|[-_.])/.test(shortLower)
     || /^qwen(?:-vl-|2\.5-?vl|3-vl)/.test(shortLower)
+    || /^hy3(?:$|[-_.])/.test(shortLower)
     || shortLower.startsWith('hunyuan-vision')
     || shortLower.startsWith('hunyuan-turbos-vision')
     || shortLower.startsWith('ernie-')
@@ -326,16 +336,91 @@ export function resolveProviderCapabilities(
   };
 }
 
-/** 检测上游报错是否属于纯文本模型误传图片/不支持多模态输入 */
-function isVisionUnsupportedMessage(lowerText: string): boolean {
+function extractDetailSearchTarget(bodyText: string, lower: string): string {
+  try {
+    const parsed = JSON.parse(bodyText) as Record<string, unknown>;
+    if (parsed && typeof parsed === 'object') {
+      if (parsed.error && typeof parsed.error === 'object') {
+        return JSON.stringify(parsed.error).toLowerCase();
+      }
+      if ('detail' in parsed) {
+        // 避免把 FastAPI/Pydantic 顶层 "detail" 键名误判为 image_url.detail 参数报错
+        return JSON.stringify(parsed.detail).toLowerCase();
+      }
+    }
+  } catch {
+    // 非 JSON 响应体直接按原始小写文本匹配
+  }
+  return lower;
+}
+
+function mentionsDegradableOptionalParam(lowerText: string, detailSearchTarget = lowerText): boolean {
   return (
+    lowerText.includes('response_format')
+    || lowerText.includes('json_object')
+    || lowerText.includes('responsemimetype')
+    || lowerText.includes('stream_options')
+    || lowerText.includes('include_usage')
+    || /\btemperature\b/.test(lowerText)
+    || /\bdetail\b|image_url\.detail/.test(detailSearchTarget)
+    || lowerText.includes('max_tokens')
+    || lowerText.includes('max_output_tokens')
+    || lowerText.includes('maxoutputtokens')
+    || lowerText.includes('max_completion_tokens')
+  );
+}
+
+/** 从服务端 400/422 报错文本中解析明示的输出 token 上限并钳位到 [256, 65536] */
+export function extractServerMaxOutputTokens(errText: string): number | null {
+  const patterns: readonly RegExp[] = [
+    // range [1, 4096] / valid range (0, 8192] / between 1 and 4096
+    /(?:range|between)[^0-9]{0,20}\d+\s*(?:,|to|and|-)\s*(\d{1,3}(?:,\d{3})+|\d{1,7})/i,
+    /\[\s*\d+\s*,\s*(\d{1,3}(?:,\d{3})+|\d{1,7})\s*\]/,
+    // <= 4096 / less than or equal to 4096
+    /(?:<=|less than or equal to|not greater than)\s*(\d{1,3}(?:,\d{3})+|\d{1,7})/i,
+    // at most 4096 / cannot exceed 4096 / up to 4096
+    /(?:at most|cannot exceed|can not exceed|must not exceed|should not exceed|may not exceed|up to)\s*(\d{1,3}(?:,\d{3})+|\d{1,7})/i,
+    // exceeds maximum (allowed) (output tokens) (of/is/:) 4096
+    /exceeds?\s+(?:the\s+)?(?:maximum|max|limit)[\w\s:]{0,28}?(?:of|is|:)?\s*(\d{1,3}(?:,\d{3})+|\d{1,7})/i,
+    // maximum (allowed/output tokens/value/limit) is 4096 / max output tokens: 4096
+    /\bmaximum(?:\s+(?:allowed|supported))?(?:\s+(?:output\s+tokens?|tokens?|value|limit))?(?:\s+(?:of|for)\s+[a-z0-9_]+)?\s*(?:is|are|=|:)\s*(\d{1,3}(?:,\d{3})+|\d{1,7})/i,
+    /\bmax\s+(?:allowed\s+|supported\s+)?(?:output\s+tokens?|tokens?|value|limit)(?:\s+(?:of|for)\s+[a-z0-9_]+)?\s*(?:is|are|=|:)\s*(\d{1,3}(?:,\d{3})+|\d{1,7})/i,
+    // 中文常见提示：不能超过 4096 / 最大值为 4096 / 上限: 4096
+    /(?:不能超过|不得超过|不得大于|不超过|上限为?|最大值为?)\s*[:：]?\s*(\d{1,3}(?:,\d{3})+|\d{1,7})/
+  ];
+
+  for (const pattern of patterns) {
+    const match = pattern.exec(errText);
+    const rawNum = match?.[1];
+    if (!rawNum) continue;
+    const parsed = Number.parseInt(rawNum.replaceAll(',', ''), 10);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.min(65_536, Math.max(256, parsed));
+    }
+  }
+  return null;
+}
+
+/** 检测上游报错是否属于纯文本模型误传图片/不支持多模态输入（避免误伤可选参数报错） */
+function isVisionUnsupportedMessage(lowerText: string, detailSearchTarget = lowerText): boolean {
+  if (
     /unknown variant [`'"]?image_url[`'"]?/.test(lowerText)
     || lowerText.includes('does not support image')
+    || lowerText.includes('does not support vision')
     || lowerText.includes('not a vision')
-    || lowerText.includes('multimodal')
     || lowerText.includes('image_url is not supported')
     || lowerText.includes('vision is not supported')
-    || lowerText.includes('does not support multimodal')
+  ) {
+    return true;
+  }
+  // 若报错明确指向当前请求的可选参数不兼容，即使文中出现 multimodal 也交给参数降级处理
+  if (mentionsDegradableOptionalParam(lowerText, detailSearchTarget)) {
+    return false;
+  }
+  return (
+    lowerText.includes('does not support multimodal')
+    || /multimodal(?:\s+(?:inputs?|contents?|requests?|messages?|mode))?\s+(?:is\s+|are\s+)?(?:not\s+supported|unsupported|not\s+allowed|disabled|rejected)/.test(lowerText)
+    || /(?:not\s+(?:a\s+)?multimodal|unsupported\s+multimodal|no\s+multimodal)/.test(lowerText)
   );
 }
 
@@ -453,15 +538,6 @@ function classifyProviderErrorPayload(
     });
   }
 
-  if (isVisionUnsupportedMessage(`${errType} ${errCode} ${msg}`)) {
-    return new ModelError({
-      code: 'fatal',
-      retryable: false,
-      ...(httpStatus !== undefined ? { httpStatus } : {}),
-      safeMessage: `${VISION_UNSUPPORTED_SAFE_MESSAGE}${reqSuffix}`
-    });
-  }
-
   if (
     httpStatus === 413
     || errCode === 'context_length_exceeded'
@@ -478,6 +554,15 @@ function classifyProviderErrorPayload(
       retryable: false,
       ...(httpStatus !== undefined ? { httpStatus } : {}),
       safeMessage: `单次输入超出模型上下文或请求体上限${reqSuffix}`
+    });
+  }
+
+  if (isVisionUnsupportedMessage(`${errType} ${errCode} ${msg}`)) {
+    return new ModelError({
+      code: 'fatal',
+      retryable: false,
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      safeMessage: `${VISION_UNSUPPORTED_SAFE_MESSAGE}${reqSuffix}`
     });
   }
 
@@ -553,14 +638,6 @@ export function classifyHttpFailure(status: number, bodyText: string, headers: H
       safeMessage: `模型请求触发限流（HTTP ${status}），将自动退避重试${reqSuffix}`
     });
   }
-  if (isVisionUnsupportedMessage(lower)) {
-    return new ModelError({
-      code: 'fatal',
-      retryable: false,
-      httpStatus: status,
-      safeMessage: `${VISION_UNSUPPORTED_SAFE_MESSAGE}${reqSuffix}`
-    });
-  }
   if (
     status === 413
     || lower.includes('context_length')
@@ -573,6 +650,15 @@ export function classifyHttpFailure(status: number, bodyText: string, headers: H
       retryable: false,
       httpStatus: status,
       safeMessage: `单次输入超出模型上下文或请求体上限（HTTP ${status}）${reqSuffix}`
+    });
+  }
+  const detailSearchTarget = extractDetailSearchTarget(bodyText, lower);
+  if (isVisionUnsupportedMessage(lower, detailSearchTarget)) {
+    return new ModelError({
+      code: 'fatal',
+      retryable: false,
+      httpStatus: status,
+      safeMessage: `${VISION_UNSUPPORTED_SAFE_MESSAGE}${reqSuffix}`
     });
   }
   if (status === 502 || status === 503 || status === 504 || status === 529 || lower.includes('overloaded')) {
@@ -810,31 +896,25 @@ function computeParameterDegradation(params: {
 }): PayloadDegradationOptions | null {
   const { bodyText, protocol, capabilities, currentDegradation, hasImages, requestedMaxOutputTokens } = params;
   const lower = bodyText.toLowerCase();
+  const detailSearchTarget = extractDetailSearchTarget(bodyText, lower);
 
-  // 视觉模型不匹配或鉴权失败直接终止，不做参数降级重试
-  if (isVisionUnsupportedMessage(lower)) {
-    return null;
-  }
-
-  let detailSearchTarget = lower;
   try {
     const parsed = JSON.parse(bodyText) as Record<string, unknown>;
-    if (parsed && typeof parsed === 'object') {
-      if (parsed.error && typeof parsed.error === 'object') {
-        const errObj = parsed.error as Record<string, unknown>;
-        const errType = typeof errObj.type === 'string' ? errObj.type.toLowerCase() : '';
-        const errCode = typeof errObj.code === 'string' ? errObj.code.toLowerCase() : '';
-        if (errType === 'authentication_error' || errType === 'permission_error' || errCode === 'invalid_api_key') {
-          return null;
-        }
-        detailSearchTarget = JSON.stringify(errObj).toLowerCase();
-      } else if ('detail' in parsed) {
-        // 避免把 FastAPI/Pydantic 顶层 "detail" 键名误判为 image_url.detail 参数报错
-        detailSearchTarget = JSON.stringify(parsed.detail).toLowerCase();
+    if (parsed && typeof parsed === 'object' && parsed.error && typeof parsed.error === 'object') {
+      const errObj = parsed.error as Record<string, unknown>;
+      const errType = typeof errObj.type === 'string' ? errObj.type.toLowerCase() : '';
+      const errCode = typeof errObj.code === 'string' ? errObj.code.toLowerCase() : '';
+      if (errType === 'authentication_error' || errType === 'permission_error' || errCode === 'invalid_api_key') {
+        return null;
       }
     }
   } catch {
-    // 非 JSON 响应体直接按原始小写文本匹配
+    // 非 JSON 响应体继续按文本关键词匹配
+  }
+
+  // 视觉模型不匹配直接终止，不做参数降级重试（若指向可选参数则正常放行降级）
+  if (isVisionUnsupportedMessage(lower, detailSearchTarget)) {
+    return null;
   }
 
   const sentResponseFormat =
@@ -869,7 +949,10 @@ function computeParameterDegradation(params: {
   const mentionsTemperature = /\btemperature\b/.test(lower);
   const mentionsDetail = /\bdetail\b|image_url\.detail/.test(detailSearchTarget);
   const mentionsMaxTokens =
-    lower.includes('max_tokens') || lower.includes('max_output_tokens') || lower.includes('max_completion_tokens');
+    lower.includes('max_tokens')
+    || lower.includes('max_output_tokens')
+    || lower.includes('maxoutputtokens')
+    || lower.includes('max_completion_tokens');
 
   const next: PayloadDegradationOptions = { ...currentDegradation };
   let changed = false;
@@ -891,7 +974,12 @@ function computeParameterDegradation(params: {
     changed = true;
   }
   if (mentionsMaxTokens) {
-    const loweredCap = Math.min(DEGRADED_MAX_OUTPUT_TOKENS, requestedMaxOutputTokens);
+    const serverCap = extractServerMaxOutputTokens(bodyText);
+    const loweredCap = serverCap !== null
+      ? Math.min(serverCap, Math.max(256, sentMaxOutputTokens - 1))
+      : (sentMaxOutputTokens > DEGRADED_MAX_OUTPUT_TOKENS
+        ? DEGRADED_MAX_OUTPUT_TOKENS
+        : Math.max(2_048, Math.floor(sentMaxOutputTokens / 2)));
     if (loweredCap < sentMaxOutputTokens) {
       next.maxOutputTokensCap = loweredCap;
       changed = true;
@@ -1234,6 +1322,15 @@ export class DirectHttpModelClient implements ModelClient {
   async generateStructured<T>(req: StructuredRequest<T>): Promise<StructuredResponse<T>> {
     const startAt = Date.now();
     const modelId = req.modelOverride?.trim() || this.config.model;
+    // 在读取/编码本地图片与发起任何 fetch 之前拦截已知纯文本模型，避免将体检原图外发给不会用图的模型
+    if ((req.images?.length ?? 0) > 0 && isKnownTextOnlyModel(modelId)) {
+      throw new ModelError({
+        code: 'fatal',
+        retryable: false,
+        httpCallsMade: 0,
+        safeMessage: TEXT_ONLY_MODEL_PREFLIGHT_SAFE_MESSAGE
+      });
+    }
     req.beforeSend?.();
     const encodedImages = await encodeImagesBase64(req.images);
     const capabilities = resolveProviderCapabilities(this.config.protocol, this.config.baseUrl, modelId);

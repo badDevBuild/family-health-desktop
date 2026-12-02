@@ -1071,24 +1071,106 @@ describe('V4AppService 主进程薄服务：加密存 Key、知情同意门禁�
       });
       expect(svc.vaultSecrets.getApiKey('v4:cli_agent:cli://codex')).toBeNull();
 
-      // 4. 从 HTTP 切到 cli_agent 后必须强制重签知情同意，且不误报 API_KEY_REQUIRED
+      // 4. 从 HTTP 切到 cli_agent 后必须强制重签知情同意，且 endpointKey 绑定自定义可执行路径摘要（不泄露明文路径）
       const needCliConsent = svc.processAll({});
       expect(needCliConsent.ok).toBe(false);
       if (!needCliConsent.ok) {
         expect(needCliConsent.error.code).toBe('CONSENT_REQUIRED');
         expect(needCliConsent.error.endpointUrl).toBe('cli://codex');
-        expect(needCliConsent.error.endpointKey).toBe('v4:cli_agent:cli://codex');
+        expect(needCliConsent.error.endpointKey).toMatch(/^v4:cli_agent:cli:\/\/codex\|bin=[0-9a-f]{16}$/);
+        expect(needCliConsent.error.endpointKey).not.toContain('/usr/local/bin/codex');
         expect(needCliConsent.error.recipientLabel).toBe('OpenAI Codex CLI (本机订阅)');
       }
 
+      const cliEndpointKey1 = !needCliConsent.ok ? needCliConsent.error.endpointKey : undefined;
       const cliStarted = svc.processAll({
         consentAcceptedRecipient: 'OpenAI Codex CLI (本机订阅)',
-        consentAcceptedEndpointKey: 'v4:cli_agent:cli://codex'
+        consentAcceptedEndpointKey: cliEndpointKey1
       });
       expect(cliStarted.ok).toBe(true);
       await svc.waitForIdle();
 
-      // 5. 不同 CLI 之间切换（codex -> claude）必须再次触发知情同意重签，且伪造旧 CLI endpointKey 无法绕过
+      // 4.1 同一 CLI 路径不变仅切换模型（'' -> 'gpt-5-mini'）不重复触发知情同意
+      const samePathNewModel = await svc.saveAndTestAiSettings({
+        protocol: 'cli_agent',
+        baseUrl: 'cli://codex',
+        model: 'gpt-5-mini',
+        concurrency: 2,
+        cliExecutablePath: '/usr/local/bin/codex',
+        runConnectionTest: false
+      });
+      expect(samePathNewModel.ok).toBe(true);
+      const stillConsented = svc.processAll({});
+      expect(stillConsented.ok).toBe(true);
+      await svc.waitForIdle();
+
+      // 4.2 同一 CLI 更换自定义可执行文件路径必须清除旧授权并强制重签知情同意
+      const changedExecPath = await svc.saveAndTestAiSettings({
+        protocol: 'cli_agent',
+        baseUrl: 'cli://codex',
+        model: 'gpt-5-mini',
+        concurrency: 2,
+        cliExecutablePath: '/opt/alt/bin/codex',
+        runConnectionTest: false
+      });
+      expect(changedExecPath.ok).toBe(true);
+      const needExecPathReconsent = svc.processAll({});
+      expect(needExecPathReconsent.ok).toBe(false);
+      if (!needExecPathReconsent.ok) {
+        expect(needExecPathReconsent.error.code).toBe('CONSENT_REQUIRED');
+        expect(needExecPathReconsent.error.endpointKey).toMatch(/^v4:cli_agent:cli:\/\/codex\|bin=[0-9a-f]{16}$/);
+        expect(needExecPathReconsent.error.endpointKey).not.toBe(cliEndpointKey1);
+      }
+
+      // 4.3 OpenCode 同一 provider 前缀换模型不重复弹窗，切换 provider/ 前缀强制重签知情同意
+      const opencodeAnthropic = await svc.saveAndTestAiSettings({
+        protocol: 'cli_agent',
+        baseUrl: 'cli://opencode',
+        model: 'anthropic/claude-sonnet-5-5',
+        concurrency: 2,
+        runConnectionTest: false
+      });
+      expect(opencodeAnthropic.ok).toBe(true);
+      const opencodeNeedConsent = svc.processAll({});
+      expect(opencodeNeedConsent.ok).toBe(false);
+      if (!opencodeNeedConsent.ok) {
+        expect(opencodeNeedConsent.error.code).toBe('CONSENT_REQUIRED');
+        expect(opencodeNeedConsent.error.endpointKey).toBe('v4:cli_agent:cli://opencode|provider=anthropic');
+        const opencodeAccepted = svc.processAll({
+          consentAcceptedRecipient: opencodeNeedConsent.error.recipientLabel,
+          consentAcceptedEndpointKey: opencodeNeedConsent.error.endpointKey
+        });
+        expect(opencodeAccepted.ok).toBe(true);
+        await svc.waitForIdle();
+      }
+
+      const opencodeSameProvider = await svc.saveAndTestAiSettings({
+        protocol: 'cli_agent',
+        baseUrl: 'cli://opencode',
+        model: 'anthropic/claude-haiku-5-5',
+        concurrency: 2,
+        runConnectionTest: false
+      });
+      expect(opencodeSameProvider.ok).toBe(true);
+      expect(svc.processAll({}).ok).toBe(true);
+      await svc.waitForIdle();
+
+      const opencodeSwitchProvider = await svc.saveAndTestAiSettings({
+        protocol: 'cli_agent',
+        baseUrl: 'cli://opencode',
+        model: 'openai/gpt-5-mini',
+        concurrency: 2,
+        runConnectionTest: false
+      });
+      expect(opencodeSwitchProvider.ok).toBe(true);
+      const opencodeReconsent = svc.processAll({});
+      expect(opencodeReconsent.ok).toBe(false);
+      if (!opencodeReconsent.ok) {
+        expect(opencodeReconsent.error.code).toBe('CONSENT_REQUIRED');
+        expect(opencodeReconsent.error.endpointKey).toBe('v4:cli_agent:cli://opencode|provider=openai');
+      }
+
+      // 5. 不同 CLI 之间切换（opencode -> claude）必须再次触发知情同意重签，且伪造旧 CLI endpointKey 无法绕过
       const switchClaude = await svc.saveAndTestAiSettings({
         protocol: 'cli_agent',
         baseUrl: 'cli://claude',
@@ -1138,7 +1220,23 @@ describe('V4AppService 主进程薄服务：加密存 Key、知情同意门禁�
         data: { protocol: 'cli_agent', baseUrl: 'cli://claude' }
       });
 
-      // 7. 兼容旧库里不含 cliExecutablePath 字段的历史记录，缺省返回 null
+      // 7. 新目录端点（TokenHub hy4-flash / DeepSeek deepseek-v4-pro / Gemini gemini-4-carbon）接收方推导与兼容旧库缺失 cliExecutablePath
+      const tokenHubSave = await svc.saveAndTestAiSettings({
+        protocol: 'openai_compatible',
+        baseUrl: 'https://tokenhub.tencentmaas.com/v1',
+        model: 'hy4-flash',
+        assessModel: 'deepseek-v4-pro',
+        reviewModel: 'gemini-4-carbon',
+        concurrency: 2,
+        apiKey: 'tokenhub-test-key',
+        runConnectionTest: false
+      });
+      expect(tokenHubSave.ok).toBe(true);
+      if (tokenHubSave.ok) {
+        expect(tokenHubSave.data.recipientLabel).toBe('腾讯云 TokenHub API');
+        expect(tokenHubSave.data.model).toBe('hy4-flash');
+      }
+
       svc.store.jobs.setSetting('ai_connection_v4', {
         configured: true,
         protocol: 'gemini',
@@ -1157,6 +1255,81 @@ describe('V4AppService 主进程薄服务：加密存 Key、知情同意门禁�
       if (legacyView.ok) {
         expect(legacyView.data.cliExecutablePath).toBeNull();
       }
+    } finally {
+      svc.shutdown();
+    }
+  });
+
+  it('延迟返回的异步 cliDetector 不阻塞同步 bootstrap/getAiSettings，getAiSettingsAsync 复用首次探测并等待最新结果', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'v4-app-svc-async-cli-'));
+    tempDirs.push(dir);
+    let resolveDetect!: (list: Array<{
+      id: 'codex' | 'antigravity';
+      label: string;
+      installed: boolean;
+      executablePath: string | null;
+      version: string | null;
+      diagnostic: string | null;
+    }>) => void;
+    let detectCount = 0;
+
+    const svc = new V4AppService({
+      workspaceDir: join(dir, 'workspace'),
+      secretsDir: join(dir, 'secrets'),
+      safeStorage: null,
+      cliDetector: () => {
+        detectCount += 1;
+        return new Promise((resolve) => {
+          resolveDetect = resolve;
+        });
+      }
+    });
+
+    try {
+      // 首次探测尚未返回时，同步 bootstrap/getAiSettings 立即返回默认 9 项（installed: false）
+      const boot = svc.bootstrap('darwin', '0.1.0');
+      expect(boot.ok).toBe(true);
+      if (boot.ok) {
+        expect(boot.data.aiSettings.detectedClis).toHaveLength(9);
+        expect(boot.data.aiSettings.detectedClis?.every((c) => !c.installed)).toBe(true);
+      }
+
+      // getAiSettingsAsync 复用构造时已在运行中的首次探测（不重复触发）并等待最新结果
+      const asyncPending = svc.getAiSettingsAsync();
+      expect(detectCount).toBe(1);
+      resolveDetect([
+        {
+          id: 'codex',
+          label: 'Codex CLI',
+          installed: true,
+          executablePath: '/usr/local/bin/codex',
+          version: '0.160.1',
+          diagnostic: null
+        },
+        {
+          id: 'antigravity',
+          label: 'Antigravity CLI',
+          installed: true,
+          executablePath: '/usr/local/bin/agy',
+          version: '1.2.0',
+          diagnostic: null
+        }
+      ]);
+
+      const asyncRes = await asyncPending;
+      expect(asyncRes.ok).toBe(true);
+      if (asyncRes.ok) {
+        expect(asyncRes.data.detectedClis).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ id: 'codex', installed: true, version: '0.160.1' }),
+            expect.objectContaining({ id: 'antigravity', installed: true, version: '1.2.0' })
+          ])
+        );
+      }
+      // 30s TTL 内再次调用命中缓存，不重复探测
+      const cachedRes = await svc.getAiSettingsAsync();
+      expect(cachedRes.ok).toBe(true);
+      expect(detectCount).toBe(1);
     } finally {
       svc.shutdown();
     }

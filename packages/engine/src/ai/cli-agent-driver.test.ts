@@ -3,7 +3,7 @@ import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process';
 import { AI_CLI_PROVIDER_PRESETS, type V4CliProviderId } from '@contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -12,8 +12,13 @@ import {
   buildCliCommandSpec,
   clearCliProbeCache,
   CliAgentModelClient,
+  defaultKillProcessTree,
+  defaultProbeExecutable,
   detectInstalledClis,
+  extractProbeErrorReason,
+  prepareSpawnTarget,
   resolveCliExecutable,
+  resolveWindowsCmdShimTarget,
   type CliProbeFn,
   type CliSpawnFn
 } from './cli-agent-driver.js';
@@ -29,6 +34,7 @@ interface RecordedSpawnCall {
 
 interface FakeProcessBehavior {
   stdout?: string;
+  stdoutChunks?: Buffer[];
   stderr?: string;
   exitCode?: number | null;
   delayMs?: number;
@@ -110,7 +116,13 @@ function createFakeChildProcess(
 
     const emitAndClose = () => {
       if (closed) return;
-      if (behavior.stdout) stdout.write(behavior.stdout);
+      if (behavior.stdoutChunks) {
+        for (const chunk of behavior.stdoutChunks) {
+          stdout.write(chunk);
+        }
+      } else if (behavior.stdout) {
+        stdout.write(behavior.stdout);
+      }
       if (behavior.stderr) stderr.write(behavior.stderr);
       finalizeClose(behavior.exitCode ?? 0);
     };
@@ -505,32 +517,54 @@ describe('9 款 CLI 命令构造、输出剥壳与 CliAgentModelClient 完整闭
     await expect(stat(observedTempDir)).rejects.toThrow();
   });
 
-  it('antigravity (agy)：无图与带图参数切换、JSON 外壳 status===SUCCESS 校验与 response 抽取', async () => {
-    // 无图
+  it('antigravity (agy)：stream-json 经 stdin 传提示词、始终 --sandbox 且绝不带 accept-edits/bypassPermissions', async () => {
+    // 无图（stream-json NDJSON 终态解析）
+    const agyStreamOut = [
+      JSON.stringify({ event: 'init', conversation_id: 'conv-1' }),
+      JSON.stringify({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: '{"ok": true}' } }),
+      JSON.stringify({
+        event: 'result',
+        result: {
+          status: 'SUCCESS',
+          response: '{"ok": true, "source": "agy-stream-text"}',
+          usage: { input_tokens: 120, output_tokens: 24 }
+        }
+      })
+    ].join('\n');
+
     const { client: textClient, calls: textCalls } = createMockClient(
       'antigravity',
-      [{ stdout: JSON.stringify({ status: 'SUCCESS', response: '{"ok": true, "source": "agy-text"}' }) }],
+      [{ stdout: agyStreamOut }],
       { model: 'gemini-4-neon-high' }
     );
     const textRes = await textClient.generateStructured({
       purpose: 'assess',
       systemPrompt: 'sys',
-      userPrompt: 'usr',
+      userPrompt: 'usr-sensitive-summary',
       timeouts: { totalMs: 60_000 },
       schema: SimpleSchema
     });
-    expect(textRes.data).toEqual({ ok: true, source: 'agy-text' });
+    expect(textRes.data).toEqual({ ok: true, source: 'agy-stream-text' });
+    expect(textRes.usage).toEqual({ inputTokens: 120, outputTokens: 24 });
     const textArgs = textCalls[0]!.args;
+    expect(textArgs).toContain('--input-format');
+    expect(textArgs).toContain('stream-json');
     expect(textArgs).toContain('--output-format');
-    expect(textArgs).toContain('json');
     expect(textArgs).toContain('--disable-slash-commands');
     expect(textArgs).toContain('--print-timeout');
     expect(textArgs).toContain('60s');
+    expect(textArgs).toContain('--sandbox');
     expect(textArgs).toContain('--model');
     expect(textArgs).toContain('gemini-4-neon-high');
     expect(textArgs).not.toContain('--add-dir');
+    expect(textArgs).not.toContain('--mode');
+    expect(textArgs).not.toContain('--dangerously-skip-permissions');
+    expect(textArgs.join(' ')).not.toContain('usr-sensitive-summary');
+    const parsedStdin = JSON.parse(textCalls[0]!.stdinText.trim()) as { event: string; message: { content: string } };
+    expect(parsedStdin.event).toBe('user');
+    expect(parsedStdin.message.content).toContain('usr-sensitive-summary');
 
-    // 带图
+    // 带图（仅追加 --add-dir tempWorkDir，仍保持 --sandbox 且绝不开启写权限）
     const { client: visionClient, calls: visionCalls } = createMockClient(
       'antigravity',
       [{ stdout: JSON.stringify({ status: 'SUCCESS', response: '{"ok": true, "source": "agy-vision"}' }) }]
@@ -545,16 +579,14 @@ describe('9 款 CLI 命令构造、输出剥壳与 CliAgentModelClient 完整闭
     expect(visionRes.data).toEqual({ ok: true, source: 'agy-vision' });
     const visionArgs = visionCalls[0]!.args;
     expect(visionArgs).toContain('--add-dir');
-    expect(visionArgs).toContain('--mode');
-    expect(visionArgs).toContain('accept-edits');
-    expect(visionArgs).toContain('--dangerously-skip-permissions');
     expect(visionArgs).toContain('--sandbox');
+    expect(visionArgs).not.toContain('accept-edits');
+    expect(visionArgs).not.toContain('--dangerously-skip-permissions');
     expect(visionArgs).not.toContain('--model');
-    const promptArg = visionArgs[visionArgs.indexOf('-p') + 1] ?? '';
-    expect(promptArg).toContain('page-001.png');
+    expect(visionCalls[0]!.stdinText).toContain('page-001.png');
   });
 
-  it('claude：无图禁用工具 / 带图开放 Read 工具、解析 result 并识别 is_error', async () => {
+  it('claude：合并提示词走 stdin、无图禁用工具 / 带图最小 Read(tempWorkDir/**)+dontAsk、识别 is_error', async () => {
     // 无图
     const { client: noImgClient, calls: noImgCalls } = createMockClient(
       'claude',
@@ -577,12 +609,12 @@ describe('9 款 CLI 命令构造、输出剥壳与 CliAgentModelClient 完整闭
       '--disable-slash-commands',
       '--tools',
       '',
-      '--system-prompt',
-      'SYS_PROMPT',
       '--model',
       'sonnet'
     ]);
-    expect(noImgCalls[0]!.stdinText).toBe('USER_PROMPT');
+    expect(args1).not.toContain('--system-prompt');
+    expect(noImgCalls[0]!.stdinText).toContain('SYS_PROMPT');
+    expect(noImgCalls[0]!.stdinText).toContain('USER_PROMPT');
 
     // 带图
     const { client: imgClient, calls: imgCalls } = createMockClient(
@@ -598,12 +630,15 @@ describe('9 款 CLI 命令构造、输出剥壳与 CliAgentModelClient 完整闭
     });
     expect(res2.data).toEqual({ ok: true, source: 'claude-img' });
     const args2 = imgCalls[0]!.args;
+    const tempDirArg = args2[args2.indexOf('--add-dir') + 1] ?? '';
     expect(args2).toContain('--tools');
     expect(args2[args2.indexOf('--tools') + 1]).toBe('Read');
     expect(args2).toContain('--allowedTools');
+    expect(args2[args2.indexOf('--allowedTools') + 1]).toBe(`Read(${tempDirArg}/**)`);
     expect(args2).toContain('--permission-mode');
-    expect(args2).toContain('bypassPermissions');
-    expect(args2).toContain('--add-dir');
+    expect(args2[args2.indexOf('--permission-mode') + 1]).toBe('dontAsk');
+    expect(args2).not.toContain('bypassPermissions');
+    expect(args2).not.toContain('--system-prompt');
     expect(imgCalls[0]!.stdinText).toContain('page-001.jpg');
 
     // is_error 认证失败
@@ -621,7 +656,7 @@ describe('9 款 CLI 命令构造、输出剥壳与 CliAgentModelClient 完整闭
   });
 
   it('gemini、qwen、kimi、opencode、iflow、codebuddy 命令构造与各自外壳剥离全部准确', async () => {
-    // 1. gemini（含前置日志行 + --include-directories）
+    // 1. gemini（长 prompt 走 stdin、-p ""、前置日志行 + --include-directories）
     const { client: geminiClient, calls: geminiCalls } = createMockClient(
       'gemini',
       [{ stdout: 'Loaded cached credentials.\n{"response": "{\\"ok\\": true, \\"source\\": \\"gemini\\"}"}' }],
@@ -630,18 +665,21 @@ describe('9 款 CLI 命令构造、输出剥壳与 CliAgentModelClient 完整闭
     const geminiRes = await geminiClient.generateStructured({
       purpose: 'extract',
       systemPrompt: 's',
-      userPrompt: 'u',
+      userPrompt: 'u-gemini-stdin',
       images: [{ path: fakeImageJpg, mimeType: 'image/jpeg' }],
       schema: SimpleSchema
     });
     expect(geminiRes.data).toEqual({ ok: true, source: 'gemini' });
+    expect(geminiCalls[0]!.args[geminiCalls[0]!.args.indexOf('-p') + 1]).toBe('');
+    expect(geminiCalls[0]!.stdinText).toContain('u-gemini-stdin');
+    expect(geminiCalls[0]!.stdinText).toContain('page-001.jpg');
     expect(geminiCalls[0]!.args).toContain('--approval-mode');
     expect(geminiCalls[0]!.args).toContain('plan');
     expect(geminiCalls[0]!.args).toContain('--include-directories');
     expect(geminiCalls[0]!.args).toContain('-m');
     expect(geminiCalls[0]!.args).toContain('gemini-3.8-flash');
 
-    // 2. qwen（JSON 外壳 result + 纯文本兼容）
+    // 2. qwen（长 prompt 走 stdin、JSON 外壳 result + 纯文本兼容）
     const { client: qwenClient, calls: qwenCalls } = createMockClient(
       'qwen',
       [{ stdout: JSON.stringify({ result: '{"ok": true, "source": "qwen-envelope"}' }) }],
@@ -650,10 +688,12 @@ describe('9 款 CLI 命令构造、输出剥壳与 CliAgentModelClient 完整闭
     const qwenRes = await qwenClient.generateStructured({
       purpose: 'assess',
       systemPrompt: 's',
-      userPrompt: 'u',
+      userPrompt: 'u-qwen-stdin',
       schema: SimpleSchema
     });
     expect(qwenRes.data).toEqual({ ok: true, source: 'qwen-envelope' });
+    expect(qwenCalls[0]!.args[qwenCalls[0]!.args.indexOf('-p') + 1]).toBe('');
+    expect(qwenCalls[0]!.stdinText).toContain('u-qwen-stdin');
     expect(qwenCalls[0]!.args).toContain('-o');
     expect(qwenCalls[0]!.args).toContain('json');
     expect(qwenCalls[0]!.args).toContain('-m');
@@ -673,7 +713,7 @@ describe('9 款 CLI 命令构造、输出剥壳与 CliAgentModelClient 完整闭
     expect(kimiRes.data).toEqual({ ok: true, source: 'kimi' });
     expect(kimiCalls[0]!.args.slice(0, 4)).toEqual(['--print', '--output-format', 'text', '-p']);
 
-    // 4. opencode（NDJSON 拼接 + -f 传图）
+    // 4. opencode（NDJSON 拼接 + -f 传图 + `--` 防 yargs 吞 prompt 且经 stdin 传正文）
     const ndjson = [
       JSON.stringify({ type: 'step_start' }),
       JSON.stringify({ type: 'text', part: { text: '{"ok": true, ' } }),
@@ -684,13 +724,15 @@ describe('9 款 CLI 命令构造、输出剥壳与 CliAgentModelClient 完整闭
     const opencodeRes = await opencodeClient.generateStructured({
       purpose: 'extract',
       systemPrompt: 's',
-      userPrompt: 'u',
+      userPrompt: 'u-opencode-stdin',
       images: [{ path: fakeImageJpg, mimeType: 'image/jpeg' }],
       schema: SimpleSchema
     });
     expect(opencodeRes.data).toEqual({ ok: true, source: 'opencode-ndjson' });
     expect(opencodeCalls[0]!.args.slice(0, 3)).toEqual(['run', '--format', 'json']);
     expect(opencodeCalls[0]!.args).toContain('-f');
+    expect(opencodeCalls[0]!.args[opencodeCalls[0]!.args.length - 1]).toBe('--');
+    expect(opencodeCalls[0]!.stdinText).toContain('u-opencode-stdin');
 
     // opencode 纯文本兼容
     const { client: opencodePlainClient } = createMockClient('opencode', [
@@ -913,7 +955,7 @@ describe('9 款 CLI 命令构造、输出剥壳与 CliAgentModelClient 完整闭
     const passedPrompt = calls[0]!.args[calls[0]!.args.indexOf('-p') + 1] ?? '';
     expect(passedPrompt).toContain(maliciousPrompt);
 
-    // 验证 buildCliCommandSpec 同样无命令字符串拼接
+    // 验证 buildCliCommandSpec 同样无命令字符串拼接（opencode 经 stdin 传正文，尾端以 `--` 隔离）
     const spec = buildCliCommandSpec({
       cliId: 'opencode',
       model: '',
@@ -923,8 +965,8 @@ describe('9 款 CLI 命令构造、输出剥壳与 CliAgentModelClient 完整闭
       stagedPaths: [],
       totalMs: 30_000
     });
-    expect(spec.args[0]).toBe('run');
-    expect(spec.args[spec.args.length - 1]).toContain(maliciousPrompt);
+    expect(spec.args).toEqual(['run', '--format', 'json', '--']);
+    expect(spec.stdinText).toContain(maliciousPrompt);
   });
 
   it('checkConnection 仅校验 {"ok": true}，不读图、不接触工程目录，失败返回结构化结果', async () => {
@@ -944,5 +986,308 @@ describe('9 款 CLI 命令构造、输出剥壳与 CliAgentModelClient 完整闭
     expect(failResult.ok).toBe(false);
     expect(failResult.errorCode).toBe('auth_failed');
     expect(failResult.message).toContain('claude auth login');
+  });
+
+  it('回归 #2：POSIX detached 进程组清理、Windows taskkill 进程树清理与孙进程继承 stdout 超时不挂起', async () => {
+    // 1. 验证 defaultKillProcessTree 在 POSIX 使用负 pid 杀进程组
+    const posixKillCalls: Array<[number, NodeJS.Signals]> = [];
+    const fakePosixChild = { pid: 4242, kill: vi.fn() } as unknown as ChildProcessWithoutNullStreams;
+    defaultKillProcessTree(fakePosixChild, 'SIGTERM', {
+      platform: 'darwin',
+      processKillImpl: (pid, sig) => {
+        posixKillCalls.push([pid, sig]);
+      }
+    });
+    expect(posixKillCalls).toEqual([[-4242, 'SIGTERM']]);
+
+    // 2. 验证 defaultKillProcessTree 在 Windows 使用 taskkill /T /F /PID
+    const winTaskkillCalls: Array<{ command: string; args: string[] }> = [];
+    const fakeWinChild = { pid: 5353, kill: vi.fn() } as unknown as ChildProcessWithoutNullStreams;
+    defaultKillProcessTree(fakeWinChild, 'SIGKILL', {
+      platform: 'win32',
+      spawnTaskkillImpl: (command, args) => {
+        winTaskkillCalls.push({ command, args: [...args] });
+      }
+    });
+    expect(winTaskkillCalls).toEqual([{ command: 'taskkill', args: ['/T', '/F', '/PID', '5353'] }]);
+    expect(fakeWinChild.kill).toHaveBeenCalledWith('SIGKILL');
+
+    // 3. 验证 POSIX 下 spawn 启用 detached: true
+    const { client: detachedClient, calls: detachedCalls } = createMockClient('kimi', [
+      { stdout: '{"ok": true, "source": "ok"}' }
+    ]);
+    await detachedClient.generateStructured({
+      purpose: 'review',
+      systemPrompt: 's',
+      userPrompt: 'u',
+      schema: SimpleSchema
+    });
+    if (process.platform !== 'win32') {
+      expect(detachedCalls[0]!.options.detached).toBe(true);
+    }
+
+    // 4. 真实 POSIX 轻量 node 孙进程继承 stdout 场景（不调起任何真实 CLI）：
+    //    验证 totalMs=200ms 时进程组被及时清理、绝不阻塞到孙进程 15 秒自然退出。
+    if (process.platform !== 'win32') {
+      const grandchildScript = [
+        'const { spawn } = require("node:child_process");',
+        'spawn(process.execPath, ["-e", "setTimeout(() => {}, 15000)"], { stdio: ["ignore", "inherit", "inherit"] });',
+        'setTimeout(() => {}, 15000);'
+      ].join(' ');
+      const realChildSpawn: CliSpawnFn = (_cmd, _args, opts) =>
+        spawn(process.execPath, ['-e', grandchildScript], opts);
+
+      const mockExec = '/opt/homebrew/bin/kimi';
+      const client = new CliAgentModelClient({
+        cliId: 'kimi',
+        spawnImpl: realChildSpawn,
+        killProcessTreeImpl: (child, signal) => defaultKillProcessTree(child, signal),
+        killGraceMs: 100,
+        probeImpl: async () => ({ ok: true, version: '1.0.0', exitCode: 0 }),
+        resolveOptions: {
+          platform: 'darwin',
+          homeDir: '/Users/example',
+          env: { PATH: '/opt/homebrew/bin' },
+          statSyncImpl: createFakeFileStatMap({ [mockExec]: { isFile: true, mode: 0o755 } })
+        }
+      });
+
+      const t0 = Date.now();
+      await expect(
+        client.generateStructured({
+          purpose: 'assess',
+          systemPrompt: 's',
+          userPrompt: 'u',
+          timeouts: { totalMs: 200 },
+          schema: SimpleSchema
+        })
+      ).rejects.toMatchObject({ code: 'timeout', retryable: true });
+      const elapsed = Date.now() - t0;
+      expect(elapsed).toBeLessThan(2_000);
+    }
+  });
+
+  it('回归 #3：spawn 抛出 E2BIG 时归一为不可重试 context_too_large，绝不误报 server_busy 或检查登录态', async () => {
+    const e2bigError = new Error('spawn E2BIG') as NodeJS.ErrnoException;
+    e2bigError.code = 'E2BIG';
+
+    const { client } = createMockClient('antigravity', [{ spawnError: e2bigError }]);
+    let caught: unknown;
+    try {
+      await client.generateStructured({
+        purpose: 'extract',
+        systemPrompt: 's',
+        userPrompt: 'u',
+        schema: SimpleSchema
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(ModelError);
+    expect((caught as ModelError).code).toBe('context_too_large');
+    expect((caught as ModelError).retryable).toBe(false);
+    expect((caught as ModelError).safeMessage).toContain('E2BIG');
+    expect((caught as ModelError).safeMessage).not.toContain('登录');
+  });
+
+  it('回归 #5/#7：extractProbeErrorReason 仅返回固定脱敏错误类型，绝不泄露原始 stderr、路径或密钥', () => {
+    const nodeCrashStderr = [
+      'file:///opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js:108',
+      'throw new Error("Missing optional dependency @openai/codex-darwin-arm64 token=sk-secret-xyz at /Users/example/bin/codex");',
+      '      ^',
+      'Error: Missing optional dependency @openai/codex-darwin-arm64 token=sk-secret-xyz',
+      '    at file:///opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js:108:7'
+    ].join('\n');
+
+    const reason = extractProbeErrorReason(nodeCrashStderr, '', 1);
+    expect(reason).toBe('缺少运行依赖或安装不完整');
+    expect(reason).not.toContain('file:///opt/homebrew');
+    expect(reason).not.toContain('/Users/example');
+    expect(reason).not.toContain('sk-secret-xyz');
+
+    const unknownStderr = 'Sensitive dump: Bearer eyJhbGciOiJIUzI1NiJ9 at C:\\Users\\example\\secret.txt';
+    const unknownReason = extractProbeErrorReason(unknownStderr, '', 2);
+    expect(unknownReason).toBe('版本探测异常（退出码 2）');
+    expect(unknownReason).not.toContain('Bearer');
+    expect(unknownReason).not.toContain('C:\\Users\\example');
+  });
+
+  it('回归 Codex #3：buildAugmentedCliEnv 严格白名单过滤，隔离第三方 API Key 与跨厂配置变量', () => {
+    const noisyEnv: NodeJS.ProcessEnv = {
+      PATH: '/usr/bin',
+      HOME: '/Users/example',
+      LANG: 'zh_CN.UTF-8',
+      HTTPS_PROXY: 'http://127.0.0.1:7890',
+      CODEX_HOME: '/Users/example/.codex',
+      CLAUDE_CONFIG_DIR: '/Users/example/.claude',
+      GEMINI_CLI_HOME: '/Users/example/.gemini',
+      OPENAI_API_KEY: 'sk-openai-leak',
+      ANTHROPIC_API_KEY: 'sk-ant-leak',
+      IFLOW_API_KEY: 'iflow-leak',
+      AWS_SECRET_ACCESS_KEY: 'aws-leak',
+      CUSTOM_PRIVATE_TOKEN: 'secret-leak'
+    };
+
+    const codexEnv = buildAugmentedCliEnv(noisyEnv, {
+      cliId: 'codex',
+      platform: 'darwin',
+      homeDir: '/Users/example',
+      readdirSyncImpl: () => []
+    });
+
+    expect(codexEnv.HOME).toBe('/Users/example');
+    expect(codexEnv.LANG).toBe('zh_CN.UTF-8');
+    expect(codexEnv.HTTPS_PROXY).toBe('http://127.0.0.1:7890');
+    expect(codexEnv.CODEX_HOME).toBe('/Users/example/.codex');
+    // 禁止透传其他 CLI 配置或任何第三方 API Key
+    expect(codexEnv.CLAUDE_CONFIG_DIR).toBeUndefined();
+    expect(codexEnv.GEMINI_CLI_HOME).toBeUndefined();
+    expect(codexEnv.OPENAI_API_KEY).toBeUndefined();
+    expect(codexEnv.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(codexEnv.IFLOW_API_KEY).toBeUndefined();
+    expect(codexEnv.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+    expect(codexEnv.CUSTOM_PRIVATE_TOKEN).toBeUndefined();
+  });
+
+  it('回归 Codex #2/#6：超过安全 argv 字节预算前提前抛出 context_too_large 且不调起子进程', async () => {
+    const hugePrompt = '体检项目数值'.repeat(30_000); // > 180 KiB
+    const { client, calls } = createMockClient('iflow', [{ stdout: '{"ok": true, "source": "never"}' }]);
+
+    await expect(
+      client.generateStructured({
+        purpose: 'extract',
+        systemPrompt: 's',
+        userPrompt: hugePrompt,
+        schema: SimpleSchema
+      })
+    ).rejects.toMatchObject({
+      code: 'context_too_large',
+      retryable: false
+    });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('回归 Codex #4：defaultProbeExecutable 探测进程孵化孙进程持住 stdout 时超时也能及时清理进程树', async () => {
+    if (process.platform === 'win32') return;
+    const grandchildProbeScript = [
+      'const { spawn } = require("node:child_process");',
+      'spawn(process.execPath, ["-e", "setTimeout(() => {}, 15000)"], { stdio: ["ignore", "inherit", "inherit"] });',
+      'setTimeout(() => {}, 15000);'
+    ].join(' ');
+
+    const t0 = Date.now();
+    const result = await defaultProbeExecutable(process.execPath, ['-e', grandchildProbeScript], {
+      env: buildAugmentedCliEnv(process.env, { cliId: 'codex' }),
+      timeoutMs: 200,
+      killGraceMs: 100
+    });
+    const elapsed = Date.now() - t0;
+
+    expect(result.ok).toBe(false);
+    expect(result.errorMessage).toBe('版本探测超时');
+    expect(elapsed).toBeLessThan(2_000);
+  });
+
+  it('回归 Codex #5：同步 spawn 抛错无 timeoutTimer TDZ，且 win32 安全解析 npm .cmd shim 或结构化拒绝非 Node 批处理', async () => {
+    // 1. 同步抛错无 TDZ ReferenceError
+    const syncThrowSpawn: CliSpawnFn = () => {
+      const err = new Error('spawn EINVAL') as NodeJS.ErrnoException;
+      err.code = 'EINVAL';
+      throw err;
+    };
+    const probeRes = await defaultProbeExecutable('/opt/homebrew/bin/codex', ['--version'], {
+      env: { PATH: '/opt/homebrew/bin' },
+      timeoutMs: 1_000,
+      spawnImpl: syncThrowSpawn
+    });
+    expect(probeRes.ok).toBe(false);
+    expect(probeRes.errorMessage).toBe('当前平台不支持直接启动该脚本格式');
+
+    // 2. Windows npm .cmd shim 安全解析为 node + .js 入口
+    const shimPath = 'C:\\Users\\example\\AppData\\Roaming\\npm\\codex.cmd';
+    const targetJs = 'C:\\Users\\example\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js';
+    const npmShimBody = '@ECHO off\r\n"%dp0%\\node.exe"  "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n';
+    const resolvedJs = resolveWindowsCmdShimTarget(shimPath, {
+      readFileSyncImpl: () => npmShimBody,
+      statSyncImpl: createFakeFileStatMap({ [targetJs]: { isFile: true, mode: 0o644 } })
+    });
+    expect(resolvedJs).toBe(targetJs);
+
+    const preparedOk = prepareSpawnTarget(shimPath, ['--version'], {
+      platform: 'win32',
+      nodeExecPath: 'C:\\Program Files\\nodejs\\node.exe',
+      readFileSyncImpl: () => npmShimBody,
+      statSyncImpl: createFakeFileStatMap({ [targetJs]: { isFile: true, mode: 0o644 } })
+    });
+    expect(preparedOk).toEqual({
+      ok: true,
+      command: 'C:\\Program Files\\nodejs\\node.exe',
+      args: [targetJs, '--version']
+    });
+
+    // 3. 无法安全解析的非 Node .cmd/.bat 返回结构化失败，避免 shell:false 直接 EINVAL
+    const preparedBad = prepareSpawnTarget('C:\\Users\\example\\custom.bat', ['--version'], {
+      platform: 'win32',
+      readFileSyncImpl: () => '@ECHO off\r\necho hello\r\n',
+      statSyncImpl: createFakeFileStatMap({})
+    });
+    expect(preparedBad.ok).toBe(false);
+  });
+
+  it('回归 Codex #7：多字节 UTF-8 中文在两个 Buffer 边界切开时零 \\uFFFD 乱码', async () => {
+    const fullPayload = JSON.stringify({
+      ok: true,
+      source: '血压偏高建议复查血脂血糖与甲状腺功能'
+    });
+    const fullBuf = Buffer.from(fullPayload, 'utf8');
+    // 故意在首个 3 字节中文字符（“血” 占 3 字节）中间切开
+    const hanStart = fullBuf.indexOf(Buffer.from('血', 'utf8'));
+    expect(hanStart).toBeGreaterThan(0);
+    const chunk1 = fullBuf.subarray(0, hanStart + 1);
+    const chunk2 = fullBuf.subarray(hanStart + 1, hanStart + 5);
+    const chunk3 = fullBuf.subarray(hanStart + 5);
+
+    const { client } = createMockClient('kimi', [
+      { stdoutChunks: [chunk1, chunk2, chunk3] }
+    ]);
+    const res = await client.generateStructured({
+      purpose: 'assess',
+      systemPrompt: 's',
+      userPrompt: 'u',
+      schema: SimpleSchema
+    });
+    expect(res.data.source).toBe('血压偏高建议复查血脂血糖与甲状腺功能');
+    expect(res.data.source).not.toContain('\uFFFD');
+  });
+
+  it('回归 #9：初始调用与 JSON 格式修正重跑共享同一个 deadlineAt 总时长预算，避免最坏耗时翻倍', async () => {
+    // 总预算 180ms：第 1 次耗时 130ms 返回非法 JSON，第 2 次若耗时 500ms 应在剩余 ~50ms 内超时，总耗时远小于 2*180ms
+    const { client, calls } = createMockClient(
+      'kimi',
+      [
+        { delayMs: 130, stdout: 'invalid non-json text' },
+        { delayMs: 500, stdout: '{"ok": true, "source": "too-late"}' }
+      ],
+      { killGraceMs: 25 }
+    );
+
+    const t0 = Date.now();
+    await expect(
+      client.generateStructured({
+        purpose: 'assess',
+        systemPrompt: 's',
+        userPrompt: 'u',
+        timeouts: { totalMs: 180 },
+        schema: SimpleSchema
+      })
+    ).rejects.toMatchObject({
+      code: 'timeout',
+      retryable: true
+    });
+    const elapsed = Date.now() - t0;
+
+    expect(calls).toHaveLength(2);
+    expect(elapsed).toBeLessThan(320);
   });
 });

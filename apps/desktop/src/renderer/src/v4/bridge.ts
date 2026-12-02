@@ -1,13 +1,16 @@
-import type {
-  HealthDesktopV4Bridge,
-  V4ActionItemView,
-  V4AiSettingsView,
-  V4ClinicalFindingView,
-  V4DocumentListItem,
-  V4EventPayloadMap,
-  V4LabResultView,
-  V4MemberNoteView,
-  V4MemberSummary
+import {
+  DEFAULT_RECOMMENDED_MODEL,
+  inferProviderRecipientLabel,
+  parseCliProviderFromBaseUrl,
+  type HealthDesktopV4Bridge,
+  type V4ActionItemView,
+  type V4AiSettingsView,
+  type V4ClinicalFindingView,
+  type V4DocumentListItem,
+  type V4EventPayloadMap,
+  type V4LabResultView,
+  type V4MemberNoteView,
+  type V4MemberSummary
 } from '@contracts';
 
 /** 脱离 Electron 时的纯浏览器预览适配器（供本地视觉自检与开发预览使用） */
@@ -285,7 +288,7 @@ function createPreviewBridge(): HealthDesktopV4Bridge {
     configured: true,
     protocol: 'gemini',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    model: 'gemini-3.8-flash',
+    model: DEFAULT_RECOMMENDED_MODEL,
     assessModel: null,
     reviewModel: null,
     concurrency: 4,
@@ -372,6 +375,35 @@ function createPreviewBridge(): HealthDesktopV4Bridge {
     ]
   };
 
+  let consentedEndpointKey: string | null = null;
+
+  const computeConsentEndpointKey = (settings: {
+    protocol: V4AiSettingsView['protocol'];
+    baseUrl: string;
+    model: string;
+    cliExecutablePath?: string | null;
+  }): string => {
+    const trimmedUrl = settings.baseUrl.trim();
+    if (settings.protocol === 'cli_agent' || /^cli:\/\//i.test(trimmedUrl)) {
+      const cliId = parseCliProviderFromBaseUrl(trimmedUrl);
+      const canonicalCliUrl = cliId ? `cli://${cliId}` : trimmedUrl.replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase();
+      const execPart = (settings.cliExecutablePath ?? '').trim();
+      const modelPart = cliId === 'opencode' ? settings.model.trim() : '';
+      return `v4:cli_agent:${canonicalCliUrl}|exec=${execPart}|model=${modelPart}`;
+    }
+    try {
+      const parsed = new URL(trimmedUrl);
+      const pathname = parsed.pathname.replace(/\/+$/, '') || '/';
+      return `v4:${settings.protocol}:${parsed.origin.toLowerCase()}${pathname}${parsed.search || ''}`;
+    } catch {
+      const noHash = trimmedUrl.replace(/#.*$/, '');
+      const qIdx = noHash.indexOf('?');
+      const pathPart = (qIdx >= 0 ? noHash.slice(0, qIdx) : noHash).replace(/\/+$/, '').toLowerCase();
+      const searchPart = qIdx >= 0 ? noHash.slice(qIdx) : '';
+      return `v4:${settings.protocol}:${pathPart}${searchPart}`;
+    }
+  };
+
   const docListeners = new Set<(p: V4EventPayloadMap['documentUpdated']) => void>();
 
   const buildStats = () => ({
@@ -456,7 +488,7 @@ function createPreviewBridge(): HealthDesktopV4Bridge {
               currentDataVersion: member.dataVersion,
               isOutdated: member.assessmentOutdated,
               reviewStatus: 'verified_passed',
-              modelId: 'Qwen3.6',
+              modelId: DEFAULT_RECOMMENDED_MODEL,
               publishedAt: '2026-03-18T12:00:00Z',
               safetyRemovedCount: 0,
               overview: {
@@ -618,10 +650,25 @@ function createPreviewBridge(): HealthDesktopV4Bridge {
       return { ok: true, data: actions.find((a) => a.id === input.actionId)! };
     },
     async processAll(input) {
+      const currentEndpointKey = computeConsentEndpointKey(aiSettings);
+      const currentRecipient = aiSettings.recipientLabel.trim();
       if (input?.consentAcceptedRecipient) {
-        aiSettings = { ...aiSettings, consentedRecipient: input.consentAcceptedRecipient };
+        const acceptedRecipient = input.consentAcceptedRecipient.trim();
+        const acceptedKey = input.consentAcceptedEndpointKey?.trim();
+        if (
+          acceptedRecipient === currentRecipient
+          && (!acceptedKey || acceptedKey === currentEndpointKey)
+        ) {
+          aiSettings = { ...aiSettings, consentedRecipient: acceptedRecipient };
+          consentedEndpointKey = acceptedKey || currentEndpointKey;
+        }
       }
-      if (!aiSettings.consentedRecipient) {
+      if (
+        !aiSettings.consentedRecipient
+        || aiSettings.consentedRecipient.trim() !== currentRecipient
+        || !consentedEndpointKey
+        || consentedEndpointKey !== currentEndpointKey
+      ) {
         return {
           ok: false,
           error: {
@@ -630,7 +677,7 @@ function createPreviewBridge(): HealthDesktopV4Bridge {
             retryable: false,
             recipientLabel: aiSettings.recipientLabel,
             endpointUrl: aiSettings.baseUrl,
-            endpointKey: `v4:${aiSettings.protocol}:${aiSettings.baseUrl}`
+            endpointKey: currentEndpointKey
           }
         };
       }
@@ -641,7 +688,21 @@ function createPreviewBridge(): HealthDesktopV4Bridge {
       return { ok: true, data: aiSettings };
     },
     async saveAndTestAiSettings(input) {
-      const sameEndpoint = aiSettings.protocol === input.protocol && aiSettings.baseUrl === input.baseUrl;
+      const prevEndpointKey = computeConsentEndpointKey(aiSettings);
+      const prevRecipient = aiSettings.recipientLabel.trim();
+      const nextCliPath = input.protocol === 'cli_agent' ? (input.cliExecutablePath?.trim() || null) : null;
+      const nextRecipient = (input.recipientLabel?.trim() || inferProviderRecipientLabel(input.protocol, input.baseUrl)).trim();
+      const nextEndpointKey = computeConsentEndpointKey({
+        protocol: input.protocol,
+        baseUrl: input.baseUrl,
+        model: input.model,
+        cliExecutablePath: nextCliPath
+      });
+      const sameEndpoint = prevEndpointKey === nextEndpointKey;
+      const consentInvalidated = !sameEndpoint || nextRecipient !== prevRecipient;
+      if (consentInvalidated) {
+        consentedEndpointKey = null;
+      }
       aiSettings = {
         ...aiSettings,
         configured: true,
@@ -651,11 +712,12 @@ function createPreviewBridge(): HealthDesktopV4Bridge {
         assessModel: input.assessModel ?? null,
         reviewModel: input.reviewModel ?? null,
         concurrency: input.concurrency,
-        recipientLabel: input.recipientLabel || aiSettings.recipientLabel,
+        recipientLabel: nextRecipient,
         hasStoredApiKey: input.protocol === 'cli_agent'
           ? false
           : (input.clearStoredKey ? false : Boolean(input.apiKey || (sameEndpoint && aiSettings.hasStoredApiKey))),
-        cliExecutablePath: input.protocol === 'cli_agent' ? (input.cliExecutablePath ?? null) : null,
+        consentedRecipient: consentInvalidated ? null : aiSettings.consentedRecipient,
+        cliExecutablePath: nextCliPath,
         lastTestOk: true,
         lastTestMessage: '连通测试成功',
         lastTestLatencyMs: 85

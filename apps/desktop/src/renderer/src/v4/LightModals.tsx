@@ -258,6 +258,7 @@ export function AiSettingsModal({ open, initialSettings, onClose, onUpdated, onT
         <AiSettingsModalBody
           key={sessionId}
           initialSettings={frozenInitial}
+          {...(initialSettings.detectedClis !== undefined ? { liveDetectedClis: initialSettings.detectedClis } : {})}
           saving={saving}
           onSavingChange={setSaving}
           onClose={onClose}
@@ -271,6 +272,7 @@ export function AiSettingsModal({ open, initialSettings, onClose, onUpdated, onT
 
 function AiSettingsModalBody({
   initialSettings,
+  liveDetectedClis,
   saving,
   onSavingChange,
   onClose,
@@ -278,6 +280,7 @@ function AiSettingsModalBody({
   onToast
 }: {
   initialSettings: V4AiSettingsView;
+  liveDetectedClis?: V4DetectedCliView[];
   saving: boolean;
   onSavingChange(saving: boolean): void;
   onClose(): void;
@@ -349,6 +352,11 @@ function AiSettingsModalBody({
     });
   };
 
+  const effectiveDetectedClis =
+    liveDetectedClis !== initialSettings.detectedClis
+      ? (liveDetectedClis ?? savedSettings.detectedClis)
+      : (savedSettings.detectedClis ?? liveDetectedClis);
+
   const switchEndpoint = (
     nextProtocol: V4ApiProtocol,
     nextUrl: string,
@@ -363,19 +371,19 @@ function AiSettingsModalBody({
       setLastHttpEndpoint({ protocol: nextProtocol, baseUrl: nextUrl });
     }
     setDraftsByEndpoint((prev) => {
-      if (prev[nextKey] && !presetDefaults) return prev;
-      const existing = prev[nextKey];
+      // 已有草稿时完整保留用户编辑内容（含清空后的 "" 跟随默认模型与自定义路径/并发），仅首次进入该端点时填入预设默认值
+      if (prev[nextKey]) return prev;
       return {
         ...prev,
         [nextKey]: {
-          model: presetDefaults?.model ?? existing?.model ?? '',
-          assessModel: existing?.assessModel ?? '',
-          reviewModel: existing?.reviewModel ?? '',
-          concurrency: presetDefaults?.concurrency ?? existing?.concurrency ?? 2,
+          model: presetDefaults?.model ?? '',
+          assessModel: presetDefaults?.assessModel ?? '',
+          reviewModel: presetDefaults?.reviewModel ?? '',
+          concurrency: presetDefaults?.concurrency ?? 2,
           recipientLabel: presetDefaults?.recipientLabel ?? inferProviderRecipientLabel(nextProtocol, nextUrl),
-          apiKeyInput: existing?.apiKeyInput ?? '',
-          clearStoredKey: existing?.clearStoredKey ?? false,
-          cliExecutablePath: existing?.cliExecutablePath ?? ''
+          apiKeyInput: presetDefaults?.apiKeyInput ?? '',
+          clearStoredKey: false,
+          cliExecutablePath: presetDefaults?.cliExecutablePath ?? ''
         }
       };
     });
@@ -400,7 +408,7 @@ function AiSettingsModalBody({
     if (lastCliBaseUrl) {
       switchEndpoint('cli_agent', lastCliBaseUrl);
     } else {
-      const targetCli = pickDefaultCliPreset(savedSettings.detectedClis);
+      const targetCli = pickDefaultCliPreset(effectiveDetectedClis);
       switchEndpoint('cli_agent', targetCli.baseUrl, {
         model: targetCli.defaultModel,
         concurrency: targetCli.defaultConcurrency,
@@ -418,7 +426,7 @@ function AiSettingsModalBody({
   const showTextOnlyWarning = mode === 'http' && isKnownTextOnlyModel(currentDraft.model);
 
   const detectedCliMap = new Map<V4CliProviderId, V4DetectedCliView>(
-    (savedSettings.detectedClis ?? []).map((item) => [item.id, item])
+    (effectiveDetectedClis ?? []).map((item) => [item.id, item])
   );
   const selectedCliPreset = mode === 'cli' ? findCliProviderPreset(baseUrl) : null;
   const selectedCliDetected = selectedCliPreset ? detectedCliMap.get(selectedCliPreset.id) : undefined;
@@ -454,7 +462,7 @@ function AiSettingsModalBody({
         return;
       }
       setSavedSettings((prev) => {
-        const mergedClis = res.data.detectedClis ?? prev.detectedClis;
+        const mergedClis = res.data.detectedClis ?? liveDetectedClis ?? prev.detectedClis;
         return {
           ...res.data,
           ...(mergedClis !== undefined ? { detectedClis: mergedClis } : {})

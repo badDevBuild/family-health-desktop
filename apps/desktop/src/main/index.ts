@@ -250,9 +250,9 @@ function registerV4IpcHandlers(): void {
     return svc.processAll(input);
   });
 
-  ipcMain.handle(V4_IPC_CHANNELS.aiGetSettings, (event) => {
+  ipcMain.handle(V4_IPC_CHANNELS.aiGetSettings, async (event) => {
     validateSender(event);
-    return svc.getAiSettings();
+    return await svc.getAiSettingsAsync();
   });
 
   ipcMain.handle(V4_IPC_CHANNELS.aiSaveAndTest, async (event, input) => {

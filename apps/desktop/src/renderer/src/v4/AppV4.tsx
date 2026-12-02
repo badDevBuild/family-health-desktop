@@ -118,8 +118,19 @@ export function AppV4() {
   const activeMemberIdRef = useRef<string | null>(null);
   const overviewReqIdRef = useRef(0);
   const aiSettingsVersionRef = useRef(0);
+  const mountedRef = useRef(true);
   const memberNameInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+
+  const openAiSettings = useCallback(() => {
+    setSettingsOpen(true);
+    const settingsVerBefore = aiSettingsVersionRef.current;
+    void bridge.getAiSettings().then((res) => {
+      if (mountedRef.current && res.ok && settingsVerBefore === aiSettingsVersionRef.current) {
+        setAiSettings(res.data);
+      }
+    });
+  }, [bridge]);
 
   const showToast = useCallback((message: string) => {
     setToastText(message);
@@ -132,10 +143,14 @@ export function AppV4() {
     }, 3800);
   }, []);
 
-  useEffect(() => () => {
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current);
-    }
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -278,7 +293,7 @@ export function AppV4() {
       }
       if (res.error.code === 'AI_NOT_CONFIGURED' || res.error.code === 'API_KEY_REQUIRED') {
         setNoticeText(res.error.message);
-        setSettingsOpen(true);
+        openAiSettings();
         return;
       }
       setNoticeText(res.error.message);
@@ -490,7 +505,7 @@ export function AppV4() {
             <button
               type="button"
               className={`ai-state ${aiSettings?.configured ? 'is-connected' : 'is-error'}`}
-              onClick={() => setSettingsOpen(true)}
+              onClick={openAiSettings}
             >
               <span className="ai-state__dot" />
               <Settings size={16} />
