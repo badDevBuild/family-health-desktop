@@ -1,5 +1,6 @@
-import { Activity, Eye, Leaf, Moon, ShieldCheck, Sparkles, Utensils } from 'lucide-react';
-import type { V4LifestyleDomain, V4LifestyleGuideItemView, V4MemberOverview } from '@contracts';
+import { useState } from 'react';
+import { Activity, ChevronDown, ChevronRight, Eye, Leaf, Moon, Sparkles, Utensils } from 'lucide-react';
+import type { V4LifestyleDomain, V4MemberOverview } from '@contracts';
 
 export interface LifestyleGuideTabProps {
   overview: V4MemberOverview;
@@ -9,160 +10,186 @@ export interface LifestyleGuideTabProps {
 const DOMAIN_META: ReadonlyArray<{
   id: V4LifestyleDomain;
   title: string;
-  description: string;
   icon: typeof Utensils;
 }> = [
-  { id: 'diet', title: '饮食调整', description: '结合个体指标、消化状态与日常三餐习惯的具体吃法', icon: Utensils },
-  { id: 'exercise', title: '运动与活动', description: '可落地的每周运动频率、强度、时长与保护建议', icon: Activity },
-  { id: 'sleep', title: '作息与睡眠', description: '有助于代谢恢复、免疫稳定与护胃的作息节奏', icon: Moon },
-  { id: 'daily_habits', title: '日常习惯与护养', description: '护胃、护颈椎、护眼、口腔护理及自我观察要点', icon: Eye },
-  { id: 'supplements', title: '营养与补充剂核对', description: '非处方营养方向与正在服用保健品的就医核对建议', icon: Leaf }
+  { id: 'diet', title: '饮食调整', icon: Utensils },
+  { id: 'exercise', title: '运动与活动', icon: Activity },
+  { id: 'sleep', title: '作息与睡眠', icon: Moon },
+  { id: 'daily_habits', title: '日常护养习惯', icon: Eye },
+  { id: 'supplements', title: '营养与补充剂核对', icon: Leaf }
 ];
 
+const RHYTHM_PATTERNS: readonly RegExp[] = [
+  /每周(?:保持|进行|至少)?\s*\d+[～~\-－]?\d*\s*次/g,
+  /每次(?:不少于|约)?\s*\d+[～~\-－]?\d*\s*分钟/g,
+  /每\s*\d+[～~\-－]?\d*\s*(?:分钟|小时)/g,
+  /\d+\s*[～~\-－]\s*\d+\s*小时睡眠/g,
+  /晚上\s*\d+\s*点前/g,
+  /三餐(?:需|应)?定时定量|餐后[散步走动]+|巴氏刷牙法|软毛牙刷|生理海盐水|20-20-20/g
+];
+
+function extractRhythmChips(text: string): string[] {
+  const chips: string[] = [];
+  const seen = new Set<string>();
+  for (const pat of RHYTHM_PATTERNS) {
+    const matches = text.match(pat);
+    if (!matches) continue;
+    for (const raw of matches) {
+      const cleaned = raw.trim();
+      if (!seen.has(cleaned)) {
+        seen.add(cleaned);
+        chips.push(cleaned);
+      }
+      if (chips.length >= 3) return chips;
+    }
+  }
+  return chips;
+}
+
 export function LifestyleGuideTab({ overview, onTriggerAssessment }: LifestyleGuideTabProps) {
+  const [activeDomain, setActiveDomain] = useState<'all' | V4LifestyleDomain>('all');
+  const [expandedWhyIds, setExpandedWhyIds] = useState<Record<string, boolean>>({});
   const guide = overview.publishedAssessment?.lifestyleGuide ?? null;
   const legacyLifestyleActions = overview.actions.filter((a) => a.domain === 'lifestyle');
 
-  const scrollToDomain = (domainId: string) => {
-    const el = document.getElementById(`v4-life-${domainId}`);
-    el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  };
+  if (!guide) {
+    return (
+      <section className="v4-hero-card">
+        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+          <h2 style={{ margin: 0 }}>更新综合解读后即可生成五大类生活指南</h2>
+          <button
+            type="button"
+            className="primary-button"
+            disabled={overview.assessmentJobStatus === 'running' || overview.member.documentCount === 0}
+            onClick={onTriggerAssessment}
+          >
+            <Sparkles size={16} /> 更新综合解读
+          </button>
+        </div>
+        <p>新版指南会把饮食、运动、作息、日常护养和补充剂核对拆分成清晰节奏卡片，一眼照着做。</p>
+        {legacyLifestyleActions.length > 0 && (
+          <div className="v4-cards-grid" style={{ marginTop: 8 }}>
+            {legacyLifestyleActions.map((act) => (
+              <div key={act.id} className="v4-soft-surface" style={{ display: 'grid', gap: 6 }}>
+                <strong>{act.title}</strong>
+                <p style={{ margin: 0, fontSize: 15 }}>{act.firstStep}</p>
+                <span className="v4-kv-chip" style={{ justifySelf: 'start' }}>节奏：{act.timing}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+    );
+  }
+
+  const visibleItems = activeDomain === 'all'
+    ? guide.items
+    : guide.items.filter((i) => i.domain === activeDomain);
 
   return (
-    <div style={{ display: 'grid', gap: 20 }}>
-      <div className="v4-disclaimer-bar">
-        <span>
-          <ShieldCheck size={16} style={{ verticalAlign: 'text-bottom', marginRight: 6, color: 'var(--primary-dark)' }} />
-          生活指南根据历史体检、影像与病理整理，仅供日常作息饮食参考；不包含处方药或中药调理建议。
-        </span>
-      </div>
+    <div style={{ display: 'grid', gap: 18 }}>
+      {/* 优先小事步骤卡 + 总方向 */}
+      <section className="v4-hero-card">
+        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+          <h2 style={{ margin: 0 }}>日常生活安排与节奏指南</h2>
+          <span className="v4-pill v4-pill--normal">五大领域 · 共 {guide.items.length} 项具体做法</span>
+        </div>
 
-      {guide ? (
-        <>
-          <section className="v4-hero-card">
-            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-              <div>
-                <span className="eyebrow">日常健康生活指南</span>
-                <h2 style={{ margin: '4px 0 0' }}>把健康关注变成每天可照着做的生活安排</h2>
+        {guide.summary && <p style={{ margin: 0, color: 'var(--warm-700)' }}>{guide.summary}</p>}
+
+        {guide.topPriorities.length > 0 && (
+          <div className="v4-priority-steps" aria-label="本阶段优先做好的事">
+            {guide.topPriorities.map((priority, idx) => (
+              <div key={idx} className="v4-priority-step-card">
+                <span className="v4-step-num" aria-hidden="true">{idx + 1}</span>
+                <strong>{priority}</strong>
               </div>
-              <span className="v4-pill v4-pill--normal">共 {guide.items.length} 项具体建议</span>
-            </div>
+            ))}
+          </div>
+        )}
 
-            {guide.summary && <p style={{ lineHeight: 1.75 }}>{guide.summary}</p>}
+        <div className="button-row" role="group" aria-label="按生活领域筛选">
+          <button
+            type="button"
+            className={activeDomain === 'all' ? 'primary-button' : 'secondary-button'}
+            onClick={() => setActiveDomain('all')}
+          >
+            全部领域 ({guide.items.length})
+          </button>
+          {DOMAIN_META.map((dom) => {
+            const Icon = dom.icon;
+            const count = guide.items.filter((i) => i.domain === dom.id).length;
+            return (
+              <button
+                key={dom.id}
+                type="button"
+                className={activeDomain === dom.id ? 'primary-button' : 'secondary-button'}
+                onClick={() => setActiveDomain(dom.id)}
+              >
+                <Icon size={16} />
+                <span>{dom.title} ({count})</span>
+              </button>
+            );
+          })}
+        </div>
+      </section>
 
-            {guide.topPriorities.length > 0 && (
-              <div className="v4-system-advice">
-                <strong style={{ fontSize: 16 }}>本阶段优先做好的 {guide.topPriorities.length} 件事</strong>
-                <ol style={{ margin: '8px 0 0', paddingLeft: 22, display: 'grid', gap: 6 }}>
-                  {guide.topPriorities.map((p, idx) => (
-                    <li key={idx} style={{ fontSize: 15, color: 'var(--warm-900)' }}>{p}</li>
+      <div className="v4-cards-grid">
+        {visibleItems.map((item) => {
+          const domMeta = DOMAIN_META.find((d) => d.id === item.domain) ?? DOMAIN_META[3]!;
+          const Icon = domMeta.icon;
+          const chips = extractRhythmChips(item.recommendation);
+          const hasExtra = Boolean(item.why || item.caution);
+          const isOpen = Boolean(expandedWhyIds[item.id]);
+
+          return (
+            <article key={item.id} className="v4-finding-card">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <span className="v4-organ-badge v4-organ-badge--normal">
+                    <Icon size={19} />
+                  </span>
+                  <span style={{ fontSize: 13, fontWeight: 650, color: 'var(--primary-dark)' }}>{domMeta.title}</span>
+                </div>
+              </div>
+
+              <strong style={{ fontSize: 18, color: 'var(--warm-900)' }}>{item.title}</strong>
+
+              {chips.length > 0 && (
+                <div className="v4-kv-row">
+                  {chips.map((c) => (
+                    <span key={c} className="v4-pill v4-pill--normal">{c}</span>
                   ))}
-                </ol>
-              </div>
-            )}
+                </div>
+              )}
 
-            <nav className="v4-lifestyle-nav" aria-label="五大类生活指南跳转">
-              {DOMAIN_META.map((dom) => {
-                const Icon = dom.icon;
-                const count = guide.items.filter((i) => i.domain === dom.id).length;
-                return (
+              <p style={{ margin: 0, fontSize: 15, color: 'var(--warm-700)', lineHeight: 1.65 }}>
+                {item.recommendation}
+              </p>
+
+              {hasExtra && (
+                <div>
                   <button
-                    key={dom.id}
                     type="button"
-                    className="v4-lifestyle-nav__btn"
-                    onClick={() => scrollToDomain(dom.id)}
+                    className="text-button"
+                    style={{ minHeight: 34, fontSize: 14, padding: 0 }}
+                    onClick={() => setExpandedWhyIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))}
                   >
-                    <Icon size={20} style={{ color: 'var(--primary-dark)' }} />
-                    <div>
-                      <strong style={{ display: 'block', fontSize: 15 }}>{dom.title}</strong>
-                      <span style={{ fontSize: 13, color: 'var(--warm-600)' }}>
-                        {count > 0 ? `${count} 项建议` : '暂无特别调整'}
-                      </span>
-                    </div>
+                    {isOpen ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+                    {isOpen ? '收起原因与提醒' : '查看原因与注意事项'}
                   </button>
-                );
-              })}
-            </nav>
-          </section>
-
-          <div style={{ display: 'grid', gap: 16 }}>
-            {DOMAIN_META.map((dom) => {
-              const items: V4LifestyleGuideItemView[] = guide.items.filter((i) => i.domain === dom.id);
-              const Icon = dom.icon;
-              return (
-                <section key={dom.id} id={`v4-life-${dom.id}`} className="panel v4-lifestyle-section">
-                  <div className="panel__heading">
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                      <Icon size={20} style={{ color: 'var(--primary-dark)' }} />
-                      <div>
-                        <h3 style={{ margin: 0 }}>{dom.title}</h3>
-                        <p style={{ margin: '2px 0 0', fontSize: 14, color: 'var(--warm-600)' }}>{dom.description}</p>
-                      </div>
-                    </div>
-                    <span className="v4-pill v4-pill--neutral">{items.length} 项</span>
-                  </div>
-
-                  {items.length === 0 ? (
-                    <p style={{ margin: 0, color: 'var(--warm-600)' }}>当前资料在该方面暂无需要特别调整的项目，保持原有健康习惯即可。</p>
-                  ) : (
-                    <div className="v4-cards-grid">
-                      {items.map((item) => (
-                        <article key={item.id} className="v4-finding-card" style={{ boxShadow: 'none' }}>
-                          <strong style={{ fontSize: 17, color: 'var(--warm-900)' }}>{item.title}</strong>
-                          <p style={{ margin: 0, fontSize: 15, color: 'var(--warm-900)', lineHeight: 1.7 }}>
-                            {item.recommendation}
-                          </p>
-                          {item.why && (
-                            <div style={{ fontSize: 14, color: 'var(--warm-700)', background: 'var(--warm-50)', padding: '8px 10px', borderRadius: 10 }}>
-                              <strong>关联原因：</strong>{item.why}
-                            </div>
-                          )}
-                          {item.caution && (
-                            <div style={{ fontSize: 14, color: '#8c5d05', background: 'var(--warning-bg)', padding: '8px 10px', borderRadius: 10 }}>
-                              <strong>注意事项：</strong>{item.caution}
-                            </div>
-                          )}
-                        </article>
-                      ))}
+                  {isOpen && (
+                    <div className="v4-soft-surface" style={{ marginTop: 8, display: 'grid', gap: 6, fontSize: 14 }}>
+                      {item.why && <div><strong>为什么这样做：</strong>{item.why}</div>}
+                      {item.caution && <div style={{ color: '#8c5d05' }}><strong>注意事项：</strong>{item.caution}</div>}
                     </div>
                   )}
-                </section>
-              );
-            })}
-          </div>
-        </>
-      ) : (
-        <section className="v4-hero-card">
-          <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
-            <div>
-              <span className="eyebrow">日常健康生活指南</span>
-              <h2 style={{ margin: '4px 0 0' }}>更新综合解读后即可生成完整五大类生活指南</h2>
-            </div>
-            <button
-              type="button"
-              className="primary-button"
-              disabled={overview.assessmentJobStatus === 'running' || overview.member.documentCount === 0}
-              onClick={onTriggerAssessment}
-            >
-              <Sparkles size={16} /> 更新综合解读
-            </button>
-          </div>
-          <p>新版指南会结合全部检验与影像记录，拆分为饮食调整、运动建议、作息睡眠、日常护养及补充剂核对五大块。</p>
-
-          {legacyLifestyleActions.length > 0 && (
-            <div style={{ display: 'grid', gap: 10, marginTop: 8 }}>
-              <strong style={{ fontSize: 16 }}>已保留的此前日常行动建议（{legacyLifestyleActions.length} 项）</strong>
-              {legacyLifestyleActions.map((act) => (
-                <div key={act.id} className="v4-finding-card" style={{ boxShadow: 'none' }}>
-                  <strong>{act.title}</strong>
-                  <p style={{ margin: 0, fontSize: 15 }}>{act.firstStep}</p>
-                  <span className="v4-kv-chip" style={{ justifySelf: 'start' }}>节奏：{act.timing}</span>
                 </div>
-              ))}
-            </div>
-          )}
-        </section>
-      )}
+              )}
+            </article>
+          );
+        })}
+      </div>
     </div>
   );
 }

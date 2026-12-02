@@ -226,4 +226,61 @@ describe('软标准化、单位换算对齐、参考区间同步与同日去重�
     });
     expect(pathology.systemIds[0]).toBe('digestive');
   });
+
+  it('带括号缩写后缀的检验名（如血清促甲状腺激素(TSH)、谷丙转氨酶(ALT)）精准合并同一趋势序列且不误合餐后血糖', () => {
+    const tshPlain = softNormalizeLabResult('doc-tsh-1', makeLab({
+      rawName: '促甲状腺激素',
+      valueText: '6.87',
+      numericValue: 6.87,
+      unit: 'mIU/L',
+      refLow: 0.27,
+      refHigh: 4.2,
+      abnormalFlag: 'high',
+      examDate: '2022-06-11'
+    }));
+    const tshBracket = softNormalizeLabResult('doc-tsh-2', makeLab({
+      rawName: '血清促甲状腺激素(TSH)',
+      valueText: '4.458',
+      numericValue: 4.458,
+      unit: 'mIU/L',
+      refLow: 0.27,
+      refHigh: 4.2,
+      abnormalFlag: 'high',
+      examDate: '2026-10-15'
+    }));
+    expect(tshPlain.canonicalCode).toBe('thyroid-tsh');
+    expect(tshBracket.canonicalCode).toBe('thyroid-tsh');
+    const tshTrends = buildNormalizedLabTrends([tshPlain, tshBracket]);
+    expect(tshTrends).toHaveLength(1);
+    expect(tshTrends[0]!.points).toHaveLength(2);
+
+    const altPlain = softNormalizeLabResult('doc-alt-1', makeLab({
+      rawName: '丙氨酸氨基转移酶',
+      valueText: '25',
+      numericValue: 25,
+      unit: 'U/L',
+      examDate: '2026-10-15'
+    }));
+    const altBracket = softNormalizeLabResult('doc-alt-2', makeLab({
+      rawName: '谷丙转氨酶(ALT)',
+      valueText: '97.3',
+      numericValue: 97.3,
+      unit: 'U/L',
+      abnormalFlag: 'high',
+      examDate: '2025-12-24'
+    }));
+    const altTrends = buildNormalizedLabTrends([altPlain, altBracket]);
+    expect(altTrends).toHaveLength(1);
+    expect(altTrends[0]!.canonicalCode).toBe('liver-alt');
+    expect(altTrends[0]!.points).toHaveLength(2);
+
+    // 餐后2小时括号不得被误剥离为普通血糖
+    const ppg = softNormalizeLabResult('doc-glu', makeLab({
+      rawName: '葡萄糖(餐后2小时)',
+      valueText: '6.8',
+      numericValue: 6.8,
+      unit: 'mmol/L'
+    }));
+    expect(ppg.canonicalCode).not.toBe('metabolic-fasting-glucose');
+  });
 });

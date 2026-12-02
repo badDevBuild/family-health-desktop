@@ -518,7 +518,409 @@
   color: var(--warm-800);
 }
 
-/* 检查时间轴 */
+/* 质感表面与图标徽章（无嵌套双边框） */
+::selection {
+  background: var(--primary-light);
+  color: var(--primary-dark);
+}
+
+.content-area::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.content-area::-webkit-scrollbar-thumb {
+  background: #d8d3cb;
+  border-radius: 999px;
+}
+
+.v4-soft-surface {
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--warm-50);
+}
+
+.v4-organ-badge {
+  width: 36px;
+  height: 36px;
+  flex: 0 0 auto;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+}
+
+.v4-organ-badge--normal {
+  background: var(--primary-light);
+  color: var(--primary-dark);
+}
+
+.v4-organ-badge--attention {
+  background: var(--warning-bg);
+  color: #8c5d05;
+}
+
+.v4-organ-badge--urgent {
+  background: var(--alert-bg);
+  color: #9c3e20;
+}
+
+.v4-organ-badge--no_data {
+  background: var(--warm-100);
+  color: var(--warm-600);
+}
+
+.v4-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  display: inline-block;
+  flex: 0 0 auto;
+}
+
+.v4-dot--normal { background: var(--primary); }
+.v4-dot--attention { background: var(--warning); }
+.v4-dot--urgent { background: var(--alert); }
+.v4-dot--no_data { background: var(--warm-400); }
+
+/* 交互式人体健康图谱 */
+.v4-body-map {
+  display: grid;
+  grid-template-columns: 270px minmax(0, 1fr);
+  gap: 16px;
+  align-items: stretch;
+  padding: 12px;
+  border-radius: 14px;
+  background: var(--warm-50);
+}
+
+.v4-body-map__stage {
+  display: grid;
+  gap: 8px;
+  justify-items: center;
+}
+
+.v4-body-map__svg {
+  width: 100%;
+  max-width: 260px;
+  height: auto;
+  overflow: visible;
+}
+
+.v4-hotspot {
+  cursor: pointer;
+}
+
+.v4-hotspot:focus-visible {
+  outline: none;
+}
+
+.v4-hotspot-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: v4-pulse 2.8s ease-in-out infinite;
+}
+
+@keyframes v4-pulse {
+  0%, 100% { transform: scale(0.95); opacity: 0.72; }
+  50% { transform: scale(1.22); opacity: 0.3; }
+}
+
+.v4-body-map__side-pills {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+
+.v4-side-organ-btn {
+  min-height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--warm-200);
+  border-radius: 999px;
+  background: #fff;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--warm-700);
+  cursor: pointer;
+}
+
+.v4-side-organ-btn.is-active {
+  border-color: var(--primary);
+  background: var(--primary-light);
+  color: var(--primary-dark);
+}
+
+.v4-body-map__preview {
+  padding: 16px 18px;
+  border-radius: 14px;
+  background: #fff;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.v4-inline-hint {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--primary-light);
+  color: var(--primary-dark);
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+/* 状态比例条 */
+.v4-dist-wrap {
+  display: grid;
+  gap: 8px;
+}
+
+.v4-dist-bar {
+  height: 10px;
+  border-radius: 999px;
+  overflow: hidden;
+  display: flex;
+  gap: 2px;
+  background: var(--warm-100);
+}
+
+.v4-dist-seg { height: 100%; transition: width 260ms ease-out; }
+.v4-dist-seg.is-urgent, .v4-dist-dot.is-urgent { background: var(--alert); }
+.v4-dist-seg.is-attention, .v4-dist-dot.is-attention { background: var(--warning); }
+.v4-dist-seg.is-normal, .v4-dist-dot.is-normal { background: var(--primary); }
+.v4-dist-seg.is-neutral, .v4-dist-dot.is-neutral { background: var(--warm-400); }
+
+.v4-dist-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.v4-dist-chip {
+  min-height: 32px;
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--warm-700);
+  cursor: pointer;
+}
+
+.v4-dist-chip:hover {
+  background: var(--warm-100);
+}
+
+.v4-dist-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+}
+
+/* 图表卡片：参考区间标尺 + 趋势折线 */
+.v4-charts-2col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.v4-chart-card {
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: var(--warm-50);
+  display: grid;
+  gap: 10px;
+  align-content: start;
+}
+
+.v4-gauge {
+  display: grid;
+  gap: 6px;
+}
+
+.v4-gauge__top {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.v4-gauge__value {
+  font-size: 22px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.v4-gauge__value small {
+  margin-left: 4px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--warm-600);
+}
+
+.v4-gauge__value.is-normal { color: var(--primary-dark); }
+.v4-gauge__value.is-attention { color: #b86c08; }
+
+.v4-gauge__meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--warm-600);
+}
+
+.v4-gauge__track {
+  position: relative;
+  height: 10px;
+  border-radius: 999px;
+  background: #e9e4dc;
+}
+
+.v4-gauge__normal-zone {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 999px;
+  background: rgba(59, 155, 111, 0.34);
+}
+
+.v4-gauge__marker {
+  position: absolute;
+  top: 50%;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  transform: translate(-50%, -50%);
+  border: 2.5px solid #fff;
+  box-shadow: 0 1px 4px rgba(44, 40, 36, 0.25);
+  transition: left 250ms ease-out;
+}
+
+.v4-gauge__marker.is-normal { background: var(--primary); }
+.v4-gauge__marker.is-attention { background: var(--warning); }
+
+.v4-gauge__bounds {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--warm-600);
+  font-variant-numeric: tabular-nums;
+}
+
+.v4-trend-svg-wrap {
+  display: grid;
+  gap: 4px;
+}
+
+.v4-trend-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.v4-trend-line-anim {
+  stroke-dasharray: 1200;
+  stroke-dashoffset: 1200;
+  animation: v4-draw-line 550ms ease-out forwards;
+}
+
+@keyframes v4-draw-line {
+  to { stroke-dashoffset: 0; }
+}
+
+.v4-trend-svg-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  color: var(--warm-600);
+  font-variant-numeric: tabular-nums;
+}
+
+.v4-bead-timeline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #fff;
+}
+
+.v4-bead-item {
+  display: grid;
+  justify-items: center;
+  gap: 3px;
+  min-width: 52px;
+}
+
+.v4-bead-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+}
+
+.v4-bead-dot.is-normal { background: var(--primary); }
+.v4-bead-dot.is-attention { background: var(--warning); }
+
+/* 复查清单紧凑可展开行 */
+.v4-action-title-btn {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* 身体系统历次节点条 */
+.v4-node-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.v4-node-chip {
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: var(--warm-100);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--warm-700);
+}
+
+/* 检查时间轴：日历块 + 年份筛 */
+.v4-year-chip {
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--warm-200);
+  border-radius: 999px;
+  background: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--warm-600);
+  cursor: pointer;
+}
+
+.v4-year-chip.is-active {
+  border-color: var(--primary-dark);
+  background: var(--primary-light);
+  color: var(--primary-dark);
+}
+
 .v4-timeline-year {
   display: flex;
   align-items: center;
@@ -532,44 +934,92 @@
   color: var(--warm-900);
 }
 
-.v4-timeline-card {
-  padding: 16px 20px;
+.v4-timeline-row {
+  padding: 16px;
   border: 1px solid var(--warm-200);
   border-radius: 16px;
   background: #fff;
   box-shadow: var(--shadow);
   display: grid;
-  gap: 10px;
+  grid-template-columns: 64px minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
 }
 
-/* 日常生活指南 */
-.v4-lifestyle-nav {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-  gap: 10px;
-  margin-top: 6px;
-}
-
-.v4-lifestyle-nav__btn {
-  min-height: 58px;
-  padding: 10px 14px;
-  border: 1px solid var(--warm-200);
+.v4-date-box {
+  padding: 8px 6px;
   border-radius: 12px;
-  background: var(--warm-50);
+  background: var(--warm-100);
+  display: grid;
+  justify-items: center;
+  gap: 1px;
+  font-variant-numeric: tabular-nums;
+}
+
+.v4-date-box strong {
+  font-size: 20px;
+  line-height: 1.1;
+  color: var(--warm-900);
+}
+
+.v4-date-box span {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--primary-dark);
+}
+
+.v4-date-box small {
+  font-size: 11px;
+  color: var(--warm-600);
+}
+
+.v4-timeline-row__body {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* 日常生活指南优先步骤卡 */
+.v4-priority-steps {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.v4-priority-step-card {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--primary-light);
   display: flex;
   align-items: center;
   gap: 10px;
-  text-align: left;
-  cursor: pointer;
-  transition: 150ms ease-out;
+  color: var(--warm-900);
+  font-size: 15px;
+  line-height: 1.45;
 }
 
-.v4-lifestyle-nav__btn:hover {
-  border-color: rgba(59, 155, 111, 0.45);
-  background: var(--primary-light);
-}
-
-.v4-lifestyle-section {
+.v4-step-num {
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  border-radius: 999px;
+  background: var(--primary-dark);
+  color: #fff;
   display: grid;
-  gap: 14px;
+  place-items: center;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+@media (max-width: 1120px) {
+  .v4-body-map { grid-template-columns: 1fr; }
+  .v4-charts-2col { grid-template-columns: 1fr; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .v4-hotspot-pulse,
+  .v4-trend-line-anim {
+    animation: none;
+    stroke-dashoffset: 0;
+  }
 }

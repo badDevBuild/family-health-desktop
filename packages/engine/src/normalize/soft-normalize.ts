@@ -177,6 +177,14 @@ export const TOP_12_UNIT_CONVERSIONS: readonly UnitConversionRule[] = [
     fromUnit: 'mg/dl',
     toUnit: 'mg/l',
     factor: 10
+  },
+  {
+    ruleId: 'tsh-uiu-to-miu-l',
+    conceptIds: ['thyroid-tsh'],
+    rawNamePattern: /促甲状腺|\btsh\b/i,
+    fromUnit: 'uiu/ml',
+    toUnit: 'miu/l',
+    factor: 1
   }
 ];
 

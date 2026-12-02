@@ -245,7 +245,11 @@ export class FactsRepositoryV4 {
   }
 
   getNormalizedLabTrends(memberId: string): LabTrendSeries[] {
-    const labs = this.listLabResults(memberId);
+    const labs = this.listLabResults(memberId).map((lab) => {
+      if (lab.canonicalCode) return lab;
+      const renorm = softNormalizeLabResult(lab.documentId, lab);
+      return renorm.canonicalCode ? renorm : lab;
+    });
     return buildNormalizedLabTrends(labs);
   }
 

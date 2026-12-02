@@ -126,14 +126,14 @@ const CONCEPT_SEEDS: readonly ConceptSeed[] = [
   { id: 'metabolic-fasting-insulin', canonicalName: '空腹胰岛素', aliases: ['空腹胰岛素', '胰岛素', '血清胰岛素', 'fins', 'ins', 'fasting insulin'], specimen: '血清', compatibleUnits: ['uiu/ml', 'miu/l', 'pmol/l'], systemLinks: [{ systemId: 'endocrine_metabolic', relation: 'direct' }], topicId: 'glucose-metabolism' },
   { id: 'metabolic-c-peptide', canonicalName: 'C肽', aliases: ['c肽', '空腹c肽', '血清c肽', 'c-peptide', 'cps'], specimen: '血清', compatibleUnits: ['ng/ml', 'nmol/l', 'pmol/l'], systemLinks: [{ systemId: 'endocrine_metabolic', relation: 'direct' }], topicId: 'glucose-metabolism' },
   { id: 'metabolic-ga', canonicalName: '糖化白蛋白', aliases: ['糖化白蛋白', '糖化血清蛋白', '果糖胺', 'ga', 'gsp'], specimen: '血清', compatibleUnits: ['%', 'mmol/l', 'umol/l'], systemLinks: [{ systemId: 'endocrine_metabolic', relation: 'direct' }], topicId: 'glucose-metabolism' },
-  { id: 'thyroid-tsh', canonicalName: '促甲状腺激素', aliases: ['促甲状腺激素', '血清促甲状腺激素', '促甲状腺素', 'tsh'], specimen: '血清', compatibleUnits: ['miu/l', 'uiu/ml', 'miu/ml'], systemLinks: [{ systemId: 'endocrine_metabolic', relation: 'direct' }], topicId: 'thyroid' },
+  { id: 'thyroid-tsh', canonicalName: '促甲状腺激素', aliases: ['促甲状腺激素', '血清促甲状腺激素', '血清促甲状腺激素测定', '促甲状腺激素测定', '促甲状腺激素超敏', '超敏促甲状腺激素', '促甲状腺素', 'tsh'], specimen: '血清', compatibleUnits: ['miu/l', 'uiu/ml', 'miu/ml'], systemLinks: [{ systemId: 'endocrine_metabolic', relation: 'direct' }], topicId: 'thyroid' },
   { id: 'thyroid-ft3', canonicalName: '游离三碘甲状腺原氨酸', aliases: ['游离三碘甲状腺原氨酸', '血清游离三碘甲状原氨酸', '游离t3', 'ft3'], specimen: '血清', compatibleUnits: ['pmol/l', 'pg/ml'], systemLinks: [{ systemId: 'endocrine_metabolic', relation: 'direct' }], topicId: 'thyroid' },
   { id: 'thyroid-total-t3', canonicalName: '总三碘甲状腺原氨酸', aliases: ['总三碘甲状腺原氨酸', '血清三碘甲状腺原氨酸', '总t3', 't3'], specimen: '血清', compatibleUnits: ['nmol/l', 'ng/ml'], systemLinks: [{ systemId: 'endocrine_metabolic', relation: 'direct' }], topicId: 'thyroid' },
   { id: 'thyroid-ft4', canonicalName: '游离甲状腺素', aliases: ['游离甲状腺素', '血清游离甲状腺素', '游离t4', 'ft4'], specimen: '血清', compatibleUnits: ['pmol/l', 'ng/dl'], systemLinks: [{ systemId: 'endocrine_metabolic', relation: 'direct' }], topicId: 'thyroid' },
   { id: 'thyroid-total-t4', canonicalName: '总甲状腺素', aliases: ['总甲状腺素', '血清甲状腺素', '总t4', 't4'], specimen: '血清', compatibleUnits: ['nmol/l', 'ug/dl', 'ng/ml'], systemLinks: [{ systemId: 'endocrine_metabolic', relation: 'direct' }], topicId: 'thyroid' },
   { id: 'thyroid-tpoab', canonicalName: '甲状腺过氧化物酶抗体', aliases: ['甲状腺过氧化物酶抗体', '抗甲状腺过氧化物酶抗体', 'tpoab', 'kiu/l-tpoab'], specimen: '血清', compatibleUnits: ['iu/ml', 'kiu/l', 'u/ml'], systemLinks: [{ systemId: 'endocrine_metabolic', relation: 'direct' }, { systemId: 'hematology_immune', relation: 'context' }], topicId: 'thyroid' },
-  { id: 'thyroid-tgab', canonicalName: '抗甲状腺球蛋白抗体', aliases: ['抗甲状腺球蛋白抗体', '甲状腺球蛋白抗体', 'tgab', 'a-tg'], specimen: '血清', compatibleUnits: ['iu/ml', 'kiu/l', 'u/ml'], systemLinks: [{ systemId: 'endocrine_metabolic', relation: 'direct' }, { systemId: 'hematology_immune', relation: 'context' }], topicId: 'thyroid' },
-  { id: 'thyroid-trab', canonicalName: '促甲状腺激素受体抗体', aliases: ['促甲状腺激素受体抗体', 'tsh受体抗体', 'trab'], specimen: '血清', compatibleUnits: ['iu/l', 'u/l'], systemLinks: [{ systemId: 'endocrine_metabolic', relation: 'direct' }, { systemId: 'hematology_immune', relation: 'context' }], topicId: 'thyroid' },
+  { id: 'thyroid-tgab', canonicalName: '抗甲状腺球蛋白抗体', aliases: ['抗甲状腺球蛋白抗体', '甲状腺球蛋白抗体', '抗甲状腺球蛋白抗体检测', 'tgab', 'a-tg', 'atg'], specimen: '血清', compatibleUnits: ['iu/ml', 'kiu/l', 'u/ml'], systemLinks: [{ systemId: 'endocrine_metabolic', relation: 'direct' }, { systemId: 'hematology_immune', relation: 'context' }], topicId: 'thyroid' },
+  { id: 'thyroid-trab', canonicalName: '促甲状腺激素受体抗体', aliases: ['促甲状腺激素受体抗体', '促甲状腺素受体抗体', 'tsh受体抗体', 'trab'], specimen: '血清', compatibleUnits: ['iu/l', 'u/l'], systemLinks: [{ systemId: 'endocrine_metabolic', relation: 'direct' }, { systemId: 'hematology_immune', relation: 'context' }], topicId: 'thyroid' },
   { id: 'thyroid-tg', canonicalName: '甲状腺球蛋白', aliases: ['甲状腺球蛋白', '血清甲状腺球蛋白', 'thyroglobulin'], specimen: '血清', compatibleUnits: ['ng/ml', 'ug/l'], systemLinks: [{ systemId: 'endocrine_metabolic', relation: 'direct' }], topicId: 'thyroid' },
 
   // ── 电解质 ──────────────────────────────────────────────────
@@ -233,6 +233,7 @@ function normalizeSpecimenToken(value: string | null | undefined): string {
     'edta抗凝血': '全血',
     '静脉血': '血液',
     '外周血': '血液',
+    '血': '血液',
     blood: '血液',
     urine: '尿液',
     '尿': '尿液',
@@ -272,6 +273,7 @@ export function normalizeUnit(value: string | null): string | null {
     '国际单位/升': 'iu/l',
     '国际单位/毫升': 'iu/ml',
     '微国际单位/毫升': 'uiu/ml',
+    'ulu/ml': 'uiu/ml',
     '毫国际单位/升': 'miu/l',
     '10e9/l': '10^9/l',
     'x10e9/l': '10^9/l',
@@ -291,6 +293,25 @@ export function normalizeUnit(value: string | null): string | null {
   return aliases[normalized] ?? normalized;
 }
 
+/** 仅当括号内为英文缩写或检测修饰词时剥离括号（保护餐后2小时、脂蛋白(a)、胃蛋白酶原I/II等特异性名称） */
+function stripSuffixParentheticals(name: string): string {
+  return name.normalize('NFKC').replace(
+    /[（(]\s*(?:[A-Za-z][A-Za-z0-9\-/+.#*%]*|超敏|高敏|常规|测定|定量|干化学|化学发光法?|电化学发光法?|免疫法?|比色法?|酶法?)\s*[）)]/g,
+    ''
+  );
+}
+
+function findConceptDefinition(name: string): ConceptDefinition | undefined {
+  const fullCompact = compact(name);
+  if (!fullCompact) return undefined;
+  const fullHit = conceptDictionary.find((definition) => definition.aliases.some((alias) => compact(alias) === fullCompact));
+  if (fullHit) return fullHit;
+
+  const strippedCompact = compact(stripSuffixParentheticals(name));
+  if (!strippedCompact || strippedCompact === fullCompact) return undefined;
+  return conceptDictionary.find((definition) => definition.aliases.some((alias) => compact(alias) === strippedCompact));
+}
+
 export function mapConcept(input: {
   rawName: string;
   standardName?: string | null;
@@ -299,12 +320,8 @@ export function mapConcept(input: {
   bodySite?: string | null;
   unit?: string | null;
 }): ConceptMapping {
-  const rawName = compact(input.rawName);
-  const candidateName = input.standardName ? compact(input.standardName) : null;
-  const rawExact = conceptDictionary.find((definition) => definition.aliases.some((alias) => compact(alias) === rawName));
-  const candidateExact = candidateName
-    ? conceptDictionary.find((definition) => definition.aliases.some((alias) => compact(alias) === candidateName))
-    : undefined;
+  const rawExact = findConceptDefinition(input.rawName);
+  const candidateExact = input.standardName ? findConceptDefinition(input.standardName) : undefined;
   const exact = rawExact ?? candidateExact;
   if (!exact) {
     return {

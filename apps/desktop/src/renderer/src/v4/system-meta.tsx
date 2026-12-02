@@ -1,7 +1,23 @@
+import type { CSSProperties } from 'react';
+import {
+  Activity,
+  Bone,
+  Brain,
+  Droplets,
+  Eye,
+  Heart,
+  Layers,
+  Shield,
+  Sparkles,
+  Stethoscope,
+  UserCheck,
+  Utensils,
+  Wind,
+  type LucideIcon
+} from 'lucide-react';
 import type {
   V4ClinicalFindingView,
   V4DocType,
-  V4LabTrendSeriesView,
   V4MemberDocumentSummaryView
 } from '@contracts';
 
@@ -19,6 +35,38 @@ export const SYSTEM_LABELS: Record<string, string> = {
   reproductive: '生殖系统',
   dermatological: '皮肤',
   other: '其他综合指标'
+};
+
+export const SYSTEM_SHORT_LABELS: Record<string, string> = {
+  cardiovascular: '心血管',
+  endocrine_metabolic: '甲状腺/代谢',
+  hepatobiliary: '肝胆',
+  renal_urinary: '肾脏泌尿',
+  digestive: '消化胃肠',
+  respiratory: '肺与呼吸',
+  hematology_immune: '血液免疫',
+  musculoskeletal: '骨骼脊柱',
+  neurological: '脑与神经',
+  sensory_oral: '眼耳鼻口腔',
+  reproductive: '生殖系统',
+  dermatological: '皮肤',
+  other: '其他'
+};
+
+export const SYSTEM_ICONS: Record<string, LucideIcon> = {
+  cardiovascular: Heart,
+  endocrine_metabolic: Activity,
+  hepatobiliary: Layers,
+  renal_urinary: Droplets,
+  digestive: Utensils,
+  respiratory: Wind,
+  hematology_immune: Shield,
+  musculoskeletal: Bone,
+  neurological: Brain,
+  sensory_oral: Eye,
+  reproductive: UserCheck,
+  dermatological: Sparkles,
+  other: Stethoscope
 };
 
 export const SYSTEM_ORDER: readonly string[] = [
@@ -45,14 +93,14 @@ export const STATUS_SORT_WEIGHT: Record<string, number> = {
 };
 
 export const FINDING_KIND_LABELS: Record<V4ClinicalFindingView['kind'], string> = {
-  imaging: '影像 / 内镜检查',
+  imaging: '影像 / 内镜',
   pathology: '病理检查',
   discharge_summary: '出院小结',
   outpatient_note: '门诊病历',
-  checkup_summary: '体检总检结论',
-  ecg_or_function: '心电 / 功能检查',
+  checkup_summary: '体检总检',
+  ecg_or_function: '心电 / 功能',
   medication_record: '用药记录',
-  procedure_or_vaccine: '操作 / 接种记录',
+  procedure_or_vaccine: '操作 / 接种',
   other: '临床记录'
 };
 
@@ -68,11 +116,37 @@ export const DOC_TYPE_LABELS: Record<V4DocType, string> = {
   other: '其他资料'
 };
 
+export function SystemIcon({
+  systemId,
+  size = 18,
+  style
+}: {
+  systemId: string;
+  size?: number;
+  style?: CSSProperties;
+}) {
+  switch (systemId) {
+    case 'cardiovascular': return <Heart size={size} style={style} />;
+    case 'endocrine_metabolic': return <Activity size={size} style={style} />;
+    case 'hepatobiliary': return <Layers size={size} style={style} />;
+    case 'renal_urinary': return <Droplets size={size} style={style} />;
+    case 'digestive': return <Utensils size={size} style={style} />;
+    case 'respiratory': return <Wind size={size} style={style} />;
+    case 'hematology_immune': return <Shield size={size} style={style} />;
+    case 'musculoskeletal': return <Bone size={size} style={style} />;
+    case 'neurological': return <Brain size={size} style={style} />;
+    case 'sensory_oral': return <Eye size={size} style={style} />;
+    case 'reproductive': return <UserCheck size={size} style={style} />;
+    case 'dermatological': return <Sparkles size={size} style={style} />;
+    default: return <Stethoscope size={size} style={style} />;
+  }
+}
+
 export function systemStatusLabel(status: string): string {
-  if (status === 'urgent') return '建议尽快就医';
-  if (status === 'attention') return '需温和关注';
+  if (status === 'urgent') return '建议就医';
+  if (status === 'attention') return '需关注';
   if (status === 'no_data') return '暂无近期资料';
-  return '整体平稳';
+  return '平稳';
 }
 
 export function systemStatusPillClass(status: string): string {
@@ -117,30 +191,4 @@ export function resolveSourceRefLabels(
     }
   }
   return labels;
-}
-
-export function renderSparkline(series: V4LabTrendSeriesView) {
-  const nums = series.points
-    .map((p) => p.numericValue)
-    .filter((v): v is number => v !== null);
-  if (nums.length < 2) return null;
-  const minVal = Math.min(...nums, series.refLow ?? Infinity);
-  const maxVal = Math.max(...nums, series.refHigh ?? -Infinity);
-  const span = Math.max(0.001, maxVal - minVal);
-  const w = 160;
-  const h = 44;
-  const pts = nums.map((val, idx) => {
-    const x = 8 + (idx * (w - 16)) / Math.max(1, nums.length - 1);
-    const y = h - 8 - ((val - minVal) / span) * (h - 16);
-    return { x, y };
-  });
-  const d = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
-  return (
-    <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} aria-label={`${series.displayName}趋势图`}>
-      <path d={d} fill="none" stroke={series.hasAbnormal ? '#c75c3a' : '#3b9b6f'} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
-      {pts.map((p, idx) => (
-        <circle key={idx} cx={p.x} cy={p.y} r="3.5" fill="#fff" stroke={series.hasAbnormal ? '#c75c3a' : '#3b9b6f'} strokeWidth="2.5" />
-      ))}
-    </svg>
-  );
 }

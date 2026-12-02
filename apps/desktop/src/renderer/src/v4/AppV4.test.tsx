@@ -129,7 +129,23 @@ function installMockV4Bridge() {
         userEdited: false
       }
     ],
-    labTrends: [],
+    labTrends: [
+      {
+        seriesKey: 'loinc-like-ldl-c::blood::mmol/l',
+        displayName: '低密度脂蛋白胆固醇',
+        canonicalCode: 'loinc-like-ldl-c',
+        systemIds: ['cardiovascular'],
+        unit: 'mmol/L',
+        refLow: 0,
+        refHigh: 3.4,
+        refText: '< 3.4',
+        hasAbnormal: true,
+        points: [
+          { date: '2025-03-18', valueText: '3.6', numericValue: 3.6, unit: 'mmol/L', refLow: 0, refHigh: 3.4, refText: '< 3.4', abnormalFlag: 'high', sourceDocIds: ['doc-1'], needsAttention: false },
+          { date: '2026-03-18', valueText: '4.1', numericValue: 4.1, unit: 'mmol/L', refLow: 0, refHigh: 3.4, refText: '< 3.4', abnormalFlag: 'high', sourceDocIds: ['doc-1'], needsAttention: true }
+        ]
+      }
+    ],
     clinicalFindings: [
       {
         id: 'find-1',
@@ -292,7 +308,7 @@ describe('AppV4 温暖卡片壳层、临床叙事、原图对照微调与知情�
 
     // 首屏展示免责条、综合解读与一等临床记录（甲状腺彩超）
     expect(await screen.findByText('整体基本平稳')).toBeTruthy();
-    expect(screen.getByText(/不替代线下医生面诊/)).toBeTruthy();
+    expect(screen.getByText(/不替代医生面诊/)).toBeTruthy();
     expect(screen.getByText('甲状腺彩超')).toBeTruthy();
 
     // 切到化验指标并打开原图对照抽屉保存微调
@@ -310,12 +326,14 @@ describe('AppV4 温暖卡片壳层、临床叙事、原图对照微调与知情�
     fireEvent.click(screen.getByRole('button', { name: /知情并开始整理/ }));
     await waitFor(() => expect(processAll).toHaveBeenLastCalledWith({ consentAcceptedRecipient: 'Google Gemini API' }));
 
-    // 切回“健康总览”，验证身体系统钻取（keyFacts + advice）、检查时间轴及日常生活指南四标签
+    // 切回“健康总览”，验证人体交互图谱、趋势标尺图与身体系统钻取、检查时间轴及日常生活指南四标签
     fireEvent.click(screen.getByRole('button', { name: /健康总览/ }));
+    expect(await screen.findByLabelText('交互式人体器官健康图谱')).toBeTruthy();
+    expect(screen.getByText('关键指标走势一眼看')).toBeTruthy();
     const digestiveCardBtn = await screen.findByRole('button', { name: /慢性浅表性胃炎伴糜烂/ });
     fireEvent.click(digestiveCardBtn);
     expect(await screen.findByText('2026-07-02 胃镜提示慢性浅表性胃炎伴糜烂')).toBeTruthy();
-    expect(screen.getByText('携带胃镜及病理结果至消化内科确认后续复查周期。')).toBeTruthy();
+    expect(screen.getByText(/携带胃镜及病理结果至消化内科确认后续复查周期/)).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: /检查时间轴/ }));
     expect(await screen.findByText('2026 年')).toBeTruthy();

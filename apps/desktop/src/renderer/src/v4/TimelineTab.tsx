@@ -24,6 +24,7 @@ interface TimelineEntry {
   labs: V4LabResultView[];
   abnormalLabs: V4LabResultView[];
   yearLabel: string;
+  dayParts: { day: string; month: string; year: string };
 }
 
 function buildFallbackDocuments(overview: V4MemberOverview): V4MemberDocumentSummaryView[] {
@@ -84,14 +85,55 @@ function buildFallbackDocuments(overview: V4MemberOverview): V4MemberDocumentSum
   return [...map.values()].sort((a, b) => (b.examDate ?? '').localeCompare(a.examDate ?? ''));
 }
 
-function extractYearLabel(dateStr: string | null): string {
-  if (!dateStr) return '日期未标';
-  const m = /^(\d{4})/.exec(dateStr.trim());
-  return m ? `${m[1]} 年` : '日期未标';
+function parseDateBadge(dateStr: string | null): { day: string; month: string; year: string } {
+  if (!dateStr) return { day: '—', month: '未标', year: '日期' };
+  const m = /^(\d{4})-(\d{2})(?:-(\d{2}))?/.exec(dateStr.trim());
+  if (!m) return { day: '—', month: '未标', year: dateStr.slice(0, 4) };
+  return {
+    year: m[1]!,
+    month: `${Number.parseInt(m[2]!, 10)}月`,
+    day: m[3] ?? '—'
+  };
+}
+
+function normalizeLabDedupeName(name: string): string {
+  return name
+    .replace(/[（(][A-Za-z0-9\-/\s]+[）)]/g, '')
+    .replace(/^(?:血清|全血|血浆|血)/, '')
+    .replace(/(?:测定|检测)$/g, '')
+    .replace(/\s+/g, '')
+    .trim();
+}
+
+function dedupeAbnormalLabs(labs: readonly V4LabResultView[]): V4LabResultView[] {
+  const ordered = [...labs].sort((a, b) => Number(Boolean(b.canonicalCode)) - Number(Boolean(a.canonicalCode)));
+  const seenCodes = new Set<string>();
+  const seenNormalized = new Set<string>();
+  const out: V4LabResultView[] = [];
+  for (const lab of ordered) {
+    const normKey = `${normalizeLabDedupeName(lab.displayName)}::${lab.valueText.trim()}`;
+    if (seenNormalized.has(normKey)) continue;
+    if (lab.canonicalCode && seenCodes.has(lab.canonicalCode)) continue;
+    seenNormalized.add(normKey);
+    if (lab.canonicalCode) seenCodes.add(lab.canonicalCode);
+    out.push(lab);
+  }
+  return out;
+}
+
+function pickKeyFindingLine(findings: readonly V4ClinicalFindingView[]): string | null {
+  if (findings.length === 0) return null;
+  const preferred = findings.find(
+    (f) => f.kind === 'imaging' || f.kind === 'pathology' || f.kind === 'discharge_summary' || f.kind === 'checkup_summary'
+  ) ?? findings[0]!;
+  const raw = (preferred.impression || preferred.findings).trim();
+  if (raw.length <= 92) return raw;
+  return `${raw.slice(0, 91)}…`;
 }
 
 export function TimelineTab({ overview, onOpenEditDrawer }: TimelineTabProps) {
   const [filter, setFilter] = useState<TimelineFilter>('all');
+  const [selectedYear, setSelectedYear] = useState<string>('all');
   const [expandedDocIds, setExpandedDocIds] = useState<Record<string, boolean>>({});
 
   const docs = buildFallbackDocuments(overview);
@@ -111,20 +153,29 @@ export function TimelineTab({ overview, onOpenEditDrawer }: TimelineTabProps) {
   const allEntries: TimelineEntry[] = docs.map((doc) => {
     const findings = findingsByDoc.get(doc.id) ?? [];
     const labs = labsByDoc.get(doc.id) ?? [];
-    const abnormalLabs = labs.filter(
-      (l) => l.abnormalFlag !== 'normal' && l.abnormalFlag !== 'negative' && l.abnormalFlag !== 'unknown'
+    const abnormalLabs = dedupeAbnormalLabs(
+      labs.filter((l) => l.abnormalFlag !== 'normal' && l.abnormalFlag !== 'negative' && l.abnormalFlag !== 'unknown')
     );
+    const badge = parseDateBadge(doc.examDate);
+    const yearLabel = doc.examDate && /^\d{4}/.test(doc.examDate) ? `${doc.examDate.slice(0, 4)} 年` : '日期未标';
     return {
       key: doc.id,
       document: doc,
       findings,
       labs,
       abnormalLabs,
-      yearLabel: extractYearLabel(doc.examDate)
+      yearLabel,
+      dayParts: badge
     };
   });
 
+  const yearCounts = new Map<string, number>();
+  for (const entry of allEntries) {
+    yearCounts.set(entry.yearLabel, (yearCounts.get(entry.yearLabel) ?? 0) + 1);
+  }
+
   const filteredEntries = allEntries.filter((entry) => {
+    if (selectedYear !== 'all' && entry.yearLabel !== selectedYear) return false;
     const dt = entry.document.docType;
     if (filter === 'attention') {
       return entry.abnormalLabs.length > 0 || entry.document.attentionFindingCount > 0 || entry.document.status === 'ready_with_attention';
@@ -149,22 +200,18 @@ export function TimelineTab({ overview, onOpenEditDrawer }: TimelineTabProps) {
   };
 
   return (
-    <div style={{ display: 'grid', gap: 18 }}>
+    <div style={{ display: 'grid', gap: 16 }}>
       <section className="panel" style={{ display: 'grid', gap: 12 }}>
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-          <div>
-            <h2 style={{ margin: 0, fontSize: 20 }}>检查与就诊时间轴</h2>
-            <p style={{ margin: '4px 0 0', fontSize: 15, color: 'var(--warm-600)' }}>
-              按检查日期倒序串起体检、内镜、病理与日常检验记录，方便复诊时按时间线对照查看。
-            </p>
-          </div>
+          <h2 style={{ margin: 0, fontSize: 20 }}>检查与就诊时间轴</h2>
           <span className="v4-pill v4-pill--info">共 {allEntries.length} 份档案</span>
         </div>
 
-        <div className="button-row" role="group" aria-label="时间轴筛选">
+        {/* 类型筛选 + 年份快捷筛选 */}
+        <div className="button-row" role="group" aria-label="按类型筛选时间轴">
           {[
-            { id: 'all', label: `全部资料 (${allEntries.length})` },
-            { id: 'attention', label: '含异常或需关注' },
+            { id: 'all', label: `全部 (${allEntries.length})` },
+            { id: 'attention', label: '含异常 / 关注' },
             { id: 'imaging_pathology', label: '内镜 / 影像 / 病理' },
             { id: 'checkup', label: '综合体检' },
             { id: 'lab', label: '检验化验' }
@@ -179,6 +226,26 @@ export function TimelineTab({ overview, onOpenEditDrawer }: TimelineTabProps) {
             </button>
           ))}
         </div>
+
+        <div className="v4-kv-row" role="group" aria-label="按年份跳转">
+          <button
+            type="button"
+            className={`v4-year-chip ${selectedYear === 'all' ? 'is-active' : ''}`}
+            onClick={() => setSelectedYear('all')}
+          >
+            全部年份
+          </button>
+          {[...yearCounts.entries()].map(([year, cnt]) => (
+            <button
+              key={year}
+              type="button"
+              className={`v4-year-chip ${selectedYear === year ? 'is-active' : ''}`}
+              onClick={() => setSelectedYear(year)}
+            >
+              {year} ({cnt})
+            </button>
+          ))}
+        </div>
       </section>
 
       {filteredEntries.length === 0 ? (
@@ -186,141 +253,141 @@ export function TimelineTab({ overview, onOpenEditDrawer }: TimelineTabProps) {
           <p style={{ margin: 0, color: 'var(--warm-600)' }}>当前筛选条件下没有对应的检查记录。</p>
         </section>
       ) : (
-        <div style={{ display: 'grid', gap: 20 }}>
+        <div style={{ display: 'grid', gap: 18 }}>
           {[...groupedByYear.entries()].map(([year, entries]) => (
-            <section key={year} style={{ display: 'grid', gap: 12 }}>
+            <section key={year} style={{ display: 'grid', gap: 10 }}>
               <div className="v4-timeline-year">
                 <CalendarClock size={18} style={{ color: 'var(--primary-dark)' }} />
                 <h3>{year}</h3>
                 <span className="v4-pill v4-pill--neutral">{entries.length} 份</span>
               </div>
 
-              <div style={{ display: 'grid', gap: 12 }}>
+              <div style={{ display: 'grid', gap: 10 }}>
                 {entries.map((entry) => {
                   const isExpanded = Boolean(expandedDocIds[entry.key]);
                   const hasHighlight = entry.abnormalLabs.length > 0 || entry.document.attentionFindingCount > 0;
                   const title = entry.document.title || DOC_TYPE_LABELS[entry.document.docType] || entry.document.displayName;
+                  const highlightLine = pickKeyFindingLine(entry.findings);
                   return (
-                    <article key={entry.key} className="v4-timeline-card">
-                      <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-                        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-                          <span className="v4-kv-chip" style={{ fontWeight: 650 }}>
-                            {entry.document.examDate ?? '日期未标'}
-                          </span>
-                          <span className="v4-pill v4-pill--info">
-                            {DOC_TYPE_LABELS[entry.document.docType] ?? '检查资料'}
-                          </span>
-                          <strong style={{ fontSize: 17 }}>{title}</strong>
-                          {entry.document.organization && (
-                            <span style={{ fontSize: 14, color: 'var(--warm-600)' }}>· {entry.document.organization}</span>
-                          )}
-                        </div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                          {hasHighlight ? (
-                            <span className="v4-pill v4-pill--attention">
-                              {entry.document.attentionFindingCount > 0 ? `${entry.document.attentionFindingCount} 项结论关注` : ''}
-                              {entry.document.attentionFindingCount > 0 && entry.abnormalLabs.length > 0 ? ' · ' : ''}
-                              {entry.abnormalLabs.length > 0 ? `${entry.abnormalLabs.length} 项检验异常` : ''}
-                            </span>
-                          ) : (
-                            <span className="v4-pill v4-pill--normal">已整理平稳</span>
-                          )}
-                          <button
-                            type="button"
-                            className="secondary-button"
-                            style={{ minHeight: 40, fontSize: 14 }}
-                            onClick={() => toggleExpand(entry.key)}
-                          >
-                            {isExpanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
-                            {isExpanded ? '收起明细' : `展开明细 (${entry.findings.length + entry.labs.length})`}
-                          </button>
-                        </div>
+                    <article key={entry.key} className="v4-timeline-row">
+                      <div className="v4-date-box" aria-label={entry.document.examDate ?? '日期未标'}>
+                        <strong>{entry.dayParts.day}</strong>
+                        <span>{entry.dayParts.month}</span>
+                        <small>{entry.dayParts.year}</small>
                       </div>
 
-                      {/* 首屏要点摘要：不用展开即可直接看到内镜/病理结论或异常指标 */}
-                      {entry.findings.length > 0 && (
-                        <div style={{ display: 'grid', gap: 6 }}>
-                          {entry.findings.slice(0, 3).map((f) => (
-                            <div key={f.id} style={{ fontSize: 15, color: 'var(--warm-700)', background: 'var(--warm-50)', padding: '8px 12px', borderRadius: 10 }}>
-                              <strong>{f.title}：</strong>
-                              {f.impression || f.findings}
-                            </div>
-                          ))}
+                      <div className="v4-timeline-row__body">
+                        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                            <span className="v4-pill v4-pill--info">{DOC_TYPE_LABELS[entry.document.docType] ?? '检查资料'}</span>
+                            <strong style={{ fontSize: 17 }}>{title}</strong>
+                            {entry.document.organization && (
+                              <span style={{ fontSize: 14, color: 'var(--warm-600)' }}>{entry.document.organization}</span>
+                            )}
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            {hasHighlight ? (
+                              <span className="v4-pill v4-pill--attention">
+                                {entry.document.attentionFindingCount > 0 ? `${entry.document.attentionFindingCount} 项关注` : ''}
+                                {entry.document.attentionFindingCount > 0 && entry.abnormalLabs.length > 0 ? ' · ' : ''}
+                                {entry.abnormalLabs.length > 0 ? `${entry.abnormalLabs.length} 项异常` : ''}
+                              </span>
+                            ) : (
+                              <span className="v4-pill v4-pill--normal">平稳</span>
+                            )}
+                            <button
+                              type="button"
+                              className="secondary-button"
+                              style={{ minHeight: 38, fontSize: 14 }}
+                              onClick={() => toggleExpand(entry.key)}
+                            >
+                              {isExpanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+                              {isExpanded ? '收起' : `明细 (${entry.findings.length + entry.labs.length})`}
+                            </button>
+                          </div>
                         </div>
-                      )}
 
-                      {entry.abnormalLabs.length > 0 && (
-                        <div className="v4-kv-row">
-                          {entry.abnormalLabs.slice(0, 6).map((lab) => (
-                            <span key={lab.id} className="v4-pill v4-pill--attention">
-                              {lab.displayName}：{lab.valueText} {lab.unit ?? ''}
-                            </span>
-                          ))}
-                        </div>
-                      )}
+                        {highlightLine && (
+                          <p style={{ margin: 0, fontSize: 15, color: 'var(--warm-700)', lineHeight: 1.55 }}>
+                            {highlightLine}
+                          </p>
+                        )}
 
-                      {isExpanded && (
-                        <div style={{ display: 'grid', gap: 12, paddingTop: 8, borderTop: '1px solid var(--warm-200)' }}>
-                          {entry.findings.map((f) => (
-                            <div key={f.id} style={{ padding: 12, borderRadius: 12, border: '1px solid var(--warm-200)', display: 'grid', gap: 6 }}>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                                <strong>{f.title}（{FINDING_KIND_LABELS[f.kind] ?? '临床记录'}）</strong>
-                                <button
-                                  type="button"
-                                  className="text-button"
-                                  style={{ minHeight: 36 }}
-                                  onClick={() => onOpenEditDrawer({ kind: 'clinical_finding', item: f })}
-                                >
-                                  <Edit3 size={15} /> 对照原图核对
-                                </button>
+                        {entry.abnormalLabs.length > 0 && (
+                          <div className="v4-kv-row">
+                            {entry.abnormalLabs.slice(0, 5).map((lab) => (
+                              <span key={lab.id} className="v4-pill v4-pill--attention">
+                                {lab.displayName}：{lab.valueText} {lab.unit ?? ''}
+                              </span>
+                            ))}
+                            {entry.abnormalLabs.length > 5 && (
+                              <span className="v4-kv-chip">+{entry.abnormalLabs.length - 5} 项</span>
+                            )}
+                          </div>
+                        )}
+
+                        {isExpanded && (
+                          <div style={{ display: 'grid', gap: 10, paddingTop: 10, borderTop: '1px solid var(--warm-200)' }}>
+                            {entry.findings.map((f) => (
+                              <div key={f.id} className="v4-soft-surface" style={{ display: 'grid', gap: 6 }}>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                                  <strong>{f.title}（{FINDING_KIND_LABELS[f.kind] ?? '临床记录'}）</strong>
+                                  <button
+                                    type="button"
+                                    className="text-button"
+                                    style={{ minHeight: 34, fontSize: 13 }}
+                                    onClick={() => onOpenEditDrawer({ kind: 'clinical_finding', item: f })}
+                                  >
+                                    <Edit3 size={14} /> 对照原图
+                                  </button>
+                                </div>
+                                <p style={{ margin: 0, fontSize: 14, color: 'var(--warm-700)' }}>{f.findings}</p>
+                                {f.impression && <p style={{ margin: 0, fontSize: 14, color: 'var(--warm-900)' }}><strong>结论：</strong>{f.impression}</p>}
                               </div>
-                              <p style={{ margin: 0, fontSize: 15, color: 'var(--warm-700)' }}>{f.findings}</p>
-                              {f.impression && <p style={{ margin: 0, fontSize: 14, color: 'var(--warm-900)' }}><strong>结论：</strong>{f.impression}</p>}
-                              {f.recommendations && <p style={{ margin: 0, fontSize: 14, color: 'var(--warm-600)' }}><strong>医生建议：</strong>{f.recommendations}</p>}
-                            </div>
-                          ))}
+                            ))}
 
-                          {entry.labs.length > 0 && (
-                            <div style={{ overflowX: 'auto' }}>
-                              <table className="v4-lab-table">
-                                <thead>
-                                  <tr>
-                                    <th>检验项目</th>
-                                    <th>实测值</th>
-                                    <th>参考范围</th>
-                                    <th>状态</th>
-                                    <th>操作</th>
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  {entry.labs.map((lab) => (
-                                    <tr key={lab.id}>
-                                      <td><strong>{lab.displayName}</strong></td>
-                                      <td>{lab.valueText} {lab.unit ?? ''}</td>
-                                      <td>{lab.refText ?? '—'}</td>
-                                      <td>
-                                        {lab.abnormalFlag !== 'normal' && lab.abnormalFlag !== 'negative' && lab.abnormalFlag !== 'unknown'
-                                          ? <span className="v4-pill v4-pill--attention">异常</span>
-                                          : <span className="v4-pill v4-pill--normal">平稳</span>}
-                                      </td>
-                                      <td>
-                                        <button
-                                          type="button"
-                                          className="secondary-button"
-                                          style={{ minHeight: 36, fontSize: 13 }}
-                                          onClick={() => onOpenEditDrawer({ kind: 'lab_result', item: lab })}
-                                        >
-                                          <Edit3 size={14} /> 对照原图
-                                        </button>
-                                      </td>
+                            {entry.labs.length > 0 && (
+                              <div style={{ overflowX: 'auto' }}>
+                                <table className="v4-lab-table">
+                                  <thead>
+                                    <tr>
+                                      <th>检验项目</th>
+                                      <th>实测值</th>
+                                      <th>参考范围</th>
+                                      <th>状态</th>
+                                      <th>操作</th>
                                     </tr>
-                                  ))}
-                                </tbody>
-                              </table>
-                            </div>
-                          )}
-                        </div>
-                      )}
+                                  </thead>
+                                  <tbody>
+                                    {entry.labs.map((lab) => (
+                                      <tr key={lab.id}>
+                                        <td><strong>{lab.displayName}</strong></td>
+                                        <td>{lab.valueText} {lab.unit ?? ''}</td>
+                                        <td>{lab.refText ?? '—'}</td>
+                                        <td>
+                                          {lab.abnormalFlag !== 'normal' && lab.abnormalFlag !== 'negative' && lab.abnormalFlag !== 'unknown'
+                                            ? <span className="v4-pill v4-pill--attention">异常</span>
+                                            : <span className="v4-pill v4-pill--normal">平稳</span>}
+                                        </td>
+                                        <td>
+                                          <button
+                                            type="button"
+                                            className="secondary-button"
+                                            style={{ minHeight: 36, fontSize: 13 }}
+                                            onClick={() => onOpenEditDrawer({ kind: 'lab_result', item: lab })}
+                                          >
+                                            <Edit3 size={14} /> 对照原图
+                                          </button>
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
                     </article>
                   );
                 })}
@@ -335,12 +402,16 @@ export function TimelineTab({ overview, onOpenEditDrawer }: TimelineTabProps) {
                 <h3>个人自测与补充记录 ({overview.notes.length})</h3>
               </div>
               {overview.notes.map((n: V4MemberNoteView) => (
-                <div key={n.id} className="v4-timeline-card">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <span className="v4-kv-chip">{n.effectiveDate ?? n.createdAt.slice(0, 10)}</span>
-                    <span className="v4-pill v4-pill--info">{n.kind}</span>
+                <div key={n.id} className="v4-timeline-row">
+                  <div className="v4-date-box">
+                    <strong>{parseDateBadge(n.effectiveDate ?? n.createdAt.slice(0, 10)).day}</strong>
+                    <span>{parseDateBadge(n.effectiveDate ?? n.createdAt.slice(0, 10)).month}</span>
+                    <small>{parseDateBadge(n.effectiveDate ?? n.createdAt.slice(0, 10)).year}</small>
                   </div>
-                  <p style={{ margin: 0 }}>{n.content}</p>
+                  <div className="v4-timeline-row__body">
+                    <span className="v4-pill v4-pill--info" style={{ justifySelf: 'start' }}>{n.kind}</span>
+                    <p style={{ margin: 0 }}>{n.content}</p>
+                  </div>
                 </div>
               ))}
             </section>

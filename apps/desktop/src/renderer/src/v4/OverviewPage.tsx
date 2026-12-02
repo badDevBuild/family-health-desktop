@@ -4,6 +4,7 @@ import {
   AlertCircle,
   CalendarClock,
   Check,
+  ChevronDown,
   ChevronRight,
   Edit3,
   FileText,
@@ -23,15 +24,17 @@ import type {
 } from '@contracts';
 import { getDesktopV4Bridge } from './bridge.js';
 import type { AttentionEditTarget } from './AttentionEditDrawer.js';
+import { BodyHealthMap } from './BodyHealthMap.js';
+import { ReferenceRangeGauge, SystemStatusDistributionBar, TrendLineChart } from './HealthCharts.js';
 import { LifestyleGuideTab } from './LifestyleGuideTab.js';
 import { SystemsDetailTab } from './SystemsDetailTab.js';
 import { TimelineTab } from './TimelineTab.js';
 import {
   FINDING_KIND_LABELS,
-  renderSparkline,
   STATUS_SORT_WEIGHT,
   SYSTEM_LABELS,
   SYSTEM_ORDER,
+  SystemIcon,
   systemStatusLabel,
   systemStatusPillClass
 } from './system-meta.js';
@@ -46,6 +49,28 @@ export interface OverviewPageProps {
   onOpenDocuments(): void;
 }
 
+function selectHighlightTrends(trends: readonly V4LabTrendSeriesView[]): V4LabTrendSeriesView[] {
+  const numericMulti = trends.filter(
+    (t) => t.points.length >= 2 && t.points.filter((p) => p.numericValue !== null).length >= 2
+  );
+  const picked: V4LabTrendSeriesView[] = [];
+  const seenConcepts = new Set<string>();
+
+  for (const t of numericMulti) {
+    const key = t.canonicalCode ?? t.displayName;
+    if (seenConcepts.has(key)) continue;
+    seenConcepts.add(key);
+    picked.push(t);
+    if (picked.length >= 4) break;
+  }
+  return picked;
+}
+
+function shortenFactChip(raw: string): string {
+  const clean = raw.replace(/\[[^\]]+\]/g, '').trim();
+  return clean.length <= 24 ? clean : `${clean.slice(0, 23)}…`;
+}
+
 export function OverviewPage({
   overview,
   onRefresh,
@@ -56,6 +81,8 @@ export function OverviewPage({
   const bridge = getDesktopV4Bridge();
   const [viewTab, setViewTab] = useState<OverviewSubTab>('overview');
   const [selectedSystem, setSelectedSystem] = useState<{ memberId: string; systemId: string } | null>(null);
+  const [showSummaryDetail, setShowSummaryDetail] = useState(false);
+  const [expandedActionIds, setExpandedActionIds] = useState<Record<string, boolean>>({});
   const [factTab, setFactTab] = useState<'findings' | 'labs' | 'notes'>('findings');
   const [trendsExpandedMemberId, setTrendsExpandedMemberId] = useState<string | null>(null);
   const [noteKind, setNoteKind] = useState('居家自测');
@@ -127,18 +154,20 @@ export function OverviewPage({
 
   const reviewAndWatchActions = overview.actions.filter((a) => a.domain !== 'lifestyle');
   const sidebarActions = reviewAndWatchActions.length > 0 ? reviewAndWatchActions : overview.actions;
-  const topLifePriorities = snap?.lifestyleGuide?.topPriorities ?? [];
+  const highlightTrends = selectHighlightTrends(overview.labTrends);
   const multiPointTrends = overview.labTrends.filter((t) => t.points.length >= 2);
-  const visibleTrends = showAllTrends ? multiPointTrends : multiPointTrends.slice(0, 8);
+  const visibleTrends = showAllTrends ? multiPointTrends : multiPointTrends.slice(0, 6);
 
   return (
     <div className="page-stack">
       <div className="welcome-row">
         <div>
-          <span className="eyebrow">{overview.member.relation} · {overview.member.displayName}</span>
-          <h1>健康状况总览</h1>
-          <p>
-            已整理 {overview.member.documentCount} 份资料 · {overview.labResults.length} 项检验指标 · {overview.clinicalFindings.length} 条临床记录
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <h1 style={{ margin: 0 }}>{overview.member.displayName} 的健康档案</h1>
+            <span className="v4-pill v4-pill--info">{overview.member.relation}</span>
+          </div>
+          <p style={{ marginTop: 6 }}>
+            已整理 {overview.member.documentCount} 份资料 · {overview.labResults.length} 项检验 · {overview.clinicalFindings.length} 条检查记录
           </p>
         </div>
         <div className="button-row">
@@ -157,7 +186,7 @@ export function OverviewPage({
         </div>
       </div>
 
-      {/* 四视图导航条：总览 / 身体系统 / 检查时间轴 / 日常生活指南 */}
+      {/* 四视图导航条 */}
       <nav className="v4-subtabs" aria-label="健康档案视图">
         <button
           type="button"
@@ -196,11 +225,11 @@ export function OverviewPage({
         </button>
       </nav>
 
-      {/* 常驻非医疗诊断免责提示条 */}
+      {/* 唯一一条轻量免责与待核对入口 */}
       <div className="v4-disclaimer-bar">
         <span>
           <ShieldAlert size={16} style={{ verticalAlign: 'text-bottom', marginRight: 6, color: 'var(--primary-dark)' }} />
-          本看板仅用于家庭健康信息整理与就医前辅助参考，不替代线下医生面诊、医疗诊断或用药处方。
+          仅供家庭健康整理与就医参考，不替代医生面诊、诊断或处方（不含中药调理）。
         </span>
         {overview.openAttentions.length > 0 && (
           <button
@@ -211,26 +240,25 @@ export function OverviewPage({
               setFactTab('labs');
             }}
           >
-            <AlertCircle size={16} /> 有 {overview.openAttentions.length} 项建议对照原图核对
+            <AlertCircle size={16} /> {overview.openAttentions.length} 项建议对照原图核对
           </button>
         )}
       </div>
 
-      {/* 旧版可延续展示 + 有新资料温和更新提示 */}
       {snap?.isOutdated && (
         <div className="v4-outdated-banner">
           <span>
-            已有新核对的检查资料或个人记录加入，当前仍展示第 {snap.version} 版综合解读，你可以随时刷新到最新版本。
+            已有新核对资料加入，当前仍展示第 {snap.version} 版解读，随时可更新。
           </span>
           <button type="button" className="primary-button" style={{ minHeight: 40 }} onClick={onTriggerAssessment}>
-            <Sparkles size={16} /> 立即更新解读
+            <Sparkles size={16} /> 立即更新
           </button>
         </div>
       )}
 
       {overview.assessmentJobError && (
         <div className="v4-pill v4-pill--attention" style={{ padding: '10px 14px' }}>
-          上次刷新未完成（{overview.assessmentJobError}），原有已保存的综合解读已为您完整保留。
+          上次刷新未完成（{overview.assessmentJobError}），原有综合解读已完整保留。
         </div>
       )}
 
@@ -254,7 +282,7 @@ export function OverviewPage({
 
       {viewTab === 'overview' && (
         <>
-          {/* 成员综合解读总览卡 + 复查就医 / 生活重点 */}
+          {/* 第一屏：左侧交互式人体健康图谱，右侧比例条 + 核心结论 + 复查清单 */}
           <div className="v4-two-col">
             <section className="v4-hero-card">
               {snap ? (
@@ -264,149 +292,195 @@ export function OverviewPage({
                       {snap.reviewStatus === 'legacy_imported'
                         ? '已保留旧版综合解读'
                         : snap.reviewStatus === 'unverified_fallback'
-                          ? '第 ' + snap.version + ' 版解读（复核待补）'
-                          : '第 ' + snap.version + ' 版解读 · 复核已通过'}
+                          ? `第 ${snap.version} 版解读`
+                          : `第 ${snap.version} 版解读 · 复核已通过`}
                     </span>
                     <span style={{ fontSize: 13, color: 'var(--warm-400)' }}>
                       更新于 {snap.publishedAt.slice(0, 10)}
                     </span>
                   </div>
-                  <h2>{snap.overview.headline}</h2>
-                  <p style={{ lineHeight: 1.75 }}>{snap.overview.summary}</p>
+
+                  <h2 style={{ fontSize: 21 }}>{snap.overview.headline}</h2>
+                  <SystemStatusDistributionBar systems={sortedSystems} onFilterClick={openSystemDetail} />
+
+                  {sortedSystems.length > 0 && (
+                    <BodyHealthMap systems={sortedSystems} onSelectSystem={openSystemDetail} />
+                  )}
+
                   {snap.overview.limitations.length > 0 && (
                     <div className="v4-pill v4-pill--attention" style={{ justifySelf: 'start' }}>
                       提示：{snap.overview.limitations.join('；')}
                     </div>
                   )}
 
-                  {sortedSystems.length > 0 && (
-                    <div style={{ display: 'grid', gap: 10, marginTop: 6 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                        <strong style={{ fontSize: 16 }}>各身体系统状况（点击任一系统查看详细解读与指标趋势）</strong>
-                        <button type="button" className="text-button" style={{ minHeight: 36 }} onClick={() => setViewTab('systems')}>
-                          全部系统详解 <ChevronRight size={16} />
-                        </button>
-                      </div>
-                      <div className="organ-grid">
-                        {sortedSystems.map((sys) => (
-                          <button
-                            key={sys.systemId}
-                            type="button"
-                            className="v4-system-card-btn"
-                            onClick={() => openSystemDetail(sys.systemId)}
-                          >
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, width: '100%' }}>
-                              <strong style={{ fontSize: 15 }}>{SYSTEM_LABELS[sys.systemId] ?? sys.systemId}</strong>
-                              <span className={`v4-pill ${systemStatusPillClass(sys.status)}`}>
-                                {systemStatusLabel(sys.status)}
-                              </span>
-                            </div>
-                            <strong style={{ fontSize: 15, color: 'var(--warm-900)', lineHeight: 1.45 }}>{sys.headline}</strong>
-                            <p style={{ margin: 0, fontSize: 14, color: 'var(--warm-600)', lineHeight: 1.65 }}>{sys.summary}</p>
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', fontSize: 13, color: 'var(--primary-dark)', fontWeight: 600 }}>
-                              <span>{sys.keyFacts.length > 0 ? `含 ${sys.keyFacts.length} 条检查依据` : '查看关联记录'}</span>
-                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>查看详情 <ChevronRight size={15} /></span>
-                            </div>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {snap.crossSystemInsights.length > 0 && (
-                    <div className="calm-note" style={{ padding: 14, borderRadius: 12, marginTop: 6 }}>
-                      <strong style={{ fontSize: 15 }}>跨系统综合联系（供就诊参考）</strong>
-                      <div style={{ display: 'grid', gap: 8, marginTop: 8 }}>
-                        {snap.crossSystemInsights.map((ci) => (
-                          <div key={ci.id}>
-                            <strong>{ci.title}</strong>
-                            <p>{ci.summary}</p>
+                  <div>
+                    <button
+                      type="button"
+                      className="text-button"
+                      style={{ minHeight: 36, padding: 0 }}
+                      onClick={() => setShowSummaryDetail((v) => !v)}
+                    >
+                      {showSummaryDetail ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+                      {showSummaryDetail ? '收起完整文字综述' : '展开完整文字综述'}
+                    </button>
+                    {showSummaryDetail && (
+                      <div className="v4-soft-surface" style={{ marginTop: 8, display: 'grid', gap: 10 }}>
+                        <p style={{ margin: 0, lineHeight: 1.75 }}>{snap.overview.summary}</p>
+                        {snap.crossSystemInsights.length > 0 && snap.crossSystemInsights.map((ci) => (
+                          <div key={ci.id} style={{ fontSize: 14, color: 'var(--warm-700)' }}>
+                            <strong>跨系统联系（参考）：{ci.title}</strong> — {ci.summary}
                           </div>
                         ))}
                       </div>
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </>
               ) : (
                 <>
                   <h2>尚未生成综合健康解读</h2>
                   <p>
                     {overview.member.documentCount === 0
-                      ? '请先前往“资料与整理”添加该成员的体检报告、化验单或检查图片。'
-                      : '已收集好检查数据，点击右上角【生成综合解读】即可为您串起各系统健康状况。'}
+                      ? '请先前往“资料与整理”添加体检报告、化验单或检查图片。'
+                      : '已收集好检查数据，点击右上角【生成综合解读】即可生成身体图谱与趋势解读。'}
                   </p>
                 </>
               )}
             </section>
 
-            <div style={{ display: 'grid', gap: 16 }}>
-              <aside className="panel">
-                <div className="panel__heading">
-                  <h3>复查与就医安排</h3>
-                  <span className="v4-pill v4-pill--neutral">{sidebarActions.length} 项</span>
-                </div>
-                {sidebarActions.length === 0 ? (
-                  <p style={{ color: 'var(--warm-600)', marginBottom: 0 }}>
-                    生成综合解读后，复查时间与就诊准备清单会展示在这里。
-                  </p>
-                ) : (
-                  <div style={{ marginTop: 10 }}>
-                    {sidebarActions.map((act) => {
-                      const done = act.status === 'completed';
-                      return (
-                        <div key={act.id} className="v4-action-row">
+            <aside className="panel">
+              <div className="panel__heading">
+                <h3>复查与就医安排</h3>
+                <span className="v4-pill v4-pill--neutral">{sidebarActions.length} 项</span>
+              </div>
+              {sidebarActions.length === 0 ? (
+                <p style={{ color: 'var(--warm-600)', marginBottom: 0 }}>
+                  生成综合解读后，复查时间与就诊清单会展示在这里。
+                </p>
+              ) : (
+                <div style={{ marginTop: 8 }}>
+                  {sidebarActions.map((act) => {
+                    const done = act.status === 'completed';
+                    const isOpen = Boolean(expandedActionIds[act.id]);
+                    return (
+                      <div key={act.id} className="v4-action-row">
+                        <button
+                          type="button"
+                          className="v4-check-btn"
+                          aria-label={done ? `取消完成 ${act.title}` : `标记完成 ${act.title}`}
+                          onClick={() => void toggleAction(act)}
+                        >
+                          <span className={`v4-check-circle ${done ? 'is-done' : ''}`}>
+                            {done && <Check size={14} />}
+                          </span>
+                        </button>
+                        <div style={{ minWidth: 0 }}>
                           <button
                             type="button"
-                            className="v4-check-btn"
-                            aria-label={done ? `取消完成 ${act.title}` : `标记完成 ${act.title}`}
-                            onClick={() => void toggleAction(act)}
+                            className="v4-action-title-btn"
+                            onClick={() => setExpandedActionIds((prev) => ({ ...prev, [act.id]: !prev[act.id] }))}
                           >
-                            <span className={`v4-check-circle ${done ? 'is-done' : ''}`}>
-                              {done && <Check size={14} />}
-                            </span>
-                          </button>
-                          <div>
                             <strong style={{ textDecoration: done ? 'line-through' : 'none', color: done ? 'var(--warm-400)' : 'var(--warm-900)' }}>
                               {act.title}
                             </strong>
-                            <p style={{ margin: '4px 0', fontSize: 14, color: 'var(--warm-600)' }}>{act.firstStep}</p>
-                            <div className="v4-kv-row">
-                              <span className="v4-kv-chip">{act.timing}</span>
-                              {act.department && <span className="v4-kv-chip">推荐科室：{act.department}</span>}
-                            </div>
+                            <ChevronDown size={15} style={{ transform: isOpen ? 'rotate(180deg)' : 'none', transition: '150ms' }} />
+                          </button>
+                          <div className="v4-kv-row" style={{ marginTop: 4 }}>
+                            <span className="v4-kv-chip">{act.timing}</span>
+                            {act.department && <span className="v4-kv-chip">{act.department}</span>}
                           </div>
+                          {isOpen && (
+                            <p style={{ margin: '6px 0 0', fontSize: 14, color: 'var(--warm-600)', lineHeight: 1.6 }}>
+                              {act.firstStep}
+                            </p>
+                          )}
                         </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </aside>
-
-              <aside className="panel" style={{ display: 'grid', gap: 10 }}>
-                <div className="panel__heading">
-                  <h3>日常生活重点</h3>
-                  <button type="button" className="text-button" style={{ minHeight: 36 }} onClick={() => setViewTab('lifestyle')}>
-                    完整生活指南 <ChevronRight size={16} />
-                  </button>
+                      </div>
+                    );
+                  })}
                 </div>
-                {topLifePriorities.length > 0 ? (
-                  <ol style={{ margin: 0, paddingLeft: 20, display: 'grid', gap: 8, fontSize: 15, color: 'var(--warm-800)' }}>
-                    {topLifePriorities.map((p, idx) => (
-                      <li key={idx}>{p}</li>
-                    ))}
-                  </ol>
-                ) : (
-                  <p style={{ margin: 0, fontSize: 14, color: 'var(--warm-600)' }}>
-                    {snap?.lifestyleGuide
-                      ? `已生成 ${snap.lifestyleGuide.items.length} 条涵盖饮食、运动、睡眠与护养的具体生活建议。`
-                      : '点击上方【日常生活指南】可查看按饮食、运动、作息与护养拆分的日常行动建议。'}
-                  </p>
-                )}
-              </aside>
-            </div>
+              )}
+            </aside>
           </div>
 
-          {/* 化验指标、一等临床叙事、个人备注切换区 */}
+          {/* 第二屏：关键指标走势与参考区间标尺（2×2 直观图表） */}
+          {highlightTrends.length > 0 && (
+            <section className="panel" style={{ display: 'grid', gap: 14 }}>
+              <div className="panel__heading">
+                <h3>关键指标走势一眼看</h3>
+                <button type="button" className="text-button" style={{ minHeight: 36 }} onClick={() => setViewTab('systems')}>
+                  按器官看全部趋势 <ChevronRight size={16} />
+                </button>
+              </div>
+              <div className="v4-charts-2col">
+                {highlightTrends.map((series) => {
+                  const last = series.points[series.points.length - 1]!;
+                  const linkedLab = findSourceLab(last.sourceDocIds, series);
+                  return (
+                    <article key={series.seriesKey} className="v4-chart-card">
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <strong style={{ fontSize: 16 }}>{series.displayName}</strong>
+                        <span style={{ fontSize: 13, color: 'var(--warm-600)' }}>
+                          {series.points.length} 次记录
+                        </span>
+                      </div>
+                      <ReferenceRangeGauge series={series} />
+                      <TrendLineChart
+                        series={series}
+                        {...(linkedLab ? { onSelectLatest: () => onOpenEditDrawer({ kind: 'lab_result', item: linkedLab }) } : {})}
+                      />
+                    </article>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          {/* 第三屏：轻量化身体系统速览矩阵（每张只留 1 句结论 + 1-2 个要点胶囊） */}
+          {sortedSystems.length > 0 && (
+            <section className="panel" style={{ display: 'grid', gap: 14 }}>
+              <div className="panel__heading">
+                <h3>各身体系统速览</h3>
+                <button type="button" className="text-button" style={{ minHeight: 36 }} onClick={() => setViewTab('systems')}>
+                  全部系统详解 <ChevronRight size={16} />
+                </button>
+              </div>
+              <div className="organ-grid">
+                {sortedSystems.map((sys) => (
+                  <button
+                    key={sys.systemId}
+                    type="button"
+                    className="v4-system-card-btn"
+                    onClick={() => openSystemDetail(sys.systemId)}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, width: '100%' }}>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                        <span className={`v4-organ-badge v4-organ-badge--${sys.status}`}>
+                          <SystemIcon systemId={sys.systemId} size={17} />
+                        </span>
+                        <strong style={{ fontSize: 15 }}>{SYSTEM_LABELS[sys.systemId] ?? sys.systemId}</strong>
+                      </span>
+                      <span className={`v4-pill ${systemStatusPillClass(sys.status)}`}>
+                        {systemStatusLabel(sys.status)}
+                      </span>
+                    </div>
+                    <strong style={{ fontSize: 15, color: 'var(--warm-900)', lineHeight: 1.45 }}>{sys.headline}</strong>
+                    {sys.keyFacts.length > 0 && (
+                      <div className="v4-kv-row">
+                        {sys.keyFacts.slice(0, 2).map((fact, idx) => (
+                          <span key={idx} className="v4-kv-chip">{shortenFactChip(fact)}</span>
+                        ))}
+                      </div>
+                    )}
+                    <span style={{ fontSize: 13, color: 'var(--primary-dark)', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                      查看图表与依据 <ChevronRight size={14} />
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* 第四屏：原始检查档案与个人补充记录 */}
           <section className="panel" style={{ display: 'grid', gap: 16 }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
               <div className="button-row">
@@ -441,46 +515,29 @@ export function OverviewPage({
                 </p>
               ) : (
                 <div className="v4-cards-grid">
-                  {overview.clinicalFindings.map((f) => (
-                    <article key={f.id} className="v4-finding-card" style={{ boxShadow: 'none' }}>
+                  {overview.clinicalFindings.slice(0, 12).map((f) => (
+                    <article key={f.id} className="v4-soft-surface" style={{ display: 'grid', gap: 8 }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                         <span className="v4-pill v4-pill--info">{FINDING_KIND_LABELS[f.kind] ?? '临床记录'}</span>
                         <span className={`v4-pill ${f.severityHint === 'urgent' ? 'v4-pill--urgent' : f.severityHint === 'attention' ? 'v4-pill--attention' : 'v4-pill--normal'}`}>
-                          {f.severityHint === 'urgent' ? '建议及时就医' : f.severityHint === 'attention' ? '需定期关注' : f.severityHint === 'normal' ? '常规未见异常' : '待核'}
+                          {f.severityHint === 'urgent' ? '建议就医' : f.severityHint === 'attention' ? '需关注' : f.severityHint === 'normal' ? '正常' : '待核'}
                         </span>
                       </div>
-                      <strong style={{ fontSize: 17 }}>{f.title}</strong>
+                      <strong style={{ fontSize: 16 }}>{f.title}</strong>
                       <div style={{ fontSize: 13, color: 'var(--warm-600)' }}>
-                        {f.examDate ?? '日期未标'}
-                        {f.bodyPart ? ` · 部位：${f.bodyPart}` : ''}
-                        {f.department ? ` · ${f.department}` : ''}
+                        {f.examDate ?? '日期未标'}{f.bodyPart ? ` · ${f.bodyPart}` : ''}
                       </div>
-                      <p style={{ margin: 0, fontSize: 15, color: 'var(--warm-700)' }}>{f.findings}</p>
-                      {f.impression && (
-                        <div style={{ fontSize: 14, color: 'var(--warm-900)', background: 'var(--warm-50)', padding: '8px 10px', borderRadius: 10 }}>
-                          <strong>结论印象：</strong>{f.impression}
-                        </div>
-                      )}
-                      {f.recommendations && (
-                        <div style={{ fontSize: 14, color: 'var(--warm-700)' }}>
-                          <strong>医生建议：</strong>{f.recommendations}
-                        </div>
-                      )}
-                      {Object.keys(f.keyMetrics).length > 0 && (
-                        <div className="v4-kv-row">
-                          {Object.entries(f.keyMetrics).map(([k, v]) => (
-                            <span key={k} className="v4-kv-chip">{k}: {v}</span>
-                          ))}
-                        </div>
-                      )}
+                      <p style={{ margin: 0, fontSize: 14, color: 'var(--warm-700)', lineHeight: 1.55 }}>
+                        {f.impression || f.findings}
+                      </p>
                       <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                         <button
                           type="button"
                           className="secondary-button"
-                          style={{ minHeight: 38, fontSize: 14 }}
+                          style={{ minHeight: 38, fontSize: 13 }}
                           onClick={() => onOpenEditDrawer({ kind: 'clinical_finding', item: f })}
                         >
-                          <Edit3 size={15} /> 对照原图微调
+                          <Edit3 size={14} /> 对照原图微调
                         </button>
                       </div>
                     </article>
@@ -501,35 +558,18 @@ export function OverviewPage({
                           const last = series.points[series.points.length - 1]!;
                           const linkedLab = findSourceLab(last.sourceDocIds, series);
                           return (
-                            <div key={series.seriesKey} className="v4-finding-card" style={{ boxShadow: 'none' }}>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <strong>{series.displayName}</strong>
-                                <span className={`v4-pill ${series.hasAbnormal ? 'v4-pill--attention' : 'v4-pill--normal'}`}>
-                                  {last.valueText} {series.unit ?? ''}
-                                </span>
-                              </div>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-                                {renderSparkline(series)}
-                                <div style={{ fontSize: 13, color: 'var(--warm-600)', textAlign: 'right' }}>
-                                  <div>{series.points[0]!.date} → {last.date}</div>
-                                  {series.refText && <div>参考 {series.refText}</div>}
-                                </div>
-                              </div>
-                              {linkedLab && (
-                                <button
-                                  type="button"
-                                  className="text-button"
-                                  style={{ justifySelf: 'end', minHeight: 34 }}
-                                  onClick={() => onOpenEditDrawer({ kind: 'lab_result', item: linkedLab })}
-                                >
-                                  对照原图核对最新点
-                                </button>
-                              )}
-                            </div>
+                            <article key={series.seriesKey} className="v4-chart-card">
+                              <strong>{series.displayName}</strong>
+                              <ReferenceRangeGauge series={series} />
+                              <TrendLineChart
+                                series={series}
+                                {...(linkedLab ? { onSelectLatest: () => onOpenEditDrawer({ kind: 'lab_result', item: linkedLab }) } : {})}
+                              />
+                            </article>
                           );
                         })}
                       </div>
-                      {multiPointTrends.length > 8 && (
+                      {multiPointTrends.length > 6 && (
                         <div style={{ display: 'flex', justifyContent: 'center' }}>
                           <button
                             type="button"
@@ -635,7 +675,7 @@ export function OverviewPage({
                 ) : (
                   <div style={{ display: 'grid', gap: 10 }}>
                     {overview.notes.map((n) => (
-                      <div key={n.id} className="v4-doc-card" style={{ boxShadow: 'none' }}>
+                      <div key={n.id} className="v4-soft-surface" style={{ display: 'grid', gap: 6 }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
                           <div className="button-row" style={{ alignItems: 'center' }}>
                             <span className="v4-pill v4-pill--info">{n.kind}</span>
