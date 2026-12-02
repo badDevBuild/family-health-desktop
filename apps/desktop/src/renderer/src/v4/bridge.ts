@@ -283,18 +283,93 @@ function createPreviewBridge(): HealthDesktopV4Bridge {
 
   let aiSettings: V4AiSettingsView = {
     configured: true,
-    protocol: 'openai_compatible',
-    baseUrl: 'http://127.0.0.1:18000/v1',
-    model: 'Qwen3.6-35B-A3B-oQ6-fp16-mtp',
+    protocol: 'gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    model: 'gemini-3.8-flash',
     assessModel: null,
     reviewModel: null,
-    concurrency: 1,
-    recipientLabel: '本机模型网关 (预览)',
+    concurrency: 4,
+    recipientLabel: 'Google Gemini API',
     hasStoredApiKey: true,
     consentedRecipient: null,
     lastTestOk: true,
     lastTestMessage: '预览模式已就绪',
-    lastTestLatencyMs: 120
+    lastTestLatencyMs: 120,
+    cliExecutablePath: null,
+    detectedClis: [
+      {
+        id: 'codex',
+        label: 'Codex CLI',
+        installed: true,
+        executablePath: '/usr/local/bin/codex',
+        version: '0.118.0',
+        diagnostic: null
+      },
+      {
+        id: 'antigravity',
+        label: 'Antigravity CLI',
+        installed: true,
+        executablePath: '/usr/local/bin/agy',
+        version: '1.2.0',
+        diagnostic: null
+      },
+      {
+        id: 'claude',
+        label: 'Claude Code CLI',
+        installed: true,
+        executablePath: '/usr/local/bin/claude',
+        version: '2.1.0',
+        diagnostic: null
+      },
+      {
+        id: 'gemini',
+        label: 'Gemini CLI',
+        installed: false,
+        executablePath: null,
+        version: null,
+        diagnostic: null
+      },
+      {
+        id: 'qwen',
+        label: 'Qwen Code CLI',
+        installed: false,
+        executablePath: null,
+        version: null,
+        diagnostic: null
+      },
+      {
+        id: 'kimi',
+        label: 'Kimi CLI',
+        installed: false,
+        executablePath: null,
+        version: null,
+        diagnostic: null
+      },
+      {
+        id: 'opencode',
+        label: 'OpenCode CLI',
+        installed: false,
+        executablePath: null,
+        version: null,
+        diagnostic: null
+      },
+      {
+        id: 'iflow',
+        label: 'iFlow CLI',
+        installed: false,
+        executablePath: null,
+        version: null,
+        diagnostic: null
+      },
+      {
+        id: 'codebuddy',
+        label: 'CodeBuddy CLI',
+        installed: false,
+        executablePath: null,
+        version: null,
+        diagnostic: null
+      }
+    ]
   };
 
   const docListeners = new Set<(p: V4EventPayloadMap['documentUpdated']) => void>();
@@ -553,7 +628,9 @@ function createPreviewBridge(): HealthDesktopV4Bridge {
             code: 'CONSENT_REQUIRED',
             message: `即将向“${aiSettings.recipientLabel}”发送资料进行解读，请先确认知情同意`,
             retryable: false,
-            recipientLabel: aiSettings.recipientLabel
+            recipientLabel: aiSettings.recipientLabel,
+            endpointUrl: aiSettings.baseUrl,
+            endpointKey: `v4:${aiSettings.protocol}:${aiSettings.baseUrl}`
           }
         };
       }
@@ -564,6 +641,7 @@ function createPreviewBridge(): HealthDesktopV4Bridge {
       return { ok: true, data: aiSettings };
     },
     async saveAndTestAiSettings(input) {
+      const sameEndpoint = aiSettings.protocol === input.protocol && aiSettings.baseUrl === input.baseUrl;
       aiSettings = {
         ...aiSettings,
         configured: true,
@@ -574,7 +652,10 @@ function createPreviewBridge(): HealthDesktopV4Bridge {
         reviewModel: input.reviewModel ?? null,
         concurrency: input.concurrency,
         recipientLabel: input.recipientLabel || aiSettings.recipientLabel,
-        hasStoredApiKey: input.clearStoredKey ? false : Boolean(input.apiKey || aiSettings.hasStoredApiKey),
+        hasStoredApiKey: input.protocol === 'cli_agent'
+          ? false
+          : (input.clearStoredKey ? false : Boolean(input.apiKey || (sameEndpoint && aiSettings.hasStoredApiKey))),
+        cliExecutablePath: input.protocol === 'cli_agent' ? (input.cliExecutablePath ?? null) : null,
         lastTestOk: true,
         lastTestMessage: '连通测试成功',
         lastTestLatencyMs: 85

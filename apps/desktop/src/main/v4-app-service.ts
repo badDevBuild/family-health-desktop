@@ -5,7 +5,12 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, extname, join } from 'node:path';
 import { createCanvas } from '@napi-rs/canvas';
 import {
+  AI_CLI_PROVIDER_PRESETS,
+  DEFAULT_RECOMMENDED_MODEL,
+  findHttpProviderPreset,
   hasUrlEmbeddedCredential,
+  inferProviderRecipientLabel,
+  parseCliProviderFromBaseUrl,
   sanitizeEndpointUrlForDisplay,
   v4ActionUpdateInputSchema,
   v4AiSaveAndTestInputSchema,
@@ -19,6 +24,7 @@ import {
   type V4AiSettingsView,
   type V4ApiProtocol,
   type V4BootstrapPayload,
+  type V4DetectedCliView,
   type V4DocumentsQueuePayload,
   type V4EventPayloadMap,
   type V4ImportFilesResult,
@@ -33,7 +39,10 @@ import {
   type V4Result
 } from '@contracts';
 import {
+  CliAgentModelClient,
+  detectInstalledClis,
   DirectHttpModelClient,
+  ModelError,
   openPdfDocument,
   PersistentV4Scheduler,
   prepareDocument,
@@ -54,7 +63,8 @@ const CONSENT_SETTINGS_KEY = 'ai_consent_v4';
 const ACTIVE_MEMBER_KEY = 'active_member_id_v4';
 const DISPLAY_PREFS_KEY = 'display_preferences_v4';
 const FREELIST_SCRUB_STATE_KEY = 'freelist_scrub_v1';
-const DEFAULT_CONCURRENCY = 2;
+const DEFAULT_CONCURRENCY = 4;
+const CLI_DETECT_CACHE_TTL_MS = 30_000;
 const MAX_IMPORT_FILE_BYTES = 80 * 1024 * 1024;
 const SUPPORTED_EXTS = new Set(['.pdf', '.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif', '.docx', '.doc', '.txt']);
 
@@ -67,6 +77,7 @@ interface StoredAiConfig {
   reviewModel: string | null;
   concurrency: number;
   recipientLabel: string;
+  cliExecutablePath?: string | null;
   lastTestOk: boolean | null;
   lastTestMessage: string | null;
   lastTestLatencyMs: number | null;
@@ -90,7 +101,21 @@ export type V4ModelClientFactory = (params: {
   model: string;
   concurrency: number;
   recipient: string;
+  cliExecutablePath?: string | null;
 }) => ModelClient;
+
+export type V4CliDetector = () => V4DetectedCliView[] | Promise<V4DetectedCliView[]>;
+
+function buildDefaultDetectedClis(): V4DetectedCliView[] {
+  return AI_CLI_PROVIDER_PRESETS.map((preset) => ({
+    id: preset.id,
+    label: preset.label,
+    installed: false,
+    executablePath: null,
+    version: null,
+    diagnostic: null
+  }));
+}
 
 function fail<T>(
   code: string,
@@ -113,6 +138,11 @@ function fail<T>(
 
 function normalizeEndpointBaseUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
+  if (/^cli:\/\//i.test(trimmed)) {
+    const cliId = parseCliProviderFromBaseUrl(trimmed);
+    if (cliId) return `cli://${cliId}`;
+    return trimmed.replace(/#.*$/, '').replace(/\/+$/, '');
+  }
   try {
     const parsed = new URL(trimmed);
     parsed.hash = '';
@@ -130,16 +160,27 @@ function normalizeEndpointBaseUrl(rawUrl: string): string {
 
 function canonicalEndpointKey(protocol: V4ApiProtocol, baseUrl: string): string {
   let rawCanonical: string;
-  try {
-    const parsed = new URL(baseUrl.trim());
-    const pathname = parsed.pathname.replace(/\/+$/, '') || '/';
-    rawCanonical = `v4:${protocol}:${parsed.origin.toLowerCase()}${pathname}${parsed.search || ''}`;
-  } catch {
-    const noHash = baseUrl.trim().replace(/#.*$/, '');
-    const qIdx = noHash.indexOf('?');
-    const pathPart = (qIdx >= 0 ? noHash.slice(0, qIdx) : noHash).replace(/\/+$/, '').toLowerCase() || 'custom';
-    const searchPart = qIdx >= 0 ? noHash.slice(qIdx) : '';
-    rawCanonical = `v4:${protocol}:${pathPart}${searchPart}`;
+  const trimmed = baseUrl.trim();
+  if (protocol === 'cli_agent' || /^cli:\/\//i.test(trimmed)) {
+    const cliId = parseCliProviderFromBaseUrl(trimmed);
+    if (cliId) {
+      rawCanonical = `v4:cli_agent:cli://${cliId}`;
+    } else {
+      const clean = trimmed.replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase() || 'custom';
+      rawCanonical = `v4:${protocol}:${clean}`;
+    }
+  } else {
+    try {
+      const parsed = new URL(trimmed);
+      const pathname = parsed.pathname.replace(/\/+$/, '') || '/';
+      rawCanonical = `v4:${protocol}:${parsed.origin.toLowerCase()}${pathname}${parsed.search || ''}`;
+    } catch {
+      const noHash = trimmed.replace(/#.*$/, '');
+      const qIdx = noHash.indexOf('?');
+      const pathPart = (qIdx >= 0 ? noHash.slice(0, qIdx) : noHash).replace(/\/+$/, '').toLowerCase() || 'custom';
+      const searchPart = qIdx >= 0 ? noHash.slice(qIdx) : '';
+      rawCanonical = `v4:${protocol}:${pathPart}${searchPart}`;
+    }
   }
   if (rawCanonical.length <= 120) {
     return rawCanonical;
@@ -153,6 +194,9 @@ function buildVaultProviderKey(protocol: V4ApiProtocol, baseUrl: string): string
 }
 
 function legacyHostProviderKey(protocol: V4ApiProtocol, baseUrl: string): string | null {
+  if (protocol === 'cli_agent' || /^cli:\/\//i.test(baseUrl.trim())) {
+    return null;
+  }
   try {
     const parsed = new URL(baseUrl.trim());
     return `v4:${protocol}:${parsed.host.toLowerCase()}`;
@@ -162,19 +206,7 @@ function legacyHostProviderKey(protocol: V4ApiProtocol, baseUrl: string): string
 }
 
 function inferRecipientLabel(protocol: V4ApiProtocol, baseUrl: string, custom?: string): string {
-  if (custom?.trim()) return custom.trim();
-  try {
-    const host = new URL(baseUrl).hostname.toLowerCase();
-    if (host === 'generativelanguage.googleapis.com') return 'Google Gemini API';
-    if (host === 'api.openai.com') return 'OpenAI API';
-    if (host === 'api.anthropic.com') return 'Anthropic Claude API';
-    if (host === '127.0.0.1' || host === 'localhost' || host.startsWith('100.') || host.startsWith('192.168.') || host.endsWith('.local')) {
-      return `本机/局域网模型 (${host})`;
-    }
-    return host;
-  } catch {
-    return protocol === 'gemini' ? 'Google Gemini API' : '自定义模型接口';
-  }
+  return inferProviderRecipientLabel(protocol, baseUrl, custom);
 }
 
 function isLocalPrivateUrl(baseUrl: string): boolean {
@@ -195,16 +227,34 @@ function isLocalPrivateUrl(baseUrl: string): boolean {
   }
 }
 
+function isHttpApiKeyOptional(protocol: V4ApiProtocol, baseUrl: string): boolean {
+  if (protocol === 'cli_agent') return true;
+  const preset = findHttpProviderPreset(protocol, baseUrl);
+  if (preset && preset.requiresApiKey === false) return true;
+  return isLocalPrivateUrl(baseUrl);
+}
+
+function resolveMaxPagesPerBatch(protocol: V4ApiProtocol, baseUrl: string): number {
+  if (protocol === 'cli_agent') return 3;
+  const preset = findHttpProviderPreset(protocol, baseUrl);
+  if (preset && (preset.category === 'china' || preset.category === 'local')) {
+    return 4;
+  }
+  if (isLocalPrivateUrl(baseUrl)) return 4;
+  return 6;
+}
+
 function defaultAiConfig(): StoredAiConfig {
   return {
     configured: false,
-    protocol: 'openai_compatible',
-    baseUrl: 'https://api.openai.com/v1',
-    model: 'gpt-4o',
+    protocol: 'gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    model: DEFAULT_RECOMMENDED_MODEL,
     assessModel: null,
     reviewModel: null,
     concurrency: DEFAULT_CONCURRENCY,
     recipientLabel: '未配置模型服务',
+    cliExecutablePath: null,
     lastTestOk: null,
     lastTestMessage: null,
     lastTestLatencyMs: null
@@ -223,6 +273,11 @@ export class V4AppService {
   readonly legacyMigratedCount: number;
   private readonly onEvent: V4EventEmitter | undefined;
   private readonly clientFactory: V4ModelClientFactory;
+  private readonly cliDetector: V4CliDetector | null;
+  private detectedClisCache: V4DetectedCliView[] = buildDefaultDetectedClis();
+  private detectedClisUpdatedAt = 0;
+  private cliRefreshPromise: Promise<void> | null = null;
+  private isShutDown = false;
   private activeAbortController: AbortController | null = null;
   private runningPromise: Promise<void> | null = null;
   private aiConfigRevision = 0;
@@ -235,6 +290,7 @@ export class V4AppService {
     safeStorage?: SafeStorageBackend | null;
     onEvent?: V4EventEmitter;
     clientFactory?: V4ModelClientFactory;
+    cliDetector?: V4CliDetector | null;
   }) {
     this.store = openV4HealthStore({ workspaceDir: params.workspaceDir });
     this.vaultSecrets = new ApiKeyVault({
@@ -242,8 +298,25 @@ export class V4AppService {
       ...(params.safeStorage !== undefined ? { safeStorage: params.safeStorage } : {})
     });
     this.onEvent = params.onEvent;
-    this.clientFactory = params.clientFactory ?? ((cfg) =>
-      new DirectHttpModelClient({
+    this.clientFactory = params.clientFactory ?? ((cfg) => {
+      if (cfg.protocol === 'cli_agent') {
+        const cliId = parseCliProviderFromBaseUrl(cfg.baseUrl);
+        if (!cliId) {
+          throw new ModelError({
+            code: 'fatal',
+            retryable: false,
+            safeMessage: `不受支持的本机 CLI 地址：${sanitizeEndpointUrlForDisplay(cfg.baseUrl)}`
+          });
+        }
+        return new CliAgentModelClient({
+          cliId,
+          model: cfg.model,
+          executablePath: cfg.cliExecutablePath ?? null,
+          recipient: cfg.recipient,
+          defaultConcurrency: Math.min(cfg.concurrency, 4)
+        });
+      }
+      return new DirectHttpModelClient({
         protocol: cfg.protocol,
         baseUrl: cfg.baseUrl,
         apiKey: cfg.apiKey,
@@ -251,8 +324,16 @@ export class V4AppService {
         recipient: cfg.recipient,
         defaultConcurrency: cfg.concurrency,
         ...(isLocalPrivateUrl(cfg.baseUrl) ? { defaultTimeouts: { ttfbMs: 180_000 } } : {})
-      })
-    );
+      });
+    });
+
+    if (params.cliDetector !== undefined) {
+      this.cliDetector = params.cliDetector;
+    } else if (!params.clientFactory && !process.env.VITEST) {
+      this.cliDetector = () => detectInstalledClis();
+    } else {
+      this.cliDetector = null;
+    }
 
     // 若存在旧版 V3 health.db，自动执行一次幂等零丢失迁入
     let migrated = 0;
@@ -276,11 +357,68 @@ export class V4AppService {
     } catch {
       // 畸形或超长旧密钥记录不阻断主进程启动
     }
+    if (this.cliDetector) {
+      void this.refreshDetectedClisAsync(false);
+    }
+  }
+
+  /** 刷新本机 CLI 探测缓存（同步或异步探测均兼容，且在服务关闭后安全忽略过期回调） */
+  private refreshDetectedClisAsync(force = false): Promise<void> {
+    if (this.isShutDown || !this.cliDetector) {
+      return Promise.resolve();
+    }
+    if (
+      !force
+      && this.detectedClisUpdatedAt > 0
+      && Date.now() - this.detectedClisUpdatedAt < CLI_DETECT_CACHE_TTL_MS
+    ) {
+      return Promise.resolve();
+    }
+    if (this.cliRefreshPromise && !force) {
+      return this.cliRefreshPromise;
+    }
+
+    let pending: V4DetectedCliView[] | Promise<V4DetectedCliView[]>;
+    try {
+      pending = this.cliDetector();
+    } catch {
+      return Promise.resolve();
+    }
+
+    if (Array.isArray(pending)) {
+      if (!this.isShutDown) {
+        this.detectedClisCache = pending.map((item) => ({ ...item }));
+        this.detectedClisUpdatedAt = Date.now();
+      }
+      return Promise.resolve();
+    }
+
+    const task = pending
+      .then((list) => {
+        if (!this.isShutDown && Array.isArray(list)) {
+          this.detectedClisCache = list.map((item) => ({ ...item }));
+          this.detectedClisUpdatedAt = Date.now();
+        }
+      })
+      .catch(() => {
+        // 探测失败保留已有缓存，不阻断主进程
+      })
+      .finally(() => {
+        if (this.cliRefreshPromise === task) {
+          this.cliRefreshPromise = null;
+        }
+      });
+    this.cliRefreshPromise = task;
+    return task;
+  }
+
+  private getDetectedClisSnapshot(): V4DetectedCliView[] {
+    return this.detectedClisCache.map((item) => ({ ...item }));
   }
 
   /** 启动或切换端点时将旧版仅按主机保存的密钥一次性迁至精确端点（并清理旧主机键），杜绝后续跨路径误继承 */
   private migrateLegacyHostKeyForConfig(cfg: StoredAiConfig | null | undefined): void {
-    if (!cfg?.configured) return;
+    if (!cfg?.configured || cfg.protocol === 'cli_agent') return;
     const exactKey = buildVaultProviderKey(cfg.protocol, cfg.baseUrl);
     const legacyKey = legacyHostProviderKey(cfg.protocol, cfg.baseUrl);
     if (!legacyKey || legacyKey === exactKey) return;
@@ -422,6 +560,7 @@ export class V4AppService {
   }
 
   private getStoredApiKeyForConfig(protocol: V4ApiProtocol, baseUrl: string): string | null {
+    if (protocol === 'cli_agent') return null;
     return this.vaultSecrets.getApiKey(buildVaultProviderKey(protocol, baseUrl));
   }
 
@@ -429,7 +568,9 @@ export class V4AppService {
     const cfg = this.getStoredAiConfig();
     const consent = this.scrubLegacyConsentCredential();
     const currentEndpoint = canonicalEndpointKey(cfg.protocol, cfg.baseUrl);
-    const hasStoredApiKey = Boolean(this.getStoredApiKeyForConfig(cfg.protocol, cfg.baseUrl));
+    const hasStoredApiKey = cfg.protocol === 'cli_agent'
+      ? false
+      : Boolean(this.getStoredApiKeyForConfig(cfg.protocol, cfg.baseUrl));
     const consentMatchesEndpoint = Boolean(
       consent
       && consent.recipientLabel === cfg.recipientLabel
@@ -439,8 +580,10 @@ export class V4AppService {
     return {
       ...cfg,
       baseUrl: safeBaseUrl,
+      cliExecutablePath: cfg.cliExecutablePath ?? null,
       hasStoredApiKey,
-      consentedRecipient: consentMatchesEndpoint ? consent!.recipientLabel : null
+      consentedRecipient: consentMatchesEndpoint ? consent!.recipientLabel : null,
+      detectedClis: this.getDetectedClisSnapshot()
     };
   }
 
@@ -1128,6 +1271,9 @@ export class V4AppService {
   }
 
   getAiSettings(): V4Result<V4AiSettingsView> {
+    if (this.cliDetector) {
+      void this.refreshDetectedClisAsync(false);
+    }
     return { ok: true, data: this.buildAiSettingsView() };
   }
 
@@ -1142,6 +1288,21 @@ export class V4AppService {
       );
     }
     const normalizedBaseUrl = normalizeEndpointBaseUrl(input.baseUrl);
+    const isCli = input.protocol === 'cli_agent';
+    if (isCli) {
+      const cliId = parseCliProviderFromBaseUrl(normalizedBaseUrl);
+      if (!cliId) {
+        return fail('INVALID_CLI_PROVIDER', '不受支持的本机 CLI 地址，请从受支持的命令行工具中选择');
+      }
+      if (input.cliExecutablePath?.includes('\0')) {
+        return fail('INVALID_INPUT', '自定义可执行文件路径包含非法字符');
+      }
+    } else if (/^cli:\/\//i.test(normalizedBaseUrl)) {
+      return fail('INVALID_INPUT', 'HTTP 接口地址不能使用 cli:// 协议，请切换到本机订阅 CLI 模式');
+    }
+
+    const effectiveConcurrency = isCli ? Math.min(input.concurrency, 4) : input.concurrency;
+    const cliExecutablePath = isCli ? (input.cliExecutablePath?.trim() || null) : null;
     const providerKey = buildVaultProviderKey(input.protocol, normalizedBaseUrl);
     const legacyKey = legacyHostProviderKey(input.protocol, normalizedBaseUrl);
     const storedCfg = this.store.jobs.getSetting<StoredAiConfig>(AI_SETTINGS_KEY);
@@ -1151,28 +1312,34 @@ export class V4AppService {
     const recipientLabel = inferRecipientLabel(input.protocol, normalizedBaseUrl, input.recipientLabel);
 
     // 在测试未通过前绝不覆盖磁盘中的已有密钥与已保存配置
-    const candidateInputKey = input.apiKey && input.apiKey.trim().length > 0 ? input.apiKey.trim() : null;
-    const existingEndpointKey = input.clearStoredKey ? null : this.getStoredApiKeyForConfig(input.protocol, normalizedBaseUrl);
-    const candidateKey = input.clearStoredKey
-      ? (isLocalPrivateUrl(normalizedBaseUrl) ? 'local' : null)
-      : (candidateInputKey ?? existingEndpointKey ?? (isLocalPrivateUrl(normalizedBaseUrl) ? 'local' : null));
+    const allowEmptyHttpKey = !isCli && isHttpApiKeyOptional(input.protocol, normalizedBaseUrl);
+    const candidateInputKey = !isCli && input.apiKey && input.apiKey.trim().length > 0 ? input.apiKey.trim() : null;
+    const existingEndpointKey = isCli || input.clearStoredKey
+      ? null
+      : this.getStoredApiKeyForConfig(input.protocol, normalizedBaseUrl);
+    const candidateKey: string | null = isCli
+      ? ''
+      : input.clearStoredKey
+        ? (allowEmptyHttpKey ? 'local' : null)
+        : (candidateInputKey ?? existingEndpointKey ?? (allowEmptyHttpKey ? 'local' : null));
 
     let lastTestOk: boolean | null = null;
     let lastTestMessage: string | null = null;
     let lastTestLatencyMs: number | null = null;
 
     if (input.runConnectionTest !== false) {
-      if (!candidateKey) {
+      if (!isCli && !candidateKey) {
         return fail('API_KEY_REQUIRED', '公网模型服务请先填写 API Key');
       }
       try {
         const client = this.clientFactory({
           protocol: input.protocol,
           baseUrl: normalizedBaseUrl,
-          apiKey: candidateKey,
+          apiKey: isCli ? '' : (candidateKey ?? ''),
           model: input.model,
-          concurrency: input.concurrency,
-          recipient: recipientLabel
+          concurrency: effectiveConcurrency,
+          recipient: recipientLabel,
+          cliExecutablePath
         });
         const check = await client.checkConnection();
         lastTestOk = check.ok;
@@ -1194,19 +1361,22 @@ export class V4AppService {
       model: input.model,
       assessModel: input.assessModel?.trim() || null,
       reviewModel: input.reviewModel?.trim() || null,
-      concurrency: input.concurrency,
+      concurrency: effectiveConcurrency,
       recipientLabel,
+      cliExecutablePath,
       lastTestOk,
       lastTestMessage,
       lastTestLatencyMs
     };
     const nextEndpointKey = canonicalEndpointKey(nextCfg.protocol, nextCfg.baseUrl);
-    const prevProviderSecret = this.vaultSecrets.getApiKey(providerKey);
-    const prevLegacySecret = legacyKey && legacyKey !== providerKey ? this.vaultSecrets.getApiKey(legacyKey) : null;
+    const prevProviderSecret = isCli ? null : this.vaultSecrets.getApiKey(providerKey);
+    const prevLegacySecret = !isCli && legacyKey && legacyKey !== providerKey
+      ? this.vaultSecrets.getApiKey(legacyKey)
+      : null;
 
     // 先完成密钥库落盘；若磁盘满/密钥存储失败则绝不改动 SQLite 配置与知情同意，也不错误中止旧调度
     let secretModified = false;
-    if (input.clearStoredKey) {
+    if (!isCli && input.clearStoredKey) {
       let deletedLegacyKey = false;
       let deletedProviderKey = false;
       try {
@@ -1238,7 +1408,7 @@ export class V4AppService {
         const msg = error instanceof Error ? error.message : '磁盘或密钥存储异常';
         return fail('SECRET_SAVE_FAILED', `清理 API Key 失败，当前模型配置未变更：${msg}`);
       }
-    } else if (candidateInputKey) {
+    } else if (!isCli && candidateInputKey) {
       try {
         this.vaultSecrets.setApiKey(providerKey, candidateInputKey);
         secretModified = true;
@@ -1296,6 +1466,9 @@ export class V4AppService {
         // 旧或超长密钥键忽略
       }
     }
+    if (this.cliDetector) {
+      await this.refreshDetectedClisAsync(isCli);
+    }
     return { ok: true, data: this.buildAiSettingsView() };
   }
 
@@ -1309,10 +1482,17 @@ export class V4AppService {
       return fail('AI_NOT_CONFIGURED', '请先在顶部右侧【设置模型服务】配置本地或云端模型接口');
     }
 
+    const isCli = cfg.protocol === 'cli_agent';
+    if (isCli && !parseCliProviderFromBaseUrl(cfg.baseUrl)) {
+      return fail('INVALID_CLI_PROVIDER', '当前已保存的本机 CLI 地址不受支持，请在模型设置中重新选择');
+    }
+
     const currentEndpointKey = canonicalEndpointKey(cfg.protocol, cfg.baseUrl);
-    const effectiveKey = this.getStoredApiKeyForConfig(cfg.protocol, cfg.baseUrl)
-      ?? (isLocalPrivateUrl(cfg.baseUrl) ? 'local' : null);
-    if (!effectiveKey) {
+    const effectiveKey = isCli
+      ? ''
+      : (this.getStoredApiKeyForConfig(cfg.protocol, cfg.baseUrl)
+        ?? (isHttpApiKeyOptional(cfg.protocol, cfg.baseUrl) ? 'local' : null));
+    if (!isCli && !effectiveKey) {
       return fail('API_KEY_REQUIRED', '缺少 API Key，请在模型设置中补充后重试');
     }
 
@@ -1377,13 +1557,15 @@ export class V4AppService {
         this.activeAbortController.abort();
       }
       const configRev = this.aiConfigRevision;
+      const effectiveConcurrency = isCli ? Math.min(cfg.concurrency, 4) : cfg.concurrency;
       const client = this.clientFactory({
         protocol: cfg.protocol,
         baseUrl: cfg.baseUrl,
-        apiKey: effectiveKey,
+        apiKey: effectiveKey ?? '',
         model: cfg.model,
-        concurrency: cfg.concurrency,
-        recipient: cfg.recipientLabel
+        concurrency: effectiveConcurrency,
+        recipient: cfg.recipientLabel,
+        cliExecutablePath: cfg.cliExecutablePath ?? null
       });
 
       const controller = new AbortController();
@@ -1395,8 +1577,8 @@ export class V4AppService {
         extractClient: client,
         ...(cfg.assessModel ? { assessModelOverride: cfg.assessModel } : {}),
         ...(cfg.reviewModel ? { reviewModelOverride: cfg.reviewModel } : {}),
-        concurrency: cfg.concurrency,
-        maxPagesPerBatch: isLocalPrivateUrl(cfg.baseUrl) ? 4 : 6,
+        concurrency: effectiveConcurrency,
+        maxPagesPerBatch: resolveMaxPagesPerBatch(cfg.protocol, cfg.baseUrl),
         assessmentDebounceMs: input.triggerAssessmentForMemberId ? 0 : 800,
         onEvent: (ev: SchedulerEvent) => this.forwardSchedulerEvent(ev)
       });
@@ -1464,6 +1646,7 @@ export class V4AppService {
   }
 
   shutdown(): void {
+    this.isShutDown = true;
     this.activeAbortController?.abort();
     this.activeAbortController = null;
     this.store.close();

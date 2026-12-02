@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { hasUrlEmbeddedCredential } from '@contracts';
+import { findHttpProviderPreset, hasUrlEmbeddedCredential } from '@contracts';
 import { z } from 'zod';
 import { parseStructuredJson } from '../contracts.js';
 import {
@@ -98,13 +98,245 @@ export function assertSafeApiBaseUrl(rawUrl: string): URL {
   });
 }
 
+const DEFAULT_CAPABILITY_MAX_OUTPUT_TOKENS = 32_768;
+const DEGRADED_MAX_OUTPUT_TOKENS = 8_192;
+const VISION_UNSUPPORTED_SAFE_MESSAGE =
+  '当前所选模型不支持图片输入，请在模型设置中切换为多模态视觉模型（如 gemini-3.8-flash、gpt-5-mini、qwen3.5-plus、deepseek-flash 等）';
+
+/** 多厂商接口协议与模型能力画像 */
+export interface ProviderCapabilities {
+  /** 命中的内置 HTTP 厂商预设 ID（未命中时为 null） */
+  providerId: string | null;
+  /** 模型输出 token 上限（综合内置预设与模型前缀规则） */
+  maxOutputTokens: number;
+  /** openai_compatible 协议下是否使用 max_completion_tokens */
+  useMaxCompletionTokens: boolean;
+  /** 是否支持发送 temperature 参数 */
+  supportsTemperature: boolean;
+  /** 可选 temperature 合法区间（如 MiniMax / 智谱要求 [0.05, 0.95]） */
+  temperatureRange: { min: number; max: number } | null;
+  /** 纯文本请求是否支持 response_format: { type: 'json_object' } */
+  supportsJsonObject: boolean;
+  /** 带图片请求是否支持同时开启 response_format: { type: 'json_object' } */
+  supportsVisionJsonObject: boolean;
+  /** 流式请求是否支持 stream_options: { include_usage: true } */
+  supportsStreamOptions: boolean;
+  /** 多模态图片项是否支持附加 detail: 'high' */
+  supportsImageDetail: boolean;
+  /** 厂商要求的附加请求头（如 OpenRouter 的 x-title） */
+  extraHeaders: Readonly<Record<string, string>>;
+}
+
+/** 400/422 参数兼容降级标志 */
+export interface PayloadDegradationOptions {
+  omitResponseFormat?: boolean;
+  omitStreamOptions?: boolean;
+  omitTemperature?: boolean;
+  omitImageDetail?: boolean;
+  maxOutputTokensCap?: number;
+}
+
 function normalizeGeminiModelName(rawModel: string): string {
   return rawModel.trim().replace(/^models\//i, '');
 }
 
+function normalizeShortModelName(rawModel: string): string {
+  const lower = rawModel.trim().toLowerCase();
+  return lower.includes('/') ? lower.slice(lower.lastIndexOf('/') + 1) : lower;
+}
+
+function hostMatchesDomain(host: string, domain: string): boolean {
+  return host === domain || host.endsWith(`.${domain}`);
+}
+
 function isOpenAiReasoningModel(model: string): boolean {
-  const lower = model.trim().toLowerCase();
-  return /^(?:o1|o3|o4|gpt-5)(?:[-_./]|$)/.test(lower);
+  const shortLower = normalizeShortModelName(model);
+  return /^(?:o1|o3|o4)(?:[-_./]|$)|^gpt-5/.test(shortLower);
+}
+
+/** 按模型前缀推导输出 token 上限（兜底自定义代理或未收录变体） */
+function resolveModelMaxOutputTokensByPrefix(shortLower: string): number | undefined {
+  if (/^deepseek-chat(?:$|[-_.])/.test(shortLower)) return 8_192;
+  if (/^deepseek-(?:flash|reasoner)(?:$|[-_.])/.test(shortLower)) return 32_768;
+
+  if (shortLower.startsWith('qwen3.5')) return 32_768;
+  if (/^qwen(?:-vl-(?:max|plus)(?:$|[-_.])|3-vl(?:$|[-_:])|2\.5-?vl(?:$|[-_:]))/.test(shortLower)) {
+    return 8_192;
+  }
+
+  if (shortLower.startsWith('glm-4v')) return 8_192;
+  if (/^glm-4\.[56]v(?:$|[-_.])/.test(shortLower)) return 16_384;
+
+  if (shortLower.startsWith('moonshot-v1-')) return 8_192;
+  if (shortLower.startsWith('kimi-k2.5')) return 32_768;
+
+  if (shortLower.startsWith('doubao-1-5-vision-')) return 8_192;
+  if (shortLower.startsWith('doubao-seed-1-6-')) return 16_384;
+
+  if (
+    shortLower.startsWith('hunyuan-vision')
+    || shortLower.startsWith('hunyuan-turbos-vision')
+    || shortLower.startsWith('ernie-')
+  ) {
+    return 8_192;
+  }
+
+  if (shortLower.startsWith('gpt-4o') || shortLower.startsWith('gpt-4.1')) return 16_384;
+  if (shortLower.startsWith('gpt-5')) return 32_768;
+
+  if (shortLower.startsWith('claude-3-')) return 8_192;
+  if (/^claude-[a-z0-9]+-(?:4|5)(?:$|[-.])/.test(shortLower) || /^claude-(?:4|5)(?:$|[-.])/.test(shortLower)) {
+    return 32_768;
+  }
+
+  if (shortLower.startsWith('gemini-') || shortLower.startsWith('minimax-m3')) return 32_768;
+
+  return undefined;
+}
+
+/** 按模型能力上限钳位输出 token，防止传入过高上限触发厂商 400 拒收 */
+export function clampMaxOutputTokens(
+  requested: number,
+  limitOrCapabilities: number | Pick<ProviderCapabilities, 'maxOutputTokens'>
+): number {
+  const limit = typeof limitOrCapabilities === 'number'
+    ? limitOrCapabilities
+    : limitOrCapabilities.maxOutputTokens;
+  const safeRequested = Number.isFinite(requested) && requested > 0
+    ? Math.floor(requested)
+    : DEFAULT_MAX_OUTPUT_TOKENS;
+  const safeLimit = Number.isFinite(limit) && limit > 0
+    ? Math.floor(limit)
+    : DEFAULT_CAPABILITY_MAX_OUTPUT_TOKENS;
+  return Math.max(1, Math.min(safeRequested, safeLimit));
+}
+
+/** 综合协议、端点域名、内置厂商预设与模型名解析多厂商兼容能力 */
+export function resolveProviderCapabilities(
+  protocol: DirectApiProtocol,
+  baseUrl: string,
+  model: string
+): ProviderCapabilities {
+  assertValidProtocol(protocol);
+  const trimmedUrl = baseUrl.trim();
+  let host = '';
+  if (trimmedUrl) {
+    try {
+      host = new URL(trimmedUrl).hostname.toLowerCase();
+    } catch {
+      host = '';
+    }
+  }
+
+  const preset = trimmedUrl ? findHttpProviderPreset(protocol, trimmedUrl) : null;
+  const rawLower = model.trim().toLowerCase();
+  const shortLower = normalizeShortModelName(model);
+
+  const isZhipu = preset?.id === 'zhipu' || hostMatchesDomain(host, 'bigmodel.cn') || hostMatchesDomain(host, 'z.ai');
+  const isMiniMax =
+    preset?.id === 'minimax'
+    || hostMatchesDomain(host, 'minimax.io')
+    || hostMatchesDomain(host, 'minimaxi.com')
+    || hostMatchesDomain(host, 'minixxi.com')
+    || hostMatchesDomain(host, 'minimax.chat');
+  const isQianfan =
+    preset?.id === 'qianfan'
+    || hostMatchesDomain(host, 'baidubce.com')
+    || hostMatchesDomain(host, 'baiduqianfan.ai');
+  const isHunyuan = preset?.id === 'hunyuan' || hostMatchesDomain(host, 'hunyuan.cloud.tencent.com');
+  const isOpenRouter = preset?.id === 'openrouter' || hostMatchesDomain(host, 'openrouter.ai');
+  const isOpenAi = preset?.id === 'openai' || hostMatchesDomain(host, 'openai.com');
+  const isDeepSeek = preset?.id === 'deepseek' || hostMatchesDomain(host, 'deepseek.com');
+  const isSiliconFlow =
+    preset?.id === 'siliconflow'
+    || hostMatchesDomain(host, 'siliconflow.cn')
+    || hostMatchesDomain(host, 'siliconflow.com');
+  const isDashScope =
+    preset?.id === 'qwen'
+    || (hostMatchesDomain(host, 'aliyuncs.com') && host.includes('dashscope'));
+  const isVolcengine =
+    preset?.id === 'doubao'
+    || hostMatchesDomain(host, 'volces.com')
+    || hostMatchesDomain(host, 'bytepluses.com');
+
+  // 先查 @contracts 厂商模型预设，再按模型前缀钳位
+  let presetLimit: number | undefined;
+  if (preset) {
+    const matchedPresetModel = preset.models.find((m) => {
+      const presetModelLower = m.id.toLowerCase();
+      const presetModelShort = normalizeShortModelName(m.id);
+      return presetModelLower === rawLower || presetModelShort === shortLower;
+    });
+    if (typeof matchedPresetModel?.maxOutputTokens === 'number' && matchedPresetModel.maxOutputTokens > 0) {
+      presetLimit = matchedPresetModel.maxOutputTokens;
+    }
+  }
+  const prefixLimit = resolveModelMaxOutputTokensByPrefix(shortLower);
+  const maxOutputTokens =
+    presetLimit !== undefined && prefixLimit !== undefined
+      ? Math.min(presetLimit, prefixLimit)
+      : (presetLimit ?? prefixLimit ?? DEFAULT_CAPABILITY_MAX_OUTPUT_TOKENS);
+
+  const openAiReasoning = isOpenAiReasoningModel(shortLower);
+  const isDeepSeekReasoner = /^deepseek-reasoner(?:$|[-_.])/.test(shortLower);
+  const isKimiK2 = shortLower.startsWith('kimi-k2');
+
+  const supportsTemperature = !(openAiReasoning || isDeepSeekReasoner || isKimiK2);
+  const temperatureRange = isMiniMax || isZhipu ? { min: 0.05, max: 0.95 } : null;
+
+  const isKnownNoVisionJsonObject =
+    isDeepSeekReasoner
+    || shortLower.startsWith('glm-4v')
+    || /^glm-4\.[56]v(?:$|[-_.])/.test(shortLower)
+    || /^qwen(?:-vl-|2\.5-?vl|3-vl)/.test(shortLower)
+    || shortLower.startsWith('hunyuan-vision')
+    || shortLower.startsWith('hunyuan-turbos-vision')
+    || shortLower.startsWith('ernie-')
+    || /^moonshot-v1-.*vision/.test(shortLower);
+
+  const supportsJsonObject = protocol !== 'anthropic' && !isDeepSeekReasoner;
+  const supportsVisionJsonObject = supportsJsonObject && !isKnownNoVisionJsonObject;
+
+  const supportsStreamOptions =
+    protocol === 'openai_compatible'
+    && !(isZhipu || isQianfan || isMiniMax || isHunyuan);
+
+  const supportsImageDetail =
+    protocol === 'openai_responses'
+      ? !(isZhipu || isMiniMax || isQianfan || isHunyuan)
+      : protocol === 'openai_compatible'
+        ? (isOpenAi || isDeepSeek || isOpenRouter || isSiliconFlow || isDashScope || isVolcengine)
+        : false;
+
+  const extraHeaders: Record<string, string> = isOpenRouter
+    ? { 'x-title': 'Family Health Desktop' }
+    : {};
+
+  return {
+    providerId: preset?.id ?? null,
+    maxOutputTokens,
+    useMaxCompletionTokens: protocol === 'openai_compatible' && openAiReasoning,
+    supportsTemperature,
+    temperatureRange,
+    supportsJsonObject,
+    supportsVisionJsonObject,
+    supportsStreamOptions,
+    supportsImageDetail,
+    extraHeaders
+  };
+}
+
+/** 检测上游报错是否属于纯文本模型误传图片/不支持多模态输入 */
+function isVisionUnsupportedMessage(lowerText: string): boolean {
+  return (
+    /unknown variant [`'"]?image_url[`'"]?/.test(lowerText)
+    || lowerText.includes('does not support image')
+    || lowerText.includes('not a vision')
+    || lowerText.includes('multimodal')
+    || lowerText.includes('image_url is not supported')
+    || lowerText.includes('vision is not supported')
+    || lowerText.includes('does not support multimodal')
+  );
 }
 
 /** 构造各协议实际请求 URL（基于 URL.pathname 拼接并清除哈希锚点，绝不含密钥于日志字符串中） */
@@ -221,6 +453,15 @@ function classifyProviderErrorPayload(
     });
   }
 
+  if (isVisionUnsupportedMessage(`${errType} ${errCode} ${msg}`)) {
+    return new ModelError({
+      code: 'fatal',
+      retryable: false,
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      safeMessage: `${VISION_UNSUPPORTED_SAFE_MESSAGE}${reqSuffix}`
+    });
+  }
+
   if (
     httpStatus === 413
     || errCode === 'context_length_exceeded'
@@ -312,6 +553,14 @@ export function classifyHttpFailure(status: number, bodyText: string, headers: H
       safeMessage: `模型请求触发限流（HTTP ${status}），将自动退避重试${reqSuffix}`
     });
   }
+  if (isVisionUnsupportedMessage(lower)) {
+    return new ModelError({
+      code: 'fatal',
+      retryable: false,
+      httpStatus: status,
+      safeMessage: `${VISION_UNSUPPORTED_SAFE_MESSAGE}${reqSuffix}`
+    });
+  }
   if (
     status === 413
     || lower.includes('context_length')
@@ -370,9 +619,17 @@ async function encodeImagesBase64(images: readonly ModelImageInput[] | undefined
   return encoded;
 }
 
+function ensureJsonKeywordInSystemPrompt(systemPrompt: string, userPrompt: string): string {
+  if (/json/i.test(systemPrompt) || /json/i.test(userPrompt)) {
+    return systemPrompt;
+  }
+  return `${systemPrompt}\n\n请只输出合法 JSON 对象。`;
+}
+
 /** 构造各协议的请求 Headers 与 JSON Body */
 export function buildProtocolPayload(params: {
   protocol: DirectApiProtocol;
+  baseUrl?: string;
   apiKey: string;
   model: string;
   systemPrompt: string;
@@ -380,32 +637,77 @@ export function buildProtocolPayload(params: {
   encodedImages: ReadonlyArray<{ mimeType: string; base64: string }>;
   maxOutputTokens: number;
   temperature: number;
+  capabilities?: ProviderCapabilities;
+  degradation?: PayloadDegradationOptions;
 }): { headers: Record<string, string>; body: Record<string, unknown> } {
-  const { protocol, apiKey, model, systemPrompt, userPrompt, encodedImages, maxOutputTokens, temperature } = params;
+  const {
+    protocol,
+    baseUrl = '',
+    apiKey,
+    model,
+    systemPrompt,
+    userPrompt,
+    encodedImages,
+    maxOutputTokens,
+    temperature,
+    degradation
+  } = params;
   assertValidProtocol(protocol);
 
+  const capabilities = params.capabilities ?? resolveProviderCapabilities(protocol, baseUrl, model);
+  let effectiveMaxOutputTokens = clampMaxOutputTokens(maxOutputTokens, capabilities);
+  if (degradation?.maxOutputTokensCap !== undefined) {
+    effectiveMaxOutputTokens = clampMaxOutputTokens(effectiveMaxOutputTokens, degradation.maxOutputTokensCap);
+  }
+
+  const includeTemperature = capabilities.supportsTemperature && !degradation?.omitTemperature;
+  const clampedTemperature = capabilities.temperatureRange
+    ? Math.min(capabilities.temperatureRange.max, Math.max(capabilities.temperatureRange.min, temperature))
+    : temperature;
+
   if (protocol === 'openai_compatible') {
-    const userContent: Array<Record<string, unknown>> = [{ type: 'text', text: userPrompt }];
-    for (const img of encodedImages) {
-      userContent.push({
-        type: 'image_url',
-        image_url: { url: `data:${img.mimeType};base64,${img.base64}`, detail: 'high' }
-      });
+    const hasImages = encodedImages.length > 0;
+    const includeImageDetail = capabilities.supportsImageDetail && !degradation?.omitImageDetail;
+    const includeStreamOptions = capabilities.supportsStreamOptions && !degradation?.omitStreamOptions;
+    const includeResponseFormat =
+      (hasImages ? capabilities.supportsVisionJsonObject : capabilities.supportsJsonObject)
+      && !degradation?.omitResponseFormat;
+    const effectiveSystemPrompt = includeResponseFormat
+      ? ensureJsonKeywordInSystemPrompt(systemPrompt, userPrompt)
+      : systemPrompt;
+
+    let userContent: string | Array<Record<string, unknown>>;
+    if (!hasImages) {
+      userContent = userPrompt;
+    } else {
+      const contentParts: Array<Record<string, unknown>> = [{ type: 'text', text: userPrompt }];
+      for (const img of encodedImages) {
+        const dataUrl = `data:${img.mimeType};base64,${img.base64}`;
+        contentParts.push({
+          type: 'image_url',
+          image_url: includeImageDetail ? { url: dataUrl, detail: 'high' } : { url: dataUrl }
+        });
+      }
+      userContent = contentParts;
     }
-    const reasoning = isOpenAiReasoningModel(model);
+
     return {
       headers: {
         'content-type': 'application/json',
-        authorization: `Bearer ${apiKey}`
+        authorization: `Bearer ${apiKey}`,
+        ...capabilities.extraHeaders
       },
       body: {
         model,
         stream: true,
-        stream_options: { include_usage: true },
-        ...(reasoning ? { max_completion_tokens: maxOutputTokens } : { max_tokens: maxOutputTokens, temperature }),
-        response_format: { type: 'json_object' },
+        ...(includeStreamOptions ? { stream_options: { include_usage: true } } : {}),
+        ...(capabilities.useMaxCompletionTokens
+          ? { max_completion_tokens: effectiveMaxOutputTokens }
+          : { max_tokens: effectiveMaxOutputTokens }),
+        ...(includeTemperature ? { temperature: clampedTemperature } : {}),
+        ...(includeResponseFormat ? { response_format: { type: 'json_object' } } : {}),
         messages: [
-          { role: 'system', content: systemPrompt },
+          { role: 'system', content: effectiveSystemPrompt },
           { role: 'user', content: userContent }
         ]
       }
@@ -413,26 +715,35 @@ export function buildProtocolPayload(params: {
   }
 
   if (protocol === 'openai_responses') {
+    const hasImages = encodedImages.length > 0;
+    const includeImageDetail = capabilities.supportsImageDetail && !degradation?.omitImageDetail;
+    const includeResponseFormat =
+      (hasImages ? capabilities.supportsVisionJsonObject : capabilities.supportsJsonObject)
+      && !degradation?.omitResponseFormat;
+    const effectiveSystemPrompt = includeResponseFormat
+      ? ensureJsonKeywordInSystemPrompt(systemPrompt, userPrompt)
+      : systemPrompt;
     const content: Array<Record<string, unknown>> = [{ type: 'input_text', text: userPrompt }];
     for (const img of encodedImages) {
       content.push({
         type: 'input_image',
         image_url: `data:${img.mimeType};base64,${img.base64}`,
-        detail: 'high'
+        ...(includeImageDetail ? { detail: 'high' } : {})
       });
     }
     return {
       headers: {
         'content-type': 'application/json',
-        authorization: `Bearer ${apiKey}`
+        authorization: `Bearer ${apiKey}`,
+        ...capabilities.extraHeaders
       },
       body: {
         model,
         stream: true,
         store: false,
-        instructions: systemPrompt,
-        max_output_tokens: maxOutputTokens,
-        text: { format: { type: 'json_object' } },
+        instructions: effectiveSystemPrompt,
+        max_output_tokens: effectiveMaxOutputTokens,
+        ...(includeResponseFormat ? { text: { format: { type: 'json_object' } } } : {}),
         input: [{ role: 'user', content }]
       }
     };
@@ -446,15 +757,16 @@ export function buildProtocolPayload(params: {
     return {
       headers: {
         'content-type': 'application/json',
-        'x-goog-api-key': apiKey
+        'x-goog-api-key': apiKey,
+        ...capabilities.extraHeaders
       },
       body: {
         systemInstruction: { parts: [{ text: systemPrompt }] },
         contents: [{ role: 'user', parts }],
         generationConfig: {
-          temperature,
-          maxOutputTokens,
-          responseMimeType: 'application/json'
+          ...(includeTemperature ? { temperature: clampedTemperature } : {}),
+          maxOutputTokens: effectiveMaxOutputTokens,
+          ...(!degradation?.omitResponseFormat ? { responseMimeType: 'application/json' } : {})
         }
       }
     };
@@ -473,17 +785,120 @@ export function buildProtocolPayload(params: {
     headers: {
       'content-type': 'application/json',
       'x-api-key': apiKey,
-      'anthropic-version': '2023-06-01'
+      'anthropic-version': '2023-06-01',
+      ...capabilities.extraHeaders
     },
     body: {
       model,
       stream: true,
-      max_tokens: maxOutputTokens,
-      temperature,
+      max_tokens: effectiveMaxOutputTokens,
+      ...(includeTemperature ? { temperature: clampedTemperature } : {}),
       system: `${systemPrompt}\n\n请只输出合法 JSON 对象，不要包含额外说明。`,
       messages: [{ role: 'user', content }]
     }
   };
+}
+
+/** 检测 HTTP 400/422 响应体是否因可选参数不兼容导致，并返回降级后的参数标志 */
+function computeParameterDegradation(params: {
+  bodyText: string;
+  protocol: DirectApiProtocol;
+  capabilities: ProviderCapabilities;
+  currentDegradation: PayloadDegradationOptions;
+  hasImages: boolean;
+  requestedMaxOutputTokens: number;
+}): PayloadDegradationOptions | null {
+  const { bodyText, protocol, capabilities, currentDegradation, hasImages, requestedMaxOutputTokens } = params;
+  const lower = bodyText.toLowerCase();
+
+  // 视觉模型不匹配或鉴权失败直接终止，不做参数降级重试
+  if (isVisionUnsupportedMessage(lower)) {
+    return null;
+  }
+
+  let detailSearchTarget = lower;
+  try {
+    const parsed = JSON.parse(bodyText) as Record<string, unknown>;
+    if (parsed && typeof parsed === 'object') {
+      if (parsed.error && typeof parsed.error === 'object') {
+        const errObj = parsed.error as Record<string, unknown>;
+        const errType = typeof errObj.type === 'string' ? errObj.type.toLowerCase() : '';
+        const errCode = typeof errObj.code === 'string' ? errObj.code.toLowerCase() : '';
+        if (errType === 'authentication_error' || errType === 'permission_error' || errCode === 'invalid_api_key') {
+          return null;
+        }
+        detailSearchTarget = JSON.stringify(errObj).toLowerCase();
+      } else if ('detail' in parsed) {
+        // 避免把 FastAPI/Pydantic 顶层 "detail" 键名误判为 image_url.detail 参数报错
+        detailSearchTarget = JSON.stringify(parsed.detail).toLowerCase();
+      }
+    }
+  } catch {
+    // 非 JSON 响应体直接按原始小写文本匹配
+  }
+
+  const sentResponseFormat =
+    protocol === 'anthropic'
+      ? false
+      : protocol === 'gemini'
+        ? !currentDegradation.omitResponseFormat
+        : (hasImages ? capabilities.supportsVisionJsonObject : capabilities.supportsJsonObject)
+          && !currentDegradation.omitResponseFormat;
+  const sentStreamOptions =
+    protocol === 'openai_compatible'
+    && capabilities.supportsStreamOptions
+    && !currentDegradation.omitStreamOptions;
+  const sentTemperature =
+    protocol !== 'openai_responses'
+    && capabilities.supportsTemperature
+    && !currentDegradation.omitTemperature;
+  const sentImageDetail =
+    (protocol === 'openai_compatible' || protocol === 'openai_responses')
+    && hasImages
+    && capabilities.supportsImageDetail
+    && !currentDegradation.omitImageDetail;
+
+  let sentMaxOutputTokens = clampMaxOutputTokens(requestedMaxOutputTokens, capabilities);
+  if (currentDegradation.maxOutputTokensCap !== undefined) {
+    sentMaxOutputTokens = clampMaxOutputTokens(sentMaxOutputTokens, currentDegradation.maxOutputTokensCap);
+  }
+
+  const mentionsResponseFormat =
+    lower.includes('response_format') || lower.includes('json_object') || lower.includes('responsemimetype');
+  const mentionsStreamOptions = lower.includes('stream_options') || lower.includes('include_usage');
+  const mentionsTemperature = /\btemperature\b/.test(lower);
+  const mentionsDetail = /\bdetail\b|image_url\.detail/.test(detailSearchTarget);
+  const mentionsMaxTokens =
+    lower.includes('max_tokens') || lower.includes('max_output_tokens') || lower.includes('max_completion_tokens');
+
+  const next: PayloadDegradationOptions = { ...currentDegradation };
+  let changed = false;
+
+  if (mentionsResponseFormat && sentResponseFormat) {
+    next.omitResponseFormat = true;
+    changed = true;
+  }
+  if (mentionsStreamOptions && sentStreamOptions) {
+    next.omitStreamOptions = true;
+    changed = true;
+  }
+  if (mentionsTemperature && sentTemperature) {
+    next.omitTemperature = true;
+    changed = true;
+  }
+  if (mentionsDetail && sentImageDetail) {
+    next.omitImageDetail = true;
+    changed = true;
+  }
+  if (mentionsMaxTokens) {
+    const loweredCap = Math.min(DEGRADED_MAX_OUTPUT_TOKENS, requestedMaxOutputTokens);
+    if (loweredCap < sentMaxOutputTokens) {
+      next.maxOutputTokensCap = loweredCap;
+      changed = true;
+    }
+  }
+
+  return changed ? next : null;
 }
 
 interface ParsedProtocolResult {
@@ -821,9 +1236,15 @@ export class DirectHttpModelClient implements ModelClient {
     const modelId = req.modelOverride?.trim() || this.config.model;
     req.beforeSend?.();
     const encodedImages = await encodeImagesBase64(req.images);
+    const capabilities = resolveProviderCapabilities(this.config.protocol, this.config.baseUrl, modelId);
+    const requestedMaxOutputTokens = req.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
     let httpCallsMade = 0;
+    let hasDegradedParams = false;
+    let activeDegradation: PayloadDegradationOptions = {};
 
-    const runOnce = async (userPrompt: string): Promise<ParsedProtocolResult> => {
+    const executeAttempt = async (
+      userPrompt: string
+    ): Promise<{ kind: 'ok'; value: ParsedProtocolResult } | { kind: 'retry_degraded' }> => {
       const controller = new AbortController();
       let timeoutKind: 'ttfb' | 'idle' | 'total' | null = null;
 
@@ -852,13 +1273,16 @@ export class DirectHttpModelClient implements ModelClient {
         const endpoint = buildProtocolEndpoint(this.config, modelId);
         const { headers, body } = buildProtocolPayload({
           protocol: this.config.protocol,
+          baseUrl: this.config.baseUrl,
           apiKey: this.config.apiKey,
           model: modelId,
           systemPrompt: req.systemPrompt,
           userPrompt,
           encodedImages,
-          maxOutputTokens: req.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
-          temperature: req.temperature ?? 0.1
+          maxOutputTokens: requestedMaxOutputTokens,
+          temperature: req.temperature ?? 0.1,
+          capabilities,
+          degradation: activeDegradation
         });
         // 在最终发送前门禁之前完成 JSON 序列化，确保租约校验与 fetch 之间零 JS 序列化窗口
         const serializedBody = JSON.stringify(body);
@@ -881,6 +1305,23 @@ export class DirectHttpModelClient implements ModelClient {
 
         if (!response.ok) {
           const errText = await response.text().catch(() => '');
+          // HTTP 400/422 且响应体提及不兼容可选参数时，记录降级标志并自动重试 1 次
+          if (!hasDegradedParams && (response.status === 400 || response.status === 422)) {
+            const nextDegradation = computeParameterDegradation({
+              bodyText: errText,
+              protocol: this.config.protocol,
+              capabilities,
+              currentDegradation: activeDegradation,
+              hasImages: encodedImages.length > 0,
+              requestedMaxOutputTokens
+            });
+            if (nextDegradation) {
+              hasDegradedParams = true;
+              activeDegradation = nextDegradation;
+              return { kind: 'retry_degraded' };
+            }
+          }
+
           const classified = classifyHttpFailure(response.status, errText, response.headers);
           throw new ModelError({
             code: classified.code,
@@ -895,10 +1336,10 @@ export class DirectHttpModelClient implements ModelClient {
         const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
         if (!response.body || contentType.includes('application/json')) {
           const jsonText = await response.text();
-          return extractNonStreamingResponse(this.config.protocol, jsonText, response.headers);
+          return { kind: 'ok', value: extractNonStreamingResponse(this.config.protocol, jsonText, response.headers) };
         }
 
-        return await consumeSseStream({
+        const streamed = await consumeSseStream({
           protocol: this.config.protocol,
           body: response.body,
           idleMs,
@@ -910,6 +1351,7 @@ export class DirectHttpModelClient implements ModelClient {
             req.onProgress?.({ receivedBytes, elapsedMs: Date.now() - startAt });
           }
         });
+        return { kind: 'ok', value: streamed };
       } catch (error) {
         if (error instanceof ModelError) {
           if (error.httpCallsMade === httpCallsMade) throw error;
@@ -947,6 +1389,15 @@ export class DirectHttpModelClient implements ModelClient {
         clearTimeout(ttfbTimer);
         clearTimeout(totalTimer);
         req.signal?.removeEventListener('abort', onExternalAbort);
+      }
+    };
+
+    const runOnce = async (userPrompt: string): Promise<ParsedProtocolResult> => {
+      while (true) {
+        const attempt = await executeAttempt(userPrompt);
+        if (attempt.kind === 'ok') {
+          return attempt.value;
+        }
       }
     };
 
@@ -1014,12 +1465,13 @@ export class DirectHttpModelClient implements ModelClient {
     const startAt = Date.now();
     const PingSchema = z.object({ ok: z.boolean() });
     try {
+      const capabilities = resolveProviderCapabilities(this.config.protocol, this.config.baseUrl, this.config.model);
       const res = await this.generateStructured({
         purpose: 'review',
         systemPrompt: '你是一个连通性测试助手，请只返回 {"ok": true}。',
         userPrompt: '返回 {"ok": true}',
         schema: PingSchema,
-        maxOutputTokens: 1_024,
+        maxOutputTokens: clampMaxOutputTokens(2_048, capabilities),
         timeouts: { ttfbMs: 25_000, idleMs: 15_000, totalMs: 30_000 },
         ...(signal ? { signal } : {})
       });

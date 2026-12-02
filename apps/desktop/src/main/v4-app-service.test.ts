@@ -934,4 +934,231 @@ describe('V4AppService 主进程薄服务：加密存 Key、知情同意门禁�
       svc.shutdown();
     }
   });
+
+  it('默认推荐配置为 Gemini 3.8 Flash，支持 cli_agent 免 Key 保存、CLI 探测缓存、切换重签知情同意与拒绝非法 cli:// 地址', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'v4-app-svc-cli-'));
+    tempDirs.push(dir);
+    const workspaceDir = join(dir, 'workspace');
+    const secretsDir = join(dir, 'secrets');
+
+    const factoryCalls: Array<{
+      protocol: string;
+      baseUrl: string;
+      apiKey: string;
+      model: string;
+      concurrency: number;
+      recipient: string;
+      cliExecutablePath?: string | null;
+    }> = [];
+
+    let detectCalls = 0;
+    const svc = new V4AppService({
+      workspaceDir,
+      secretsDir,
+      safeStorage: null,
+      cliDetector: () => {
+        detectCalls += 1;
+        return [
+          {
+            id: 'codex',
+            label: 'Codex CLI',
+            installed: true,
+            executablePath: '/usr/local/bin/codex',
+            version: '0.160.1',
+            diagnostic: null
+          },
+          {
+            id: 'claude',
+            label: 'Claude Code CLI',
+            installed: false,
+            executablePath: null,
+            version: null,
+            diagnostic: null
+          }
+        ];
+      },
+      clientFactory: (cfg) => {
+        factoryCalls.push(cfg);
+        return {
+          channelKey: `${cfg.protocol}:${cfg.baseUrl}`,
+          recipient: cfg.recipient,
+          defaultConcurrency: cfg.concurrency,
+          async checkConnection() {
+            return {
+              ok: true,
+              latencyMs: 18,
+              recipient: cfg.recipient,
+              modelId: cfg.model || 'default',
+              message: 'CLI 连通正常'
+            };
+          },
+          async generateStructured<T>(req: StructuredRequest<T>) {
+            return { data: req.schema.parse({}), modelId: cfg.model || 'default', latencyMs: 5, httpCallsMade: 1 };
+          }
+        };
+      }
+    });
+
+    try {
+      // 1. 首次启动默认推荐配置为 gemini / gemini-3.8-flash，且同步携带 detectedClis 与 cliExecutablePath: null
+      const boot = svc.bootstrap('darwin', '0.1.0');
+      expect(boot.ok).toBe(true);
+      if (!boot.ok) return;
+      expect(boot.data.aiSettings).toMatchObject({
+        configured: false,
+        protocol: 'gemini',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        model: 'gemini-3.8-flash',
+        concurrency: 4,
+        recipientLabel: '未配置模型服务',
+        cliExecutablePath: null,
+        hasStoredApiKey: false
+      });
+      expect(boot.data.aiSettings.detectedClis).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: 'codex', installed: true, version: '0.160.1' })
+        ])
+      );
+      expect(detectCalls).toBe(1);
+
+      // 2. 先保存一个 HTTP API 配置并确认知情同意
+      const httpSave = await svc.saveAndTestAiSettings({
+        protocol: 'gemini',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        model: 'gemini-3.8-flash',
+        concurrency: 4,
+        apiKey: 'http-gemini-key',
+        runConnectionTest: true
+      });
+      expect(httpSave.ok).toBe(true);
+      const httpConsent = svc.processAll({
+        consentAcceptedRecipient: 'Google Gemini API',
+        consentAcceptedEndpointKey: 'v4:gemini:https://generativelanguage.googleapis.com/v1beta'
+      });
+      expect(httpConsent.ok).toBe(true);
+
+      // 3. 切换到 cli_agent（cli://codex、留空模型、带自定义可执行路径、并发 6 自动钳位到 4、免填 API Key）
+      const cliSave = await svc.saveAndTestAiSettings({
+        protocol: 'cli_agent',
+        baseUrl: 'cli://codex',
+        model: '',
+        concurrency: 6,
+        cliExecutablePath: '/usr/local/bin/codex',
+        runConnectionTest: true
+      });
+      expect(cliSave.ok).toBe(true);
+      if (!cliSave.ok) return;
+      expect(cliSave.data).toMatchObject({
+        configured: true,
+        protocol: 'cli_agent',
+        baseUrl: 'cli://codex',
+        model: '',
+        concurrency: 4,
+        recipientLabel: 'OpenAI Codex CLI (本机订阅)',
+        cliExecutablePath: '/usr/local/bin/codex',
+        hasStoredApiKey: false,
+        consentedRecipient: null,
+        lastTestOk: true
+      });
+      const lastCliFactoryCall = factoryCalls.at(-1);
+      expect(lastCliFactoryCall).toMatchObject({
+        protocol: 'cli_agent',
+        baseUrl: 'cli://codex',
+        apiKey: '',
+        model: '',
+        concurrency: 4,
+        cliExecutablePath: '/usr/local/bin/codex'
+      });
+      expect(svc.vaultSecrets.getApiKey('v4:cli_agent:cli://codex')).toBeNull();
+
+      // 4. 从 HTTP 切到 cli_agent 后必须强制重签知情同意，且不误报 API_KEY_REQUIRED
+      const needCliConsent = svc.processAll({});
+      expect(needCliConsent.ok).toBe(false);
+      if (!needCliConsent.ok) {
+        expect(needCliConsent.error.code).toBe('CONSENT_REQUIRED');
+        expect(needCliConsent.error.endpointUrl).toBe('cli://codex');
+        expect(needCliConsent.error.endpointKey).toBe('v4:cli_agent:cli://codex');
+        expect(needCliConsent.error.recipientLabel).toBe('OpenAI Codex CLI (本机订阅)');
+      }
+
+      const cliStarted = svc.processAll({
+        consentAcceptedRecipient: 'OpenAI Codex CLI (本机订阅)',
+        consentAcceptedEndpointKey: 'v4:cli_agent:cli://codex'
+      });
+      expect(cliStarted.ok).toBe(true);
+      await svc.waitForIdle();
+
+      // 5. 不同 CLI 之间切换（codex -> claude）必须再次触发知情同意重签，且伪造旧 CLI endpointKey 无法绕过
+      const switchClaude = await svc.saveAndTestAiSettings({
+        protocol: 'cli_agent',
+        baseUrl: 'cli://claude',
+        model: 'sonnet',
+        concurrency: 2,
+        runConnectionTest: false
+      });
+      expect(switchClaude.ok).toBe(true);
+
+      const spoofedClaude = svc.processAll({
+        consentAcceptedRecipient: 'Claude Code CLI (本机订阅)',
+        consentAcceptedEndpointKey: 'v4:cli_agent:cli://codex'
+      });
+      expect(spoofedClaude.ok).toBe(false);
+      if (!spoofedClaude.ok) {
+        expect(spoofedClaude.error.code).toBe('CONSENT_REQUIRED');
+        expect(spoofedClaude.error.endpointUrl).toBe('cli://claude');
+        expect(spoofedClaude.error.endpointKey).toBe('v4:cli_agent:cli://claude');
+      }
+
+      // 6. 非法 cli://evil 地址在测试或仅保存模式下均被明确拒绝，且不覆盖已有配置
+      const evilSaveTest = await svc.saveAndTestAiSettings({
+        protocol: 'cli_agent',
+        baseUrl: 'cli://evil',
+        model: '',
+        concurrency: 1,
+        runConnectionTest: true
+      });
+      expect(evilSaveTest.ok).toBe(false);
+      if (!evilSaveTest.ok) {
+        expect(evilSaveTest.error.code).toBe('INVALID_CLI_PROVIDER');
+      }
+
+      const evilSaveOnly = await svc.saveAndTestAiSettings({
+        protocol: 'cli_agent',
+        baseUrl: 'cli://evil;rm -rf /',
+        model: '',
+        concurrency: 1,
+        runConnectionTest: false
+      });
+      expect(evilSaveOnly.ok).toBe(false);
+      if (!evilSaveOnly.ok) {
+        expect(evilSaveOnly.error.code).toBe('INVALID_CLI_PROVIDER');
+      }
+      expect(svc.getAiSettings()).toMatchObject({
+        ok: true,
+        data: { protocol: 'cli_agent', baseUrl: 'cli://claude' }
+      });
+
+      // 7. 兼容旧库里不含 cliExecutablePath 字段的历史记录，缺省返回 null
+      svc.store.jobs.setSetting('ai_connection_v4', {
+        configured: true,
+        protocol: 'gemini',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        model: 'gemini-3.8-flash',
+        assessModel: null,
+        reviewModel: null,
+        concurrency: 4,
+        recipientLabel: 'Google Gemini API',
+        lastTestOk: true,
+        lastTestMessage: 'ok',
+        lastTestLatencyMs: 20
+      });
+      const legacyView = svc.getAiSettings();
+      expect(legacyView.ok).toBe(true);
+      if (legacyView.ok) {
+        expect(legacyView.data.cliExecutablePath).toBeNull();
+      }
+    } finally {
+      svc.shutdown();
+    }
+  });
 });

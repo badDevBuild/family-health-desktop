@@ -1,6 +1,7 @@
 export * from './contracts.js';
 export * from './ai/model-client.js';
 export * from './ai/http-sse-driver.js';
+export * from './ai/cli-agent-driver.js';
 export * from './ingestion/media-codecs.js';
 export * from './ingestion/builtin-office-renderer.js';
 export * from './ingestion/prepare-document.js';

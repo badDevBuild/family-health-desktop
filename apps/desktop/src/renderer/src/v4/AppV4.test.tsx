@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { HealthDesktopV4Bridge, V4BootstrapPayload, V4MemberOverview } from '@contracts';
+import type { HealthDesktopV4Bridge, V4BootstrapPayload, V4DetectedCliView, V4MemberOverview } from '@contracts';
 import { AppV4 } from './AppV4.js';
 import { BodyHealthMap, selectBodyAtlasVariant } from './BodyHealthMap.js';
 import { TrendLineChart } from './HealthCharts.js';
@@ -29,6 +29,7 @@ function installMockV4Bridge(options?: {
   includeUnassignedDoc?: boolean;
   includeQueuedAndOldDoc?: boolean;
   saveNotePromise?: () => Promise<void>;
+  detectedClis?: V4DetectedCliView[];
 }) {
   const member2Overview: V4MemberOverview = {
     member: {
@@ -404,7 +405,11 @@ function installMockV4Bridge(options?: {
       assessModel: input.assessModel ?? null,
       reviewModel: input.reviewModel ?? null,
       concurrency: input.concurrency,
-      recipientLabel: input.recipientLabel ?? bootstrapPayload.aiSettings.recipientLabel
+      recipientLabel: input.recipientLabel ?? bootstrapPayload.aiSettings.recipientLabel,
+      cliExecutablePath: input.cliExecutablePath ?? null,
+      hasStoredApiKey: input.protocol === 'cli_agent'
+        ? false
+        : (input.clearStoredKey ? false : Boolean(input.apiKey) || bootstrapPayload.aiSettings.hasStoredApiKey)
     }
   }));
 
@@ -448,7 +453,9 @@ function installMockV4Bridge(options?: {
       consentedRecipient: null,
       lastTestOk: true,
       lastTestMessage: 'ok',
-      lastTestLatencyMs: 90
+      lastTestLatencyMs: 90,
+      cliExecutablePath: null,
+      ...(options?.detectedClis ? { detectedClis: options.detectedClis } : {})
     },
     queueStats: {
       totalCount: options?.twoMembers ? 2 : 1,
@@ -1391,5 +1398,106 @@ describe('AppV4 温暖卡片壳层、临床叙事、原图对照微调与知情�
     );
     expect(screen.getByAltText('儿童少年人体器官分布示意图')).toBeTruthy();
     cleanup();
+  });
+
+  it('模型设置支持双模式切换、国内厂商预设与纯文本提醒、自由模型输入及本机 CLI 免 Key 保存与高级路径参数', async () => {
+    const { saveAndTestAiSettings } = installMockV4Bridge({
+      detectedClis: [
+        {
+          id: 'codex',
+          label: 'Codex CLI',
+          installed: true,
+          executablePath: '/usr/local/bin/codex',
+          version: '0.160.1',
+          diagnostic: null
+        },
+        {
+          id: 'antigravity',
+          label: 'Antigravity CLI',
+          installed: true,
+          executablePath: '/usr/local/bin/agy',
+          version: '1.2.0',
+          diagnostic: null
+        },
+        {
+          id: 'claude',
+          label: 'Claude Code CLI',
+          installed: false,
+          executablePath: null,
+          version: null,
+          diagnostic: null
+        }
+      ]
+    });
+    render(<AppV4 />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /Google Gemini API/ }));
+    expect(await screen.findByRole('dialog', { name: '模型连接设置' })).toBeTruthy();
+
+    // 1. API 模式下点击国内厂商预设（DeepSeek）、点选推荐模型胶囊、输入 deepseek-chat 触发纯文本不可读图提醒、自由输入自定义模型
+    const httpTab = screen.getByRole('tab', { name: /云端 \/ 本地 API/ });
+    const cliTab = screen.getByRole('tab', { name: /本机订阅 CLI/ });
+    expect(httpTab.getAttribute('aria-selected')).toBe('true');
+    expect(cliTab.getAttribute('aria-selected')).toBe('false');
+
+    fireEvent.click(screen.getByRole('button', { name: /DeepSeek（深度求索）/ }));
+    const modelInput = screen.getByLabelText('读图与提取主模型') as HTMLInputElement;
+    expect(modelInput.value).toBe('deepseek-flash');
+
+    fireEvent.click(screen.getByRole('button', { name: /DeepSeek V3\/Chat/ }));
+    expect(modelInput.value).toBe('deepseek-chat');
+    expect(screen.getByText(/属于纯文本模型，无法直接读取体检图片或扫描件/)).toBeTruthy();
+
+    fireEvent.change(modelInput, { target: { value: 'custom-vision-model-2026' } });
+    expect(modelInput.value).toBe('custom-vision-model-2026');
+    expect(screen.queryByText(/属于纯文本模型，无法直接读取体检图片或扫描件/)).toBeNull();
+
+    // 点击阿里云通义千问并选择推荐模型胶囊
+    fireEvent.click(screen.getByRole('button', { name: /阿里云通义千问（百炼）/ }));
+    expect(modelInput.value).toBe('qwen3.5-plus');
+    fireEvent.click(screen.getByRole('button', { name: /Qwen3 VL Plus/ }));
+    expect(modelInput.value).toBe('qwen3-vl-plus');
+
+    // 2. 切换至「本机订阅 CLI」tab，展示已检测 CLI 徽章，选中 Codex CLI 留空模型且免填 API Key 保存
+    fireEvent.click(cliTab);
+    expect(cliTab.getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('tabpanel', { name: /本机订阅 CLI/ })).toBeTruthy();
+    expect(screen.getByText('已安装 0.160.1')).toBeTruthy();
+    expect(screen.getByText('已安装 1.2.0')).toBeTruthy();
+    expect(screen.getAllByText('未检测到').length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByLabelText(/API Key/)).toBeNull();
+
+    // 切到 Antigravity CLI 后点「跟随默认」验证清空模型，再切回 Codex CLI 留空模型保存
+    fireEvent.click(screen.getByRole('button', { name: /Antigravity CLI/ }));
+    const cliModelInput = screen.getByLabelText('指定模型（可选）') as HTMLInputElement;
+    expect(cliModelInput.value).toBe('gemini-4-neon-high');
+    fireEvent.click(screen.getByRole('button', { name: /跟随默认/ }));
+    expect(cliModelInput.value).toBe('');
+
+    fireEvent.click(screen.getByRole('button', { name: /Codex CLI/ }));
+    expect((screen.getByLabelText('指定模型（可选）') as HTMLInputElement).value).toBe('');
+
+    // 展开高级 CLI 参数：验证自定义路径输入框与并发上限（1–4）
+    fireEvent.click(screen.getByRole('button', { name: /高级 CLI 参数/ }));
+    const cliPathInput = screen.getByLabelText('自定义可执行文件路径（可选）') as HTMLInputElement;
+    const concInput = screen.getByLabelText('并发数（1–4）') as HTMLInputElement;
+    expect(concInput.max).toBe('4');
+    fireEvent.change(cliPathInput, { target: { value: '/usr/local/bin/codex' } });
+    fireEvent.change(concInput, { target: { value: '6' } });
+    expect(concInput.value).toBe('4');
+
+    fireEvent.click(screen.getByRole('button', { name: /保存并测试连接/ }));
+    await waitFor(() => expect(saveAndTestAiSettings).toHaveBeenCalledTimes(1));
+    const submitted = saveAndTestAiSettings.mock.calls[0]![0];
+    expect(submitted).toMatchObject({
+      protocol: 'cli_agent',
+      baseUrl: 'cli://codex',
+      model: '',
+      concurrency: 4,
+      cliExecutablePath: '/usr/local/bin/codex',
+      runConnectionTest: true
+    });
+    expect(submitted.apiKey).toBeUndefined();
+    expect((await screen.findAllByText(/连接测试通过/)).length).toBeGreaterThanOrEqual(1);
   });
 });
