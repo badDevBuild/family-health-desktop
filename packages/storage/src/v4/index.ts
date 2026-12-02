@@ -3,6 +3,7 @@ import type Database from 'better-sqlite3';
 import {
   buildNormalizedLabTrends,
   type DocType,
+  type DocumentStatus,
   type V4SchedulerStore
 } from '@engine';
 import { AssessmentsRepositoryV4 } from './assessments-repo.js';
@@ -84,8 +85,12 @@ export function createSchedulerStoreAdapter(store: V4HealthStore): V4SchedulerSt
       }));
     },
 
-    renewExtractionLease(jobId, workerId, leaseMs) {
-      return store.jobs.renewExtractionLease(jobId, workerId, leaseMs);
+    renewExtractionLease(jobId, workerId, leaseMs, attemptCount) {
+      return store.jobs.renewExtractionLease(jobId, workerId, leaseMs, attemptCount);
+    },
+
+    hasActiveExtractionLease(jobId, workerId, attemptCount) {
+      return store.jobs.hasActiveExtractionLease(jobId, { leaseOwner: workerId, attemptCount });
     },
 
     getExtractionContext(documentId) {
@@ -118,8 +123,11 @@ export function createSchedulerStoreAdapter(store: V4HealthStore): V4SchedulerSt
       };
     },
 
-    savePreparedPages(documentId, prepared) {
-      store.documents.savePreparedPages(documentId, prepared);
+    savePreparedPages(documentId, prepared, lease) {
+      const leaseGuard = lease
+        ? () => store.jobs.hasActiveExtractionLease(lease.jobId, { leaseOwner: lease.leaseOwner, attemptCount: lease.attemptCount })
+        : undefined;
+      store.documents.savePreparedPages(documentId, prepared, leaseGuard);
     },
 
     async getCachedChunk(key) {
@@ -130,54 +138,145 @@ export function createSchedulerStoreAdapter(store: V4HealthStore): V4SchedulerSt
       return store.documents.listCachedChunks(filter);
     },
 
-    async saveCachedChunk(entry) {
-      store.documents.saveCachedChunk(entry);
+    async saveCachedChunk(entry, lease) {
+      if (!lease) {
+        store.documents.saveCachedChunk(entry);
+        return;
+      }
+      const tx = store.db.transaction(() => {
+        if (!store.jobs.hasActiveExtractionLease(lease.jobId, { leaseOwner: lease.leaseOwner, attemptCount: lease.attemptCount })) {
+          throw new Error('WORKER_LEASE_LOST: extraction lease expired before saving cached chunk');
+        }
+        store.documents.saveCachedChunk(entry);
+      });
+      tx();
     },
 
     commitExtractionSuccess(params) {
+      const fence = { leaseOwner: params.leaseOwner, attemptCount: params.attemptCount };
+      const nowIso = new Date().toISOString();
       const tx = store.db.transaction(() => {
+        const jobRow = store.db
+          .prepare('SELECT status, document_id, lease_owner, attempt_count, lease_expires_at FROM extraction_jobs WHERE id = ?')
+          .get(params.jobId) as {
+            status: string;
+            document_id: string;
+            lease_owner: string | null;
+            attempt_count: number;
+            lease_expires_at: string | null;
+          } | undefined;
+        const currentDoc = store.documents.getDocument(params.documentId);
+        // 严格要求当前仍是该 worker 本轮未过期的 running 租约且同文档
+        if (
+          !jobRow
+          || jobRow.status !== 'running'
+          || jobRow.document_id !== params.documentId
+          || jobRow.lease_owner !== params.leaseOwner
+          || jobRow.attempt_count !== params.attemptCount
+          || !jobRow.lease_expires_at
+          || jobRow.lease_expires_at <= nowIso
+        ) {
+          return {
+            memberId: currentDoc?.memberId ?? params.expectedMemberId,
+            documentStatus: currentDoc?.status ?? ('failed' as DocumentStatus),
+            memberDataVersion: 0,
+            applied: false,
+            reassigned: false
+          };
+        }
+        if (!currentDoc) {
+          store.jobs.completeExtractionJob(params.jobId, params.callsMadeDelta, fence, nowIso);
+          return {
+            memberId: params.expectedMemberId,
+            documentStatus: 'failed' as DocumentStatus,
+            memberDataVersion: 0,
+            applied: false,
+            reassigned: false
+          };
+        }
+        if (currentDoc.memberId && currentDoc.memberId !== params.expectedMemberId) {
+          const finalized = store.jobs.finalizeReassignedExtractionJob(params.jobId, params.callsMadeDelta, fence, nowIso);
+          if (!finalized) {
+            return {
+              memberId: currentDoc.memberId,
+              documentStatus: currentDoc.status,
+              memberDataVersion: 0,
+              applied: false,
+              reassigned: false
+            };
+          }
+          const updatedDoc = store.documents.commitExtractionResult({
+            documentId: params.documentId,
+            expectedMemberId: params.expectedMemberId,
+            result: params.result
+          });
+          const newMember = store.members.getMember(currentDoc.memberId);
+          return {
+            memberId: currentDoc.memberId,
+            documentStatus: updatedDoc.status,
+            memberDataVersion: newMember?.dataVersion ?? 1,
+            applied: false,
+            reassigned: true
+          };
+        }
+
+        // 先声明完成并核验租约围栏，确认未失租再提交文档事实写入，避免后检时序空窗
+        const completed = store.jobs.completeExtractionJob(params.jobId, params.callsMadeDelta, fence, nowIso);
+        if (!completed) {
+          return {
+            memberId: params.expectedMemberId,
+            documentStatus: currentDoc.status,
+            memberDataVersion: 0,
+            applied: false,
+            reassigned: false
+          };
+        }
         const updatedDoc = store.documents.commitExtractionResult({
           documentId: params.documentId,
           expectedMemberId: params.expectedMemberId,
           result: params.result
         });
-        store.jobs.completeExtractionJob(params.jobId, params.callsMadeDelta);
         const member = store.members.getMember(params.expectedMemberId);
         return {
           memberId: params.expectedMemberId,
           documentStatus: updatedDoc.status,
-          memberDataVersion: member?.dataVersion ?? 1
+          memberDataVersion: member?.dataVersion ?? 1,
+          applied: true,
+          reassigned: false
         };
       });
       return tx();
     },
 
     scheduleExtractionRetry(params) {
-      store.jobs.scheduleExtractionRetry(
+      return store.jobs.scheduleExtractionRetry(
         params.jobId,
         params.delayMs,
         params.callsMadeDelta,
         params.errorCode,
-        params.errorMessage
+        params.errorMessage,
+        { leaseOwner: params.leaseOwner, attemptCount: params.attemptCount }
       );
     },
 
     parkExtractionWaitingAuth(params) {
-      store.jobs.parkExtractionWaitingAuth(
+      return store.jobs.parkExtractionWaitingAuth(
         params.jobId,
         params.callsMadeDelta,
         params.errorCode,
-        params.errorMessage
+        params.errorMessage,
+        { leaseOwner: params.leaseOwner, attemptCount: params.attemptCount }
       );
     },
 
     failExtractionJob(params) {
-      store.jobs.failExtractionJob(
+      return store.jobs.failExtractionJob(
         params.jobId,
         params.documentId,
         params.callsMadeDelta,
         params.errorCode,
-        params.errorMessage
+        params.errorMessage,
+        { leaseOwner: params.leaseOwner, attemptCount: params.attemptCount }
       );
     },
 
@@ -195,8 +294,12 @@ export function createSchedulerStoreAdapter(store: V4HealthStore): V4SchedulerSt
       }));
     },
 
-    renewAssessmentLease(jobId, workerId, leaseMs) {
-      return store.jobs.renewAssessmentLease(jobId, workerId, leaseMs);
+    renewAssessmentLease(jobId, workerId, leaseMs, attemptCount) {
+      return store.jobs.renewAssessmentLease(jobId, workerId, leaseMs, attemptCount);
+    },
+
+    hasActiveAssessmentLease(jobId, workerId, attemptCount) {
+      return store.jobs.hasActiveAssessmentLease(jobId, { leaseOwner: workerId, attemptCount });
     },
 
     getAssessmentContext(memberId) {
@@ -271,7 +374,55 @@ export function createSchedulerStoreAdapter(store: V4HealthStore): V4SchedulerSt
     },
 
     publishAssessmentSuccess(params) {
+      const fence = { leaseOwner: params.leaseOwner, attemptCount: params.attemptCount };
+      const nowIso = new Date().toISOString();
       const tx = store.db.transaction(() => {
+        const jobRow = store.db
+          .prepare('SELECT status, member_id, trigger_data_version, lease_owner, attempt_count, lease_expires_at FROM assessment_jobs WHERE id = ?')
+          .get(params.jobId) as {
+            status: string;
+            member_id: string;
+            trigger_data_version: number;
+            lease_owner: string | null;
+            attempt_count: number;
+            lease_expires_at: string | null;
+          } | undefined;
+        // 严格租约围栏：仅允许当前持有未过期 running 租约且轮次一致的 worker 发布或收尾任务
+        if (
+          !jobRow
+          || jobRow.status !== 'running'
+          || jobRow.member_id !== params.memberId
+          || jobRow.lease_owner !== params.leaseOwner
+          || jobRow.attempt_count !== params.attemptCount
+          || !jobRow.lease_expires_at
+          || jobRow.lease_expires_at <= nowIso
+        ) {
+          return { published: false, applied: false };
+        }
+        const memberRow = store.members.getMember(params.memberId);
+        const latestVer = Math.max(jobRow.trigger_data_version, memberRow?.dataVersion ?? 0);
+        // 综合运行期间若已有新资料入账，绝不发布已过期旧快照，直接补排新版任务
+        if (latestVer > params.basedOnDataVersion) {
+          const completed = store.jobs.completeAssessmentJob(
+            params.jobId,
+            params.callsMadeDelta,
+            fence,
+            params.basedOnDataVersion,
+            nowIso
+          );
+          return { published: false, applied: completed };
+        }
+        // 先核验并完成综合任务租约，确认成功后再发布快照，防止失效租约写入权威快照
+        const completed = store.jobs.completeAssessmentJob(
+          params.jobId,
+          params.callsMadeDelta,
+          fence,
+          params.basedOnDataVersion,
+          nowIso
+        );
+        if (!completed) {
+          return { published: false, applied: false };
+        }
         store.assessments.publishSnapshot({
           memberId: params.memberId,
           basedOnDataVersion: params.basedOnDataVersion,
@@ -285,36 +436,40 @@ export function createSchedulerStoreAdapter(store: V4HealthStore): V4SchedulerSt
           noteRefMap: params.noteRefMap,
           publishedAt: params.snapshot.publishedAt
         });
-        store.jobs.completeAssessmentJob(params.jobId, params.callsMadeDelta);
+        return { published: true, applied: true };
       });
-      tx();
+      return tx();
     },
 
     scheduleAssessmentRetry(params) {
-      store.jobs.scheduleAssessmentRetry(
+      return store.jobs.scheduleAssessmentRetry(
         params.jobId,
         params.delayMs,
         params.callsMadeDelta,
         params.errorCode,
-        params.errorMessage
+        params.errorMessage,
+        { leaseOwner: params.leaseOwner, attemptCount: params.attemptCount }
       );
     },
 
     parkAssessmentWaitingAuth(params) {
-      store.jobs.parkAssessmentWaitingAuth(
+      return store.jobs.parkAssessmentWaitingAuth(
         params.jobId,
         params.callsMadeDelta,
         params.errorCode,
-        params.errorMessage
+        params.errorMessage,
+        { leaseOwner: params.leaseOwner, attemptCount: params.attemptCount }
       );
     },
 
     failAssessmentJob(params) {
-      store.jobs.failAssessmentJob(
+      return store.jobs.failAssessmentJob(
         params.jobId,
         params.callsMadeDelta,
         params.errorCode,
-        params.errorMessage
+        params.errorMessage,
+        { leaseOwner: params.leaseOwner, attemptCount: params.attemptCount },
+        params.basedOnDataVersion
       );
     },
 

@@ -75,5 +75,13 @@ describe('ApiKeyVault 加密存取与无桌面回退保护', () => {
 
     const vault2 = new ApiKeyVault({ storageDir: dir, safeStorage: unavailableBackend });
     expect(vault2.getApiKey('preset:gemini')).toBe(geminiSecret);
+
+    // 超过 120 字符的长 URL 端点 Key 也可正常读写与删除
+    const longProviderKey = `v4:openai_compatible:https://gateway.example.com/proxy/v1/${'segment/'.repeat(30)}?tenant=family`;
+    expect(longProviderKey.length).toBeGreaterThan(200);
+    vault2.setApiKey(longProviderKey, 'test-long-url-secret');
+    expect(vault2.getApiKey(longProviderKey)).toBe('test-long-url-secret');
+    vault2.deleteApiKey(longProviderKey);
+    expect(vault2.getApiKey(longProviderKey)).toBeNull();
   });
 });

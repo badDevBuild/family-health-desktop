@@ -81,6 +81,34 @@ describe('软标准化、单位换算对齐、参考区间同步与同日去重�
     expect(bun.normalizedValue).toBeCloseTo(5.0, 1);
     expect(urea.normalizedValue).toBeCloseTo(5.0, 1);
 
+    // 英文 Blood Urea Nitrogen 必须走尿素氮 0.357 倍率而非尿素 0.1665 倍率
+    const englishBun = softNormalizeLabResult('doc-bun-en', makeLab({
+      rawName: 'Blood Urea Nitrogen',
+      valueText: '20',
+      numericValue: 20,
+      unit: 'mg/dL'
+    }));
+    const englishUrea = softNormalizeLabResult('doc-urea-en', makeLab({
+      rawName: 'Urea',
+      valueText: '20',
+      numericValue: 20,
+      unit: 'mg/dL'
+    }));
+    expect(englishBun.normalizedValue).toBeCloseTo(7.14, 2);
+    expect(englishUrea.normalizedValue).toBeCloseTo(3.33, 2);
+
+    // 单位换算时保留严格小于('<')上限语义，不得退化成 '<='
+    const strictUpperGlucose = softNormalizeLabResult('doc-strict-lt', makeLab({
+      rawName: '空腹血糖',
+      valueText: '90',
+      numericValue: 90,
+      unit: 'mg/dL',
+      refLow: null,
+      refHigh: 90,
+      refText: '<90'
+    }));
+    expect(strictUpperGlucose.normalizedRefText).toMatch(/^<\d/);
+
     // 罕见项不丢弃，且不触发 Creatine 误命中肌酐
     const creatine = softNormalizeLabResult('doc-4', makeLab({
       rawName: 'Creatine',
@@ -126,8 +154,17 @@ describe('软标准化、单位换算对齐、参考区间同步与同日去重�
       specimen: '尿液'
     }));
     expect(urineCr.canonicalCode).toBeNull();
-    const crTrends = buildNormalizedLabTrends([serumCr, urineCr]);
-    expect(crTrends).toHaveLength(2);
+    const enUrineCr = softNormalizeLabResult('doc-u-en', makeLab({
+      rawName: 'Creatinine',
+      valueText: '120',
+      numericValue: 120,
+      unit: 'mg/dL',
+      specimen: '24h Urine'
+    }));
+    expect(enUrineCr.convertedFromUnit).toBeNull();
+    const crTrends = buildNormalizedLabTrends([serumCr, urineCr, enUrineCr]);
+    expect(crTrends.filter((t) => t.points.some((p) => p.sourceDocIds.includes('doc-s')))).toHaveLength(1);
+    expect(crTrends.every((t) => !(t.points.some((p) => p.sourceDocIds.includes('doc-s')) && t.points.some((p) => p.sourceDocIds.includes('doc-u-en'))))).toBe(true);
   });
 
   it('同日跨文档一致项折叠并升级清晰标志，但同文档复测或方向冲突保留独立点', () => {

@@ -5,6 +5,7 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -129,17 +130,63 @@ export class V4Vault {
     };
   }
 
-  /** 持久化渲染后的页预览图（供前后端对照原图与断线续读） */
-  storePagePreview(documentId: string, pageNumber: number, sourceImagePath: string): string {
+  /** 持久化渲染后的页预览图（按 revisionToken 写入隔离目录，杜绝失租前预写覆盖旧已提交图片） */
+  storePagePreview(
+    documentId: string,
+    pageNumber: number,
+    sourceImagePath: string,
+    revisionToken?: string
+  ): string {
     const safeDocId = documentId.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const relPath = join('pages', safeDocId, `page-${String(pageNumber).padStart(3, '0')}.jpg`).replace(/\\/g, '/');
+    const safeRev = revisionToken ? revisionToken.replace(/[^a-zA-Z0-9_-]/g, '') : '';
+    const relPath = (
+      safeRev
+        ? join('pages', safeDocId, `rev-${safeRev}`, `page-${String(pageNumber).padStart(3, '0')}.jpg`)
+        : join('pages', safeDocId, `page-${String(pageNumber).padStart(3, '0')}.jpg`)
+    ).replace(/\\/g, '/');
     const absPath = this.resolveSafePath(relPath);
-    mkdirSync(join(this.pagesDir, safeDocId), { recursive: true, mode: 0o700 });
+    const parentDir = safeRev
+      ? join(this.pagesDir, safeDocId, `rev-${safeRev}`)
+      : join(this.pagesDir, safeDocId);
+    mkdirSync(parentDir, { recursive: true, mode: 0o700 });
     const tmpPath = `${absPath}.tmp-${process.pid}-${Date.now()}`;
     copyFileSync(sourceImagePath, tmpPath);
     renameSync(tmpPath, absPath);
     tightenMode(absPath);
     return relPath;
+  }
+
+  /** 事务中止或失租回滚时清理本次暂存修订目录 */
+  removePageRevisionDir(documentId: string, revisionToken: string): void {
+    const safeDocId = documentId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safeRev = revisionToken.replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!safeRev) return;
+    rmSync(join(this.pagesDir, safeDocId, `rev-${safeRev}`), { recursive: true, force: true });
+  }
+
+  /** 新修订提交成功后尽力清理不再被引用的历史 rev-* 预览目录 */
+  pruneOldPageRevisions(documentId: string, keepRelPaths: ReadonlySet<string>): void {
+    const safeDocId = documentId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const docPagesDir = join(this.pagesDir, safeDocId);
+    if (!existsSync(docPagesDir)) return;
+    try {
+      for (const entry of readdirSync(docPagesDir)) {
+        if (!entry.startsWith('rev-')) continue;
+        const revPrefix = `pages/${safeDocId}/${entry}/`;
+        let kept = false;
+        for (const rel of keepRelPaths) {
+          if (rel.startsWith(revPrefix)) {
+            kept = true;
+            break;
+          }
+        }
+        if (!kept) {
+          rmSync(join(docPagesDir, entry), { recursive: true, force: true });
+        }
+      }
+    } catch {
+      // 清理失败不影响已提交主链路
+    }
   }
 
   /** 直接从内存缓冲区原子保存单页预览图 */

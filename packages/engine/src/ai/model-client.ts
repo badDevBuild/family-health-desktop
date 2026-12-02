@@ -61,6 +61,7 @@ export interface StructuredRequest<T> {
   temperature?: number;
   timeouts?: ModelTimeouts;
   signal?: AbortSignal;
+  beforeSend?: () => void;
   onProgress?: (event: { receivedBytes: number; elapsedMs: number }) => void;
 }
 

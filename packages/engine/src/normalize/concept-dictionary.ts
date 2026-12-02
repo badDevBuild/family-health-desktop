@@ -77,7 +77,7 @@ const CONCEPT_SEEDS: readonly ConceptSeed[] = [
 
   // ── 肾功能与尿常规 ──────────────────────────────────────────
   { id: 'renal-creatinine', canonicalName: '血清肌酐', aliases: ['血清肌酐', '血清肌酐测定', '血肌酐', '肌酐', 'creatinine', 'scr', 'crea', 'cr'], specimen: '血清', compatibleUnits: ['umol/l', 'mg/dl'], systemLinks: [{ systemId: 'renal_urinary', relation: 'direct' }] },
-  { id: 'renal-bun', canonicalName: '尿素氮', aliases: ['尿素', '尿素氮', '血尿素氮', '血清尿素', '血清尿素氮', 'bun', 'urea'], specimen: '血清', compatibleUnits: ['mmol/l', 'mg/dl'], systemLinks: [{ systemId: 'renal_urinary', relation: 'direct' }] },
+  { id: 'renal-bun', canonicalName: '尿素氮', aliases: ['尿素', '尿素氮', '血尿素氮', '血清尿素', '血清尿素氮', 'bun', 'urea', 'blood urea nitrogen', 'urea nitrogen'], specimen: '血清', compatibleUnits: ['mmol/l', 'mg/dl'], systemLinks: [{ systemId: 'renal_urinary', relation: 'direct' }] },
   { id: 'renal-ua', canonicalName: '尿酸', aliases: ['尿酸', '血尿酸', '血清尿酸', '血清尿酸测定', 'ua', 'uric acid'], specimen: '血清', compatibleUnits: ['umol/l', 'mg/dl'], systemLinks: [{ systemId: 'endocrine_metabolic', relation: 'direct' }, { systemId: 'renal_urinary', relation: 'context' }], topicId: 'weight-metabolism' },
   { id: 'renal-egfr', canonicalName: '估算肾小球滤过率', aliases: ['估算肾小球滤过率', '肾小球滤过率', 'egfr', 'gfr'], specimen: '血清', compatibleUnits: ['ml/min/1.73m2', 'ml/min'], systemLinks: [{ systemId: 'renal_urinary', relation: 'direct' }] },
   { id: 'renal-cysc', canonicalName: '胱抑素C', aliases: ['胱抑素c', '血清胱抑素c', '半胱氨酸蛋白酶抑制剂c', 'cysc', 'cystatin c'], specimen: '血清', compatibleUnits: ['mg/l'], systemLinks: [{ systemId: 'renal_urinary', relation: 'direct' }] },
@@ -223,7 +223,8 @@ function isUnknownContextToken(value: string | null | undefined): boolean {
 
 function normalizeSpecimenToken(value: string | null | undefined): string {
   if (isUnknownContextToken(value)) return 'unknown';
-  const token = compact(value!);
+  const raw = value!.normalize('NFKC').trim();
+  const token = compact(raw);
   const specimenAliases: Record<string, string> = {
     serum: '血清',
     plasma: '血浆',
@@ -242,7 +243,13 @@ function normalizeSpecimenToken(value: string | null | undefined): string {
     '晨尿': '尿液',
     '随机尿': '尿液'
   };
-  return specimenAliases[token] ?? token;
+  if (specimenAliases[token]) return specimenAliases[token]!;
+  if (/尿|\burin(?:e|ary|alysis)\b/i.test(raw)) return '尿液';
+  if (/粪|大便|\b(?:stool|feces|faeces|fecal|faecal)\b/i.test(raw)) return '粪便';
+  if (/\bwhole\s*blood\b/i.test(raw)) return '全血';
+  if (/\bserum\b/i.test(raw)) return '血清';
+  if (/\bplasma\b/i.test(raw)) return '血浆';
+  return token;
 }
 
 export function normalizeUnit(value: string | null): string | null {

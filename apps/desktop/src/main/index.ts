@@ -1,11 +1,23 @@
 import { mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, powerMonitor } from 'electron';
 import { is } from '@electron-toolkit/utils';
 import { V4_EVENT_CHANNELS, V4_IPC_CHANNELS } from '@contracts';
+import { assertTrustedIpcSender, isAllowedRendererUrl } from './ipc-origin-guard.js';
 import { resolveSmokeUserDataDirectory } from './smoke-user-data.js';
 import { V4AppService } from './v4-app-service.js';
+
+const ALLOWED_RENDERER_FILE_URL = pathToFileURL(resolve(__dirname, '../renderer/index.html')).href;
+const ALLOWED_DEV_ORIGIN = (() => {
+  if (!is.dev || !process.env.ELECTRON_RENDERER_URL) return null;
+  try {
+    return new URL(process.env.ELECTRON_RENDERER_URL).origin;
+  } catch {
+    return null;
+  }
+})();
 
 const smokeUserDataDirectory = resolveSmokeUserDataDirectory(process.argv, tmpdir());
 if (smokeUserDataDirectory) {
@@ -56,9 +68,21 @@ function buildAppMenu(): Menu {
 }
 
 function validateSender(event: Electron.IpcMainInvokeEvent): void {
-  if (!mainWindow || event.sender.id !== mainWindow.webContents.id) {
-    throw new Error('IPC_SENDER_REJECTED');
-  }
+  const activeWindow = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+  const mainFrame = activeWindow ? activeWindow.webContents.mainFrame : null;
+  const senderFrame = event.senderFrame ?? null;
+  assertTrustedIpcSender({
+    mainWindowWebContentsId: activeWindow ? activeWindow.webContents.id : null,
+    mainFrameProcessId: mainFrame?.processId ?? null,
+    mainFrameRoutingId: mainFrame?.routingId ?? null,
+    isMainFrame: Boolean(mainFrame && senderFrame && senderFrame === mainFrame),
+    senderWebContentsId: event.sender.id,
+    senderProcessId: senderFrame?.processId ?? null,
+    senderFrameRoutingId: senderFrame?.routingId ?? null,
+    senderFrameUrl: senderFrame?.url ?? null,
+    allowedFileUrl: ALLOWED_RENDERER_FILE_URL,
+    allowedDevOrigin: ALLOWED_DEV_ORIGIN
+  });
 }
 
 function getService(): V4AppService {
@@ -82,8 +106,8 @@ function createWindow(): void {
   mainWindow = new BrowserWindow({
     width: 1380,
     height: 880,
-    minWidth: 1024,
-    minHeight: 700,
+    minWidth: 720,
+    minHeight: 640,
     show: false,
     backgroundColor: '#FAFAF8',
     title: windowTitle,
@@ -100,10 +124,14 @@ function createWindow(): void {
 
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
-    const allowedDev = process.env.ELECTRON_RENDERER_URL;
-    if (allowedDev && targetUrl.startsWith(allowedDev)) return;
-    if (targetUrl.startsWith('file://')) return;
-    event.preventDefault();
+    if (!isAllowedRendererUrl(targetUrl, { allowedFileUrl: ALLOWED_RENDERER_FILE_URL, allowedDevOrigin: ALLOWED_DEV_ORIGIN })) {
+      event.preventDefault();
+    }
+  });
+  mainWindow.webContents.on('will-redirect', (event, targetUrl) => {
+    if (!isAllowedRendererUrl(targetUrl, { allowedFileUrl: ALLOWED_RENDERER_FILE_URL, allowedDevOrigin: ALLOWED_DEV_ORIGIN })) {
+      event.preventDefault();
+    }
   });
 
   mainWindow.once('ready-to-show', () => mainWindow?.show());

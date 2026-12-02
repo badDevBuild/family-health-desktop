@@ -1,4 +1,11 @@
-import type { BodySystemId } from '@contracts';
+import {
+  TOP_12_UNIT_CONVERSIONS,
+  findApplicableUnitConversion,
+  findUnitConversionFactor,
+  inferSpecimenGroup,
+  type BodySystemId,
+  type UnitConversionRule
+} from '@contracts';
 import {
   linkConceptToSystems,
   linkTextToSystems,
@@ -6,6 +13,8 @@ import {
   normalizeUnit
 } from './concept-dictionary.js';
 import type { AbnormalFlag, ExtractedClinicalFinding, ExtractedLabResult, ValueComparator } from '../contracts.js';
+
+export { TOP_12_UNIT_CONVERSIONS, findUnitConversionFactor, type UnitConversionRule };
 
 export interface NormalizedLabResult extends ExtractedLabResult {
   documentId: string;
@@ -52,143 +61,6 @@ export interface LabTrendSeries {
   hasAbnormal: boolean;
 }
 
-export interface UnitConversionRule {
-  ruleId: string;
-  conceptIds: readonly string[];
-  rawNamePattern: RegExp;
-  excludeRawNamePattern?: RegExp;
-  fromUnit: string;
-  toUnit: string;
-  factor: number;
-}
-
-/**
- * 家庭体检高频单位换算表（全部 conceptIds 严格对齐 packages/health-core/src/member-v2.ts 词典）：
- * - 显式区分 尿素氮(BUN, MW 28.01, ×0.357) 与 尿素(Urea, MW 60.06, ×0.1665)
- * - 英文缩写全部加词边界 \b 防误命中（如 Creatine vs Creatinine）
- */
-export const TOP_12_UNIT_CONVERSIONS: readonly UnitConversionRule[] = [
-  {
-    ruleId: 'glucose',
-    conceptIds: ['metabolic-fasting-glucose', 'metabolic-2h-glucose'],
-    rawNamePattern: /血糖|葡萄糖|\bfpg\b|\b2hpg\b|\bglu\b/i,
-    fromUnit: 'mg/dl',
-    toUnit: 'mmol/l',
-    factor: 1 / 18.018
-  },
-  {
-    ruleId: 'cholesterol',
-    conceptIds: [
-      'loinc-like-total-cholesterol',
-      'loinc-like-ldl-c',
-      'loinc-like-hdl-c',
-      'lipid-non-hdl-c',
-      'lipid-sdldl'
-    ],
-    rawNamePattern: /胆固醇|\bldl(?:-?c)?\b|\bhdl(?:-?c)?\b|\btcho\b|\btc\b/i,
-    fromUnit: 'mg/dl',
-    toUnit: 'mmol/l',
-    factor: 1 / 38.67
-  },
-  {
-    ruleId: 'triglycerides',
-    conceptIds: ['loinc-like-triglyceride'],
-    rawNamePattern: /甘油三[酯脂]|\btg\b|triglyceride/i,
-    fromUnit: 'mg/dl',
-    toUnit: 'mmol/l',
-    factor: 1 / 88.57
-  },
-  {
-    ruleId: 'uric-acid',
-    conceptIds: ['renal-ua'],
-    rawNamePattern: /尿酸|\bua\b|uric\s*acid/i,
-    fromUnit: 'mg/dl',
-    toUnit: 'umol/l',
-    factor: 59.48
-  },
-  {
-    ruleId: 'creatinine',
-    conceptIds: ['renal-creatinine'],
-    rawNamePattern: /肌酐|\bscr\b|\bcrea\b|creatinine/i,
-    fromUnit: 'mg/dl',
-    toUnit: 'umol/l',
-    factor: 88.4
-  },
-  {
-    ruleId: 'bilirubin',
-    conceptIds: ['liver-tbil', 'liver-dbil', 'liver-ibil'],
-    rawNamePattern: /胆红素|\btbil\b|\bdbil\b|\bibil\b/i,
-    fromUnit: 'mg/dl',
-    toUnit: 'umol/l',
-    factor: 17.1
-  },
-  {
-    ruleId: 'bun',
-    conceptIds: ['renal-bun'],
-    rawNamePattern: /尿素氮|\bbun\b/i,
-    fromUnit: 'mg/dl',
-    toUnit: 'mmol/l',
-    factor: 0.357
-  },
-  {
-    ruleId: 'urea',
-    conceptIds: ['renal-bun'],
-    rawNamePattern: /尿素|\burea\b/i,
-    excludeRawNamePattern: /尿素氮|\bbun\b/i,
-    fromUnit: 'mg/dl',
-    toUnit: 'mmol/l',
-    factor: 0.1665
-  },
-  {
-    ruleId: 'vitamin-d',
-    conceptIds: ['nutrition-25oh-vitd'],
-    rawNamePattern: /维生素\s*d|25(?:-|\s*\()?\s*oh/i,
-    fromUnit: 'ng/ml',
-    toUnit: 'nmol/l',
-    factor: 2.496
-  },
-  {
-    ruleId: 'ft3',
-    conceptIds: ['thyroid-ft3'],
-    rawNamePattern: /游离三碘|\bft3\b/i,
-    fromUnit: 'pg/ml',
-    toUnit: 'pmol/l',
-    factor: 1.536
-  },
-  {
-    ruleId: 'ft4',
-    conceptIds: ['thyroid-ft4'],
-    rawNamePattern: /游离甲状腺素|\bft4\b/i,
-    fromUnit: 'ng/dl',
-    toUnit: 'pmol/l',
-    factor: 12.87
-  },
-  {
-    ruleId: 'proteins-gdl-to-gl',
-    conceptIds: ['cbc-hgb', 'cbc-mchc', 'liver-alb', 'liver-tp', 'liver-glb'],
-    rawNamePattern: /血红蛋白|白蛋白|总蛋白|球蛋白|\bhgb\b|\b(?:hb|alb|tp)\b/i,
-    fromUnit: 'g/dl',
-    toUnit: 'g/l',
-    factor: 10
-  },
-  {
-    ruleId: 'crp',
-    conceptIds: ['inflam-crp', 'inflam-hs-crp'],
-    rawNamePattern: /c反应蛋白|\b(?:hs-)?crp\b/i,
-    fromUnit: 'mg/dl',
-    toUnit: 'mg/l',
-    factor: 10
-  },
-  {
-    ruleId: 'tsh-uiu-to-miu-l',
-    conceptIds: ['thyroid-tsh'],
-    rawNamePattern: /促甲状腺|\btsh\b/i,
-    fromUnit: 'uiu/ml',
-    toUnit: 'miu/l',
-    factor: 1
-  }
-];
-
 function roundSmart(value: number): number {
   if (Math.abs(value) >= 100) return Math.round(value * 10) / 10;
   if (Math.abs(value) >= 10) return Math.round(value * 100) / 100;
@@ -212,39 +84,12 @@ function formatConvertedValueText(value: number | null, comparator: ValueCompara
 
 function formatConvertedRefText(low: number | null, high: number | null, fallback: string | null): string | null {
   if (low !== null && high !== null) return `${low}-${high}`;
-  if (low !== null) return `>=${low}`;
-  if (high !== null) return `<=${high}`;
+  const cleanFallback = (fallback ?? '').normalize('NFKC').trim();
+  const strictUpper = /^(?:<|小于)\s*(?!=)/.test(cleanFallback);
+  const strictLower = /^(?:>|大于)\s*(?!=)/.test(cleanFallback);
+  if (low !== null) return `${strictLower ? '>' : '>='}${low}`;
+  if (high !== null) return `${strictUpper ? '<' : '<='}${high}`;
   return fallback;
-}
-
-function inferSpecimenGroup(specimen: string | null, rawName: string): string {
-  const s = `${specimen ?? ''} ${rawName}`.toLowerCase();
-  if (/尿/.test(s)) return 'urine';
-  if (/粪|便/.test(s)) return 'stool';
-  if (/脑脊液|胸水|腹水/.test(s)) return 'fluid';
-  return 'blood';
-}
-
-function findApplicableConversionRule(
-  lab: ExtractedLabResult,
-  canonicalCode: string | null,
-  normUnit: string | null
-): UnitConversionRule | undefined {
-  if (!normUnit) return undefined;
-  if (lab.specimen && /尿/.test(lab.specimen)) return undefined;
-
-  const candidates = TOP_12_UNIT_CONVERSIONS.filter(
-    (rule) => rule.fromUnit === normUnit && !rule.excludeRawNamePattern?.test(lab.rawName)
-  );
-
-  // 先按名称正则精确匹配（确保“尿素”优先命中 0.1665，不被“尿素氮”概念 ID 抢先）
-  const byName = candidates.find((rule) => rule.rawNamePattern.test(lab.rawName));
-  if (byName) return byName;
-
-  if (canonicalCode) {
-    return candidates.find((rule) => rule.conceptIds.includes(canonicalCode));
-  }
-  return undefined;
 }
 
 /** 按软词典与高频换算表做轻量标准化；未命中词典绝不降级，标本冲突隔离不混线 */
@@ -273,7 +118,12 @@ export function softNormalizeLabResult(documentId: string, lab: ExtractedLabResu
   }
 
   const normUnit = normalizeUnit(lab.unit);
-  const rule = findApplicableConversionRule(lab, canonicalCode, normUnit);
+  const rule = findApplicableUnitConversion({
+    rawName: lab.rawName,
+    unit: normUnit,
+    canonicalCode,
+    specimen: lab.specimen
+  });
 
   let normalizedValue = lab.numericValue;
   let normalizedUnit = normUnit;

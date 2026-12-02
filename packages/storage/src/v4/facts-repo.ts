@@ -12,7 +12,11 @@ import {
   type SeverityHint,
   type ValueComparator
 } from '@engine';
-import type { BodySystemId } from '@contracts';
+import {
+  evaluateLabAbnormalFlag,
+  parseLabValueWithComparator,
+  type BodySystemId
+} from '@contracts';
 
 export interface StoredLabResultV4 extends NormalizedLabResult {
   id: string;
@@ -344,21 +348,32 @@ export class FactsRepositoryV4 {
     const now = new Date().toISOString();
 
     const nextValueText = patch.valueText !== undefined ? patch.valueText.trim() : existingRow.value_text;
-    const nextNumeric = patch.numericValue !== undefined
-      ? patch.numericValue
-      : (patch.valueText !== undefined && /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(nextValueText)
-        ? Number(nextValueText)
-        : existingRow.numeric_value);
+    const parsedFromText = patch.valueText !== undefined ? parseLabValueWithComparator(nextValueText) : null;
+    const nextComparator: ValueComparator | null = patch.valueText !== undefined
+      ? parsedFromText!.comparator
+      : ((existingRow.comparator as ValueComparator | null) ?? null);
+    const nextNumeric = patch.valueText !== undefined
+      ? (patch.numericValue ?? parsedFromText!.numericValue)
+      : (patch.numericValue !== undefined ? patch.numericValue : existingRow.numeric_value);
+
+    const nextUnit = patch.unit !== undefined ? patch.unit : existingRow.unit;
+    const normUnitStr = (u: string | null | undefined) => (u ?? '').trim().toLowerCase().replace(/\s+/g, '');
+    const sameUnit = normUnitStr(nextUnit) === normUnitStr(existingRow.unit);
+    const refPatchProvided = patch.refLow !== undefined || patch.refHigh !== undefined || patch.refText !== undefined;
+    const preserveExistingRefVerbatim = sameUnit && !refPatchProvided;
+    const isSameConvertedUnit = Boolean(existingRow.converted_from_unit) && sameUnit;
+    const keepConvertedLow = isSameConvertedUnit && patch.refLow === undefined;
+    const keepConvertedHigh = isSameConvertedUnit && patch.refHigh === undefined;
 
     const reNormalized = softNormalizeLabResult(existingRow.document_id, {
       rawName: patch.rawName?.trim() || existingRow.raw_name,
       valueText: nextValueText,
       numericValue: nextNumeric,
-      comparator: (existingRow.comparator as ValueComparator | null) ?? null,
-      unit: patch.unit !== undefined ? patch.unit : existingRow.unit,
-      refLow: patch.refLow !== undefined ? patch.refLow : existingRow.ref_low,
-      refHigh: patch.refHigh !== undefined ? patch.refHigh : existingRow.ref_high,
-      refText: patch.refText !== undefined ? patch.refText : existingRow.ref_text,
+      comparator: nextComparator,
+      unit: nextUnit,
+      refLow: keepConvertedLow ? null : (patch.refLow !== undefined ? patch.refLow : existingRow.ref_low),
+      refHigh: keepConvertedHigh ? null : (patch.refHigh !== undefined ? patch.refHigh : existingRow.ref_high),
+      refText: keepConvertedLow && keepConvertedHigh ? null : (patch.refText !== undefined ? patch.refText : existingRow.ref_text),
       abnormalFlag: patch.abnormalFlag ?? existingRow.abnormal_flag,
       examDate: patch.examDate !== undefined ? patch.examDate : existingRow.exam_date,
       specimen: existingRow.specimen,
@@ -369,12 +384,70 @@ export class FactsRepositoryV4 {
       attentionReason: null
     });
 
+    const finalRefLow = preserveExistingRefVerbatim
+      ? existingRow.ref_low
+      : (keepConvertedLow ? existingRow.ref_low : reNormalized.normalizedRefLow);
+    const finalRefHigh = preserveExistingRefVerbatim
+      ? existingRow.ref_high
+      : (keepConvertedHigh ? existingRow.ref_high : reNormalized.normalizedRefHigh);
+    const formatMergedRefText = (low: number | null, high: number | null, sourceRefText?: string | null): string | null => {
+      if (low !== null && high !== null) return `${low} - ${high}`;
+      const cleanSource = (sourceRefText ?? '').normalize('NFKC').trim();
+      const strictUpper = /^(?:<|小于)\s*(?!=)/.test(cleanSource);
+      const strictLower = /^(?:>|大于)\s*(?!=)/.test(cleanSource);
+      if (low !== null) return `${strictLower ? '>' : '>='}${low}`;
+      if (high !== null) return `${strictUpper ? '<' : '<='}${high}`;
+      return null;
+    };
+    let finalRefText: string | null;
+    if (preserveExistingRefVerbatim) {
+      finalRefText = existingRow.ref_text;
+    } else if (patch.refText !== undefined) {
+      finalRefText =
+        reNormalized.convertedFromUnit !== null && (patch.refLow !== undefined || patch.refHigh !== undefined)
+          ? (formatMergedRefText(finalRefLow, finalRefHigh, patch.refText) ?? patch.refText)
+          : patch.refText;
+    } else if (keepConvertedLow && keepConvertedHigh) {
+      finalRefText = existingRow.ref_text;
+    } else {
+      finalRefText =
+        formatMergedRefText(finalRefLow, finalRefHigh, patch.refText ?? existingRow.ref_text)
+        ?? reNormalized.normalizedRefText;
+    }
+
+    const compareValue = reNormalized.convertedFromUnit ? reNormalized.normalizedValue : reNormalized.numericValue;
+    const valueOrRefChanged =
+      reNormalized.numericValue !== existingRow.numeric_value
+      || reNormalized.normalizedValue !== existingRow.normalized_value
+      || reNormalized.valueText !== existingRow.value_text
+      || reNormalized.comparator !== existingRow.comparator
+      || finalRefLow !== existingRow.ref_low
+      || finalRefHigh !== existingRow.ref_high
+      || (finalRefText ?? null) !== (existingRow.ref_text ?? null)
+      || normUnitStr(reNormalized.unit) !== normUnitStr(existingRow.unit);
+    let finalAbnormalFlag: AbnormalFlag = reNormalized.abnormalFlag;
+    if (patch.abnormalFlag === undefined || (valueOrRefChanged && patch.abnormalFlag === existingRow.abnormal_flag)) {
+      const evaluatedFlag = evaluateLabAbnormalFlag({
+        value: compareValue,
+        comparator: reNormalized.comparator,
+        refLow: finalRefLow,
+        refHigh: finalRefHigh,
+        refText: finalRefText
+      });
+      if (evaluatedFlag !== null) {
+        finalAbnormalFlag = evaluatedFlag;
+      } else if (valueOrRefChanged && (finalAbnormalFlag === 'normal' || finalAbnormalFlag === 'low' || finalAbnormalFlag === 'high')) {
+        // 数值或参考区间已变更但失去可比区间时，清空过时的常规/高低标记为 unknown
+        finalAbnormalFlag = 'unknown';
+      }
+    }
+
     const tx = this.db.transaction(() => {
       this.db
         .prepare(
           `UPDATE lab_results SET
             raw_name = ?, canonical_code = ?, display_name = ?, system_id = ?,
-            value_text = ?, numeric_value = ?, unit = ?,
+            value_text = ?, numeric_value = ?, comparator = ?, unit = ?,
             normalized_value = ?, normalized_unit = ?, converted_from_unit = ?,
             ref_low = ?, ref_high = ?, ref_text = ?, abnormal_flag = ?, exam_date = ?,
             needs_attention = 0, attention_reason = NULL, user_edited = 1, updated_at = ?
@@ -387,14 +460,15 @@ export class FactsRepositoryV4 {
           reNormalized.systemIds[0] ?? 'other',
           reNormalized.valueText,
           reNormalized.numericValue,
+          reNormalized.comparator,
           reNormalized.unit,
           reNormalized.normalizedValue,
           reNormalized.normalizedUnit,
           reNormalized.convertedFromUnit,
-          reNormalized.normalizedRefLow,
-          reNormalized.normalizedRefHigh,
-          reNormalized.normalizedRefText,
-          reNormalized.abnormalFlag,
+          finalRefLow,
+          finalRefHigh,
+          finalRefText,
+          finalAbnormalFlag,
           reNormalized.examDate,
           now,
           labId

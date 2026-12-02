@@ -1,6 +1,6 @@
 import type { PageBatch } from '../ingestion/prepare-document.js';
 
-export const EXTRACTION_PROMPT_VERSION = 'v4-bimodal-extract-4';
+export const EXTRACTION_PROMPT_VERSION = 'v4-bimodal-extract-5';
 
 export const EXTRACTION_SYSTEM_PROMPT = `你是家庭健康资料结构化提取助手。请严格依据提供的原件页面图像（以及可选辅助文本）提取信息，只输出一个合法 JSON 对象，不要包含 Markdown 代码围栏或额外说明。
 
@@ -120,4 +120,24 @@ export function buildExtractionUserPrompt(params: {
     }
   }
   return lines.join('\n');
+}
+
+/** 构造跨批衔接两页定点融合提示词，仅针对存在页边界截断的两页做原图直连合并 */
+export function buildSeamFusionUserPrompt(params: {
+  documentRef: string;
+  batch: PageBatch;
+  totalPages: number;
+  seamLeftPage: number;
+  seamRightPage: number;
+}): string {
+  const { seamLeftPage, seamRightPage } = params;
+  const basePrompt = buildExtractionUserPrompt({
+    documentRef: params.documentRef,
+    batch: params.batch,
+    totalPages: params.totalPages
+  });
+  return [
+    basePrompt,
+    `[跨批衔接定点融合] 第 ${seamLeftPage} 页与第 ${seamRightPage} 页此前分属相邻批次，跨页检查或表格可能被截断。现将这两页合并一起发送，请完整提取第 ${seamLeftPage}～${seamRightPage} 页的所有检验指标与临床记录：凡是从第 ${seamLeftPage} 页延续到第 ${seamRightPage} 页的同一检查或建议，请直接合并为一条完整记录（保留正式标题、完整所见、完整印象/建议，标注 startPage=${seamLeftPage} 与 endPage=${seamRightPage}），不要拆成“接上页/续页”或标注截断待核。若第 ${seamLeftPage} 页最顶部属于更早页面（第 ${seamLeftPage - 1} 页）的尾部残段，或第 ${seamRightPage} 页最底部延续到更后页面（第 ${seamRightPage + 1} 页）尚未结束，请忽略那些更外侧的半截段落。`
+  ].join('\n\n');
 }

@@ -1,6 +1,8 @@
 import { useState } from 'react';
-import { Activity, ChevronDown, ChevronRight, Eye, Leaf, Moon, Sparkles, Utensils } from 'lucide-react';
+import { Activity, ChevronDown, Eye, Leaf, Moon, RefreshCw, Sparkles, Utensils } from 'lucide-react';
 import type { V4LifestyleDomain, V4MemberOverview } from '@contracts';
+import { resolveSourceRefLabels } from './system-meta.js';
+import { SmoothDisclosure } from './v4-motion.js';
 
 export interface LifestyleGuideTabProps {
   overview: V4MemberOverview;
@@ -48,44 +50,77 @@ function extractRhythmChips(text: string): string[] {
 }
 
 export function LifestyleGuideTab({ overview, onTriggerAssessment }: LifestyleGuideTabProps) {
-  const [activeDomain, setActiveDomain] = useState<'all' | V4LifestyleDomain>('all');
+  const [domainChoice, setDomainChoice] = useState<{ memberId: string; domain: 'all' | V4LifestyleDomain }>({
+    memberId: overview.member.id,
+    domain: 'all'
+  });
   const [expandedWhyIds, setExpandedWhyIds] = useState<Record<string, boolean>>({});
+  const activeDomain = domainChoice.memberId === overview.member.id ? domainChoice.domain : 'all';
+  const setActiveDomain = (domain: 'all' | V4LifestyleDomain) => {
+    setDomainChoice({ memberId: overview.member.id, domain });
+  };
   const guide = overview.publishedAssessment?.lifestyleGuide ?? null;
   const legacyLifestyleActions = overview.actions.filter((a) => a.domain === 'lifestyle');
+  const isAssessing = overview.assessmentJobStatus === 'running';
 
   if (!guide) {
     return (
       <section className="v4-hero-card">
         <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
-          <h2 style={{ margin: 0 }}>更新综合解读后即可生成五大类生活指南</h2>
-          <button
-            type="button"
-            className="primary-button"
-            disabled={overview.assessmentJobStatus === 'running' || overview.member.documentCount === 0}
-            onClick={onTriggerAssessment}
-          >
-            <Sparkles size={16} /> 更新综合解读
-          </button>
+          <h2 style={{ margin: 0 }}>更新综合解读后即可生成日常生活指南</h2>
+          {overview.member.documentCount > 0 && (
+            <button
+              type="button"
+              className="primary-button"
+              disabled={isAssessing}
+              onClick={onTriggerAssessment}
+            >
+              {isAssessing ? <RefreshCw size={16} className="v4-spin" /> : <Sparkles size={16} />}
+              {isAssessing ? '正在更新解读…' : '更新综合解读'}
+            </button>
+          )}
         </div>
         <p>新版指南会把饮食、运动、作息、日常护养和补充剂核对拆分成清晰节奏卡片，一眼照着做。</p>
         {legacyLifestyleActions.length > 0 && (
           <div className="v4-cards-grid" style={{ marginTop: 8 }}>
-            {legacyLifestyleActions.map((act) => (
-              <div key={act.id} className="v4-soft-surface" style={{ display: 'grid', gap: 6 }}>
-                <strong>{act.title}</strong>
-                <p style={{ margin: 0, fontSize: 15 }}>{act.firstStep}</p>
-                <span className="v4-kv-chip" style={{ justifySelf: 'start' }}>节奏：{act.timing}</span>
-              </div>
-            ))}
+            {legacyLifestyleActions.map((act) => {
+              const sourceLabels = resolveSourceRefLabels(
+                act.sourceRefs,
+                overview.publishedAssessment?.sourceRefMap,
+                overview.documents
+              );
+              return (
+                <div key={act.id} className="v4-soft-surface" style={{ display: 'grid', gap: 6 }}>
+                  <strong>{act.title}</strong>
+                  <p style={{ margin: 0, fontSize: 16, lineHeight: 1.6 }}>{act.firstStep}</p>
+                  <div className="v4-kv-row">
+                    <span className="v4-kv-chip">节奏：{act.timing}</span>
+                    {act.userScheduleText && act.userScheduleText !== act.timing && (
+                      <span className="v4-kv-chip">安排：{act.userScheduleText}</span>
+                    )}
+                    {sourceLabels.map((label) => (
+                      <span key={label} className="v4-kv-chip">依据：{label}</span>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )}
       </section>
     );
   }
 
-  const visibleItems = activeDomain === 'all'
+  const nonEmptyDomains = DOMAIN_META
+    .map((dom) => ({ dom, count: guide.items.filter((i) => i.domain === dom.id).length }))
+    .filter((entry) => entry.count > 0);
+  const effectiveDomain = activeDomain === 'all' || nonEmptyDomains.some((d) => d.dom.id === activeDomain)
+    ? activeDomain
+    : 'all';
+
+  const visibleItems = effectiveDomain === 'all'
     ? guide.items
-    : guide.items.filter((i) => i.domain === activeDomain);
+    : guide.items.filter((i) => i.domain === effectiveDomain);
 
   return (
     <div style={{ display: 'grid', gap: 18 }}>
@@ -93,7 +128,7 @@ export function LifestyleGuideTab({ overview, onTriggerAssessment }: LifestyleGu
       <section className="v4-hero-card">
         <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
           <h2 style={{ margin: 0 }}>日常生活安排与节奏指南</h2>
-          <span className="v4-pill v4-pill--normal">五大领域 · 共 {guide.items.length} 项具体做法</span>
+          <span className="v4-pill v4-pill--normal">共 {guide.items.length} 项具体做法</span>
         </div>
 
         {guide.summary && <p style={{ margin: 0, color: 'var(--warm-700)' }}>{guide.summary}</p>}
@@ -109,33 +144,36 @@ export function LifestyleGuideTab({ overview, onTriggerAssessment }: LifestyleGu
           </div>
         )}
 
-        <div className="button-row" role="group" aria-label="按生活领域筛选">
-          <button
-            type="button"
-            className={activeDomain === 'all' ? 'primary-button' : 'secondary-button'}
-            onClick={() => setActiveDomain('all')}
-          >
-            全部领域 ({guide.items.length})
-          </button>
-          {DOMAIN_META.map((dom) => {
-            const Icon = dom.icon;
-            const count = guide.items.filter((i) => i.domain === dom.id).length;
-            return (
-              <button
-                key={dom.id}
-                type="button"
-                className={activeDomain === dom.id ? 'primary-button' : 'secondary-button'}
-                onClick={() => setActiveDomain(dom.id)}
-              >
-                <Icon size={16} />
-                <span>{dom.title} ({count})</span>
-              </button>
-            );
-          })}
-        </div>
+        {nonEmptyDomains.length > 1 && (
+          <div className="button-row" role="group" aria-label="按生活领域筛选">
+            <button
+              type="button"
+              aria-pressed={effectiveDomain === 'all'}
+              className={`v4-filter-chip ${effectiveDomain === 'all' ? 'is-active' : ''}`}
+              onClick={() => setActiveDomain('all')}
+            >
+              全部领域 ({guide.items.length})
+            </button>
+            {nonEmptyDomains.map(({ dom, count }) => {
+              const Icon = dom.icon;
+              return (
+                <button
+                  key={dom.id}
+                  type="button"
+                  aria-pressed={effectiveDomain === dom.id}
+                  className={`v4-filter-chip ${effectiveDomain === dom.id ? 'is-active' : ''}`}
+                  onClick={() => setActiveDomain(dom.id)}
+                >
+                  <Icon size={16} />
+                  <span>{dom.title} ({count})</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </section>
 
-      <div className="v4-cards-grid">
+      <div key={`${overview.member.id}:${effectiveDomain}`} className="v4-cards-grid v4-panel-enter">
         {visibleItems.map((item) => {
           const domMeta = DOMAIN_META.find((d) => d.id === item.domain) ?? DOMAIN_META[3]!;
           const Icon = domMeta.icon;
@@ -164,7 +202,7 @@ export function LifestyleGuideTab({ overview, onTriggerAssessment }: LifestyleGu
                 </div>
               )}
 
-              <p style={{ margin: 0, fontSize: 15, color: 'var(--warm-700)', lineHeight: 1.65 }}>
+              <p style={{ margin: 0, fontSize: 16, color: 'var(--warm-700)', lineHeight: 1.65 }}>
                 {item.recommendation}
               </p>
 
@@ -177,15 +215,15 @@ export function LifestyleGuideTab({ overview, onTriggerAssessment }: LifestyleGu
                     aria-expanded={isOpen}
                     onClick={() => setExpandedWhyIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))}
                   >
-                    {isOpen ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+                    <ChevronDown size={15} className={`v4-chevron ${isOpen ? 'is-rotated' : ''}`} />
                     {isOpen ? '收起原因与提醒' : '查看原因与注意事项'}
                   </button>
-                  {isOpen && (
-                    <div className="v4-soft-surface" style={{ marginTop: 8, display: 'grid', gap: 6, fontSize: 14 }}>
+                  <SmoothDisclosure open={isOpen}>
+                    <div className="v4-soft-surface" style={{ marginTop: 8, display: 'grid', gap: 6, fontSize: 16, lineHeight: 1.6 }}>
                       {item.why && <div><strong>为什么这样做：</strong>{item.why}</div>}
                       {item.caution && <div style={{ color: '#8c5d05' }}><strong>注意事项：</strong>{item.caution}</div>}
                     </div>
-                  )}
+                  </SmoothDisclosure>
                 </div>
               )}
             </article>

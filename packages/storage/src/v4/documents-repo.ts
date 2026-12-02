@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { basename } from 'node:path';
-import type Database from 'better-sqlite3';
+import { existsSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import Database from 'better-sqlite3';
 import {
   ChunkExtractionOutputSchema,
   EXTRACTION_PROMPT_VERSION,
   finalizeChunkOutputs,
+  mergeSeamFusionChunk,
   softNormalizeClinicalFinding,
   softNormalizeLabResult,
   type ChunkCacheKey,
@@ -263,42 +265,60 @@ export class DocumentsRepositoryV4 {
     return rows.map(mapPageRow);
   }
 
-  savePreparedPages(documentId: string, prepared: PreparedDocument): DocumentPageRecordV4[] {
-    const persisted = prepared.pages.map((p) => {
-      const imageRelPath = this.vault.storePagePreview(documentId, p.pageNumber, p.imagePath);
-      return { page: p, imageRelPath };
-    });
+  savePreparedPages(
+    documentId: string,
+    prepared: PreparedDocument,
+    leaseGuard?: () => boolean
+  ): DocumentPageRecordV4[] {
+    if (leaseGuard && !leaseGuard()) {
+      throw new Error('WORKER_LEASE_LOST: extraction lease expired before storing page previews');
+    }
+    const revisionToken = randomUUID().slice(0, 12);
+    let persisted: Array<{ page: PreparedDocument['pages'][number]; imageRelPath: string }> = [];
+    try {
+      persisted = prepared.pages.map((p) => {
+        const imageRelPath = this.vault.storePagePreview(documentId, p.pageNumber, p.imagePath, revisionToken);
+        return { page: p, imageRelPath };
+      });
 
-    const now = new Date().toISOString();
-    const tx = this.db.transaction(() => {
-      this.db.prepare('DELETE FROM document_pages WHERE document_id = ?').run(documentId);
-      const insertStmt = this.db.prepare(
-        `INSERT INTO document_pages (
-          id, document_id, page_number, source_page_number, slice_index,
-          image_rel_path, media_type, width, height, byte_size, is_overlap_slice, native_text
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      );
-      for (const item of persisted) {
-        insertStmt.run(
-          randomUUID(),
-          documentId,
-          item.page.pageNumber,
-          item.page.sourcePageNumber,
-          item.page.sliceIndex ?? null,
-          item.imageRelPath,
-          item.page.mediaType,
-          item.page.width,
-          item.page.height,
-          item.page.byteSize,
-          item.page.isOverlapSlice ? 1 : 0,
-          item.page.nativeText ?? null
+      const now = new Date().toISOString();
+      const tx = this.db.transaction(() => {
+        if (leaseGuard && !leaseGuard()) {
+          throw new Error('WORKER_LEASE_LOST: extraction lease expired before committing prepared pages');
+        }
+        this.db.prepare('DELETE FROM document_pages WHERE document_id = ?').run(documentId);
+        const insertStmt = this.db.prepare(
+          `INSERT INTO document_pages (
+            id, document_id, page_number, source_page_number, slice_index,
+            image_rel_path, media_type, width, height, byte_size, is_overlap_slice, native_text
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         );
-      }
-      this.db
-        .prepare('UPDATE documents SET page_count = ?, updated_at = ? WHERE id = ?')
-        .run(prepared.pageCount, now, documentId);
-    });
-    tx();
+        for (const item of persisted) {
+          insertStmt.run(
+            randomUUID(),
+            documentId,
+            item.page.pageNumber,
+            item.page.sourcePageNumber,
+            item.page.sliceIndex ?? null,
+            item.imageRelPath,
+            item.page.mediaType,
+            item.page.width,
+            item.page.height,
+            item.page.byteSize,
+            item.page.isOverlapSlice ? 1 : 0,
+            item.page.nativeText ?? null
+          );
+        }
+        this.db
+          .prepare('UPDATE documents SET page_count = ?, updated_at = ? WHERE id = ?')
+          .run(prepared.pageCount, now, documentId);
+      });
+      tx();
+    } catch (error) {
+      this.vault.removePageRevisionDir(documentId, revisionToken);
+      throw error;
+    }
+    this.vault.pruneOldPageRevisions(documentId, new Set(persisted.map((item) => item.imageRelPath)));
     return this.listDocumentPages(documentId);
   }
 
@@ -583,6 +603,22 @@ export class DocumentsRepositoryV4 {
       const existingDoc = this.getDocument(documentId);
       if (!existingDoc) throw new Error(`文档不存在：${documentId}`);
 
+      // 若在途提取期间用户已将文档确认或改归给其他成员，严禁旧归属回包覆盖新归属与已落库事实，亦不干扰新成员并发任务
+      if (existingDoc.memberId && existingDoc.memberId !== expectedMemberId) {
+        if (existingDoc.status === 'extracting') {
+          const activeJob = this.db
+            .prepare("SELECT 1 FROM extraction_jobs WHERE document_id = ? AND status IN ('queued', 'running', 'retry_wait') LIMIT 1")
+            .get(documentId);
+          if (!activeJob) {
+            this.db
+              .prepare("UPDATE documents SET status = 'queued', updated_at = ? WHERE id = ?")
+              .run(now, documentId);
+            this.jobsRepo.enqueueExtractionJob(documentId, now);
+          }
+        }
+        return;
+      }
+
       this.clearMaterializedFactsForDocument(documentId, now);
 
       if (!result.isMedicalDocument) {
@@ -714,6 +750,7 @@ export class DocumentsRepositoryV4 {
       .prepare(
         `SELECT model_id, prompt_version FROM extraction_chunks
          WHERE document_id = ? AND source_sha256 = ? AND status = 'completed'
+           AND model_id NOT LIKE '%::seam-fuse'
          ORDER BY updated_at DESC LIMIT 1`
       )
       .get(documentId, doc.sha256) as { model_id: string; prompt_version: string } | undefined;
@@ -727,17 +764,75 @@ export class DocumentsRepositoryV4 {
         )
         .all(documentId, doc.sha256, latestChunkMeta.model_id, latestChunkMeta.prompt_version) as ChunkRow[];
 
-      const parsedChunks: ChunkExtractionOutput[] = [];
+      const parsedChunks: Array<{ startPage: number; endPage: number; updatedAt: string; output: ChunkExtractionOutput }> = [];
       for (const cr of chunkRows) {
         try {
-          parsedChunks.push(ChunkExtractionOutputSchema.parse(JSON.parse(cr.output_json)));
+          parsedChunks.push({
+            startPage: cr.start_page,
+            endPage: cr.end_page,
+            updatedAt: cr.updated_at,
+            output: ChunkExtractionOutputSchema.parse(JSON.parse(cr.output_json))
+          });
         } catch {
           // 跳过异常缓存
         }
       }
 
-      if (parsedChunks.length > 0) {
-        const pages = this.listDocumentPages(documentId);
+      const pages = this.listDocumentPages(documentId);
+      const expectedTotalPages = Math.max(1, doc.pageCount || pages.length || 1);
+      // 选择互不重叠、严格覆盖 [1..expectedTotalPages] 的最小切片组合；有交叠无法精确拼接则退回重抽
+      const dp: Array<{ chunks: Array<typeof parsedChunks[number]>; latestUpdatedAt: string } | null> = Array.from(
+        { length: expectedTotalPages + 1 },
+        () => null
+      );
+      dp[0] = { chunks: [], latestUpdatedAt: '' };
+      for (let p = 0; p < expectedTotalPages; p += 1) {
+        const base = dp[p];
+        if (!base) continue;
+        for (const chunk of parsedChunks) {
+          if (chunk.startPage !== p + 1 || chunk.endPage < chunk.startPage || chunk.endPage > expectedTotalPages) {
+            continue;
+          }
+          const nextLatest = chunk.updatedAt > base.latestUpdatedAt ? chunk.updatedAt : base.latestUpdatedAt;
+          const candidate = {
+            chunks: [...base.chunks, chunk],
+            latestUpdatedAt: nextLatest
+          };
+          const prevBest = dp[chunk.endPage];
+          if (
+            !prevBest
+            || candidate.chunks.length < prevBest.chunks.length
+            || (candidate.chunks.length === prevBest.chunks.length && candidate.latestUpdatedAt > prevBest.latestUpdatedAt)
+          ) {
+            dp[chunk.endPage] = candidate;
+          }
+        }
+      }
+      const disjointCover = dp[expectedTotalPages];
+
+      if (disjointCover) {
+        let mergedChunks: ChunkExtractionOutput[] = disjointCover.chunks.map((c) => c.output);
+        const seamRows = this.db
+          .prepare(
+            `SELECT * FROM extraction_chunks
+             WHERE document_id = ? AND source_sha256 = ? AND model_id = ? AND prompt_version = ? AND status = 'completed'
+             ORDER BY start_page ASC, end_page ASC`
+          )
+          .all(documentId, doc.sha256, `${latestChunkMeta.model_id}::seam-fuse`, latestChunkMeta.prompt_version) as ChunkRow[];
+        for (const sr of seamRows) {
+          try {
+            const seamOut = ChunkExtractionOutputSchema.parse(JSON.parse(sr.output_json));
+            mergedChunks = mergeSeamFusionChunk({
+              chunkOutputs: mergedChunks,
+              seamLeftPage: sr.start_page,
+              seamRightPage: sr.end_page,
+              seamOutput: seamOut
+            });
+          } catch {
+            // 跳过损坏 seam 缓存
+          }
+        }
+
         const overlapPages = new Set(pages.filter((p) => p.isOverlapSlice).map((p) => p.pageNumber));
         const allProfiles: MemberIdentityProfile[] = this.membersRepo
           .listMembers()
@@ -745,15 +840,16 @@ export class DocumentsRepositoryV4 {
 
         const merged = finalizeChunkOutputs({
           documentId,
-          pageCount: doc.pageCount || pages.length || 1,
+          pageCount: expectedTotalPages,
           overlapPages,
-          chunkOutputs: parsedChunks,
+          chunkOutputs: mergedChunks,
           expectedMember: { id: newMember.id, displayName: newMember.displayName, aliases: newMember.aliases },
           allMembers: allProfiles,
           callsMade: 0
         });
 
         const tx = this.db.transaction(() => {
+          this.jobsRepo.cancelActiveExtractionJobs(documentId, 'REASSIGNED', now);
           this.clearMaterializedFactsForDocument(documentId, now);
 
           if (opts?.addReportedNameAsAlias && merged.identityResolution.reportedName) {
@@ -810,8 +906,9 @@ export class DocumentsRepositoryV4 {
       }
     }
 
-    // 无已完成缓存：分配成员并入队提取
+    // 无已完成缓存：取消旧在途任务，分配新成员并重新入队提取
     const tx = this.db.transaction(() => {
+      this.jobsRepo.cancelActiveExtractionJobs(documentId, 'REASSIGNED', now);
       this.clearMaterializedFactsForDocument(documentId, now);
       this.db
         .prepare("UPDATE documents SET member_id = ?, status = 'queued', error_code = NULL, error_message = NULL, updated_at = ? WHERE id = ?")
@@ -849,7 +946,46 @@ export class DocumentsRepositoryV4 {
     return this.getDocument(documentId)!;
   }
 
-  /** 单条 SQL 级联删除文档及其页图、缓存、任务、化验项、临床叙事与待核项，并清理无引用原件 */
+  private isBlobReferencedByLegacyV3(vaultRelPath: string): boolean {
+    const clean = vaultRelPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const withoutPrefix = clean.startsWith('vault/') ? clean.slice('vault/'.length) : clean;
+    const withPrefix = `vault/${withoutPrefix}`;
+    const candidates: [string, string, string, string] = [
+      withoutPrefix,
+      withPrefix,
+      `/${withoutPrefix}`,
+      `/${withPrefix}`
+    ];
+
+    const dbPaths = new Set<string>([join(this.vault.workspaceDir, 'health.db')]);
+    const receipt = this.jobsRepo.getSetting<{ legacyDbPath?: string; backupDbPath?: string | null }>('legacy_v3_import_receipt');
+    if (receipt?.legacyDbPath) dbPaths.add(receipt.legacyDbPath);
+    if (receipt?.backupDbPath) dbPaths.add(receipt.backupDbPath);
+
+    for (const dbPath of dbPaths) {
+      if (!existsSync(dbPath)) continue;
+      let legacyDb: Database.Database | null = null;
+      try {
+        legacyDb = new Database(dbPath, { readonly: true });
+        const hasSourceObjects = legacyDb
+          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'source_objects' LIMIT 1")
+          .get();
+        if (!hasSourceObjects) continue;
+        const refRow = legacyDb
+          .prepare("SELECT 1 FROM source_objects WHERE REPLACE(vault_relative_path, '\\', '/') IN (?, ?, ?, ?) LIMIT 1")
+          .get(...candidates);
+        if (refRow) return true;
+      } catch {
+        // 既有旧库存在但无法安全只读排查时保守保留共享原件
+        return true;
+      } finally {
+        legacyDb?.close();
+      }
+    }
+    return false;
+  }
+
+  /** 单条 SQL 级联删除文档及其页图、缓存、任务、化验项、临床叙事与待核项，并清理仅被 V4 引用的原件 */
   deleteDocument(documentId: string): boolean {
     const existing = this.getDocument(documentId);
     if (!existing) return false;
@@ -868,7 +1004,7 @@ export class DocumentsRepositoryV4 {
     tx();
 
     this.vault.removeDocumentPages(documentId);
-    if (shouldDeleteBlob) {
+    if (shouldDeleteBlob && !this.isBlobReferencedByLegacyV3(existing.vaultRelPath)) {
       this.vault.removeVaultBlob(existing.vaultRelPath);
     }
     return true;

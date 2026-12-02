@@ -221,9 +221,9 @@ export function BodyHealthMap({ systems, onSelectSystem }: BodyHealthMapProps) {
                   {/* >=44px 等效触摸扩大热区 */}
                   <rect
                     x={pillX - 2}
-                    y={spot.labelY - 24}
+                    y={spot.labelY - 25}
                     width={pillWidth + 4}
-                    height="48"
+                    height="50"
                     rx="16"
                     fill="transparent"
                   />
@@ -304,50 +304,52 @@ export function BodyHealthMap({ systems, onSelectSystem }: BodyHealthMapProps) {
       </div>
 
       <div className="v4-body-map__preview" aria-live="polite">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <span className={`v4-organ-badge v4-organ-badge--${activeSystem.status}`}>
-              <SystemIcon systemId={activeSystem.systemId} size={20} />
+        <div key={activeSystem.systemId} className="v4-panel-enter" style={{ display: 'flex', flexDirection: 'column', gap: 12, flex: 1 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <span className={`v4-organ-badge v4-organ-badge--${activeSystem.status}`}>
+                <SystemIcon systemId={activeSystem.systemId} size={20} />
+              </span>
+              <strong style={{ fontSize: 18, color: 'var(--warm-900)' }}>
+                {SYSTEM_LABELS[activeSystem.systemId] ?? activeSystem.systemId}
+              </strong>
+            </div>
+            <span className={`v4-pill ${systemStatusPillClass(activeSystem.status)}`}>
+              {systemStatusLabel(activeSystem.status)}
             </span>
-            <strong style={{ fontSize: 18, color: 'var(--warm-900)' }}>
-              {SYSTEM_LABELS[activeSystem.systemId] ?? activeSystem.systemId}
-            </strong>
           </div>
-          <span className={`v4-pill ${systemStatusPillClass(activeSystem.status)}`}>
-            {systemStatusLabel(activeSystem.status)}
-          </span>
-        </div>
 
-        <p style={{ margin: 0, fontSize: 16, fontWeight: 600, color: 'var(--warm-900)', lineHeight: 1.55 }}>
-          {activeSystem.headline}
-        </p>
+          <p style={{ margin: 0, fontSize: 16, fontWeight: 600, color: 'var(--warm-900)', lineHeight: 1.55 }}>
+            {activeSystem.headline}
+          </p>
 
-        {activeSystem.keyFacts.length > 0 && (
-          <div className="v4-kv-row">
-            {activeSystem.keyFacts.slice(0, 2).map((fact, idx) => (
-              <span key={idx} className="v4-kv-chip">{shortenChip(fact)}</span>
-            ))}
+          {activeSystem.keyFacts.length > 0 && (
+            <div className="v4-kv-row">
+              {activeSystem.keyFacts.slice(0, 2).map((fact, idx) => (
+                <span key={idx} className="v4-kv-chip">{shortenChip(fact)}</span>
+              ))}
+            </div>
+          )}
+
+          {activeSystem.advice && (
+            <div className="v4-inline-hint">
+              建议：{activeSystem.advice}
+            </div>
+          )}
+
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginTop: 'auto', paddingTop: 4 }}>
+            <span style={{ fontSize: 13, color: 'var(--warm-600)' }}>
+              悬停图标或点击右侧按钮查看详情
+            </span>
+            <button
+              type="button"
+              className="primary-button"
+              style={{ minHeight: 44 }}
+              onClick={() => onSelectSystem(activeSystem.systemId)}
+            >
+              查看图表与依据 <ChevronRight size={17} />
+            </button>
           </div>
-        )}
-
-        {activeSystem.advice && (
-          <div className="v4-inline-hint">
-            建议：{activeSystem.advice}
-          </div>
-        )}
-
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginTop: 'auto', paddingTop: 4 }}>
-          <span style={{ fontSize: 13, color: 'var(--warm-600)' }}>
-            悬停胶囊或圆点切换预览
-          </span>
-          <button
-            type="button"
-            className="primary-button"
-            style={{ minHeight: 44 }}
-            onClick={() => onSelectSystem(activeSystem.systemId)}
-          >
-            查看图表与依据 <ChevronRight size={17} />
-          </button>
         </div>
       </div>
       </div>

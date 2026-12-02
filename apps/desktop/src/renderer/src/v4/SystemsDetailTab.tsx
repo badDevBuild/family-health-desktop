@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Edit3, Sparkles } from 'lucide-react';
+import { ChevronDown, Edit3, RefreshCw, Sparkles } from 'lucide-react';
 import type {
   V4AssessmentSystemView,
   V4ClinicalFindingView,
@@ -22,6 +22,7 @@ import {
   systemStatusLabel,
   systemStatusPillClass
 } from './system-meta.js';
+import { SmoothDisclosure, scrollIntoViewSafe } from './v4-motion.js';
 
 export interface SystemsDetailTabProps {
   overview: V4MemberOverview;
@@ -47,6 +48,13 @@ function splitDatedFact(raw: string): { date: string | null; text: string } {
   return { date: m[1]!, text: m[2]! };
 }
 
+function findingSeverityLabel(sev: V4ClinicalFindingView['severityHint'], needsAttention: boolean): string {
+  if (needsAttention || sev === 'unknown') return '待核对';
+  if (sev === 'urgent') return '建议就医';
+  if (sev === 'attention') return '需关注';
+  return '正常';
+}
+
 export function SystemsDetailTab({
   overview,
   selectedSystemId,
@@ -59,9 +67,9 @@ export function SystemsDetailTab({
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const detailHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const [expandedTextIds, setExpandedTextIds] = useState<Record<string, boolean>>({});
-  const [showFullProse, setShowFullProse] = useState(false);
+  const [proseMemberSystem, setProseMemberSystem] = useState<{ memberId: string; systemId: string } | null>(null);
   const [expandedMetricSystemId, setExpandedMetricSystemId] = useState<string | null>(null);
-  const [highlightedFindingId, setHighlightedFindingId] = useState<string | null>(null);
+  const [highlightedFinding, setHighlightedFinding] = useState<{ memberId: string; id: string } | null>(null);
 
   useEffect(() => {
     if (shouldFocusHeading) {
@@ -135,15 +143,18 @@ export function SystemsDetailTab({
     return (
       <section className="v4-hero-card">
         <h2>暂无分身体系统资料</h2>
-        <p>导入体检报告、化验单或内镜/影像资料后，这里会自动按身体系统呈现指标曲线与检查记录。</p>
+        <p>上传体检报告、化验单或内镜/影像资料后，这里会自动按身体系统呈现指标曲线与检查记录。</p>
       </section>
     );
   }
 
   const activeSlot = slots.find((s) => s.systemId === selectedSystemId) ?? slots[0]!;
+  const showFullProse = proseMemberSystem?.memberId === overview.member.id && proseMemberSystem.systemId === activeSlot.systemId;
+  const highlightedFindingId = highlightedFinding?.memberId === overview.member.id ? highlightedFinding.id : null;
   const sourceLabels = activeSlot.assessment
     ? resolveSourceRefLabels(activeSlot.assessment.sourceRefs, snap?.sourceRefMap, overview.documents)
     : [];
+  const isAssessing = overview.assessmentJobStatus === 'running';
 
   const findSourceLabForPoint = (pt: V4LabTrendPointView, series: V4LabTrendSeriesView): V4LabResultView | undefined => {
     if (pt.sourceLabIds && pt.sourceLabIds.length > 0) {
@@ -183,7 +194,7 @@ export function SystemsDetailTab({
               type="button"
               className={`v4-system-rail__btn ${isActive ? 'is-active' : ''}`}
               onClick={() => {
-                setShowFullProse(false);
+                setProseMemberSystem(null);
                 onSelectSystem(slot.systemId);
               }}
             >
@@ -202,7 +213,7 @@ export function SystemsDetailTab({
         })}
       </nav>
 
-      <div className="v4-system-detail">
+      <div key={activeSlot.systemId} className="v4-system-detail v4-panel-enter">
         {/* 顶部核心结论 + 1 句建议 + 关键依据速览 */}
         <section className="v4-hero-card">
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
@@ -249,36 +260,43 @@ export function SystemsDetailTab({
                 <button
                   type="button"
                   className="text-button"
-                  style={{ minHeight: 44 }}
                   aria-expanded={showFullProse}
                   aria-controls={`v4-sys-prose-${uid}`}
-                  onClick={() => setShowFullProse((v) => !v)}
+                  onClick={() => setProseMemberSystem((cur) =>
+                    cur?.memberId === overview.member.id && cur.systemId === activeSlot.systemId
+                      ? null
+                      : { memberId: overview.member.id, systemId: activeSlot.systemId }
+                  )}
                 >
-                  {showFullProse ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+                  <ChevronDown size={16} className={`v4-chevron ${showFullProse ? 'is-rotated' : ''}`} />
                   {showFullProse ? '收起文字详情' : '展开通俗详解文字与出处'}
                 </button>
-                <div
-                  id={`v4-sys-prose-${uid}`}
-                  hidden={!showFullProse}
-                  className="v4-soft-surface v4-soft-surface--prose"
-                >
-                  <p style={{ margin: 0, lineHeight: 1.75 }}>{activeSlot.assessment.summary}</p>
-                  {sourceLabels.length > 0 && (
-                    <div className="v4-kv-row">
-                      <span style={{ fontSize: 13, color: 'var(--warm-600)', alignSelf: 'center' }}>依据原件：</span>
-                      {sourceLabels.map((lbl) => (
-                        <span key={lbl} className="v4-kv-chip">{lbl}</span>
-                      ))}
-                    </div>
-                  )}
-                </div>
+                <SmoothDisclosure open={showFullProse} id={`v4-sys-prose-${uid}`}>
+                  <div className="v4-soft-surface v4-soft-surface--prose">
+                    <p style={{ margin: 0, lineHeight: 1.75 }}>{activeSlot.assessment.summary}</p>
+                    {sourceLabels.length > 0 && (
+                      <div className="v4-kv-row">
+                        <span style={{ fontSize: 13, color: 'var(--warm-600)', alignSelf: 'center' }}>依据原件：</span>
+                        {sourceLabels.map((lbl) => (
+                          <span key={lbl} className="v4-kv-chip">{lbl}</span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </SmoothDisclosure>
               </div>
             </>
           ) : (
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
               <p style={{ margin: 0 }}>已收集该系统原始记录，点击【更新综合解读】生成图示解读。</p>
-              <button type="button" className="primary-button" onClick={onTriggerAssessment}>
-                <Sparkles size={16} /> 更新综合解读
+              <button
+                type="button"
+                className="primary-button"
+                disabled={isAssessing || overview.member.documentCount === 0}
+                onClick={onTriggerAssessment}
+              >
+                {isAssessing ? <RefreshCw size={16} className="v4-spin" /> : <Sparkles size={16} />}
+                {isAssessing ? '正在更新解读…' : '更新综合解读'}
               </button>
             </div>
           )}
@@ -297,7 +315,7 @@ export function SystemsDetailTab({
                   <button
                     type="button"
                     className="secondary-button"
-                    style={{ minHeight: 44, fontSize: 14 }}
+                    style={{ fontSize: 14 }}
                     aria-expanded={showAllMetrics}
                     aria-controls={`v4-sys-charts-${uid}`}
                     onClick={() => setExpandedMetricSystemId(showAllMetrics ? null : activeSlot.systemId)}
@@ -320,10 +338,10 @@ export function SystemsDetailTab({
                         <button
                           type="button"
                           className="text-button"
-                          style={{ minHeight: 44, fontSize: 14 }}
+                          style={{ fontSize: 14 }}
                           onClick={() => onOpenEditDrawer({ kind: 'lab_result', item: latestLab })}
                         >
-                          核对原图
+                          {latestLab.needsAttention ? '核对原图' : '查看/修改'}
                         </button>
                       )}
                     </div>
@@ -362,14 +380,9 @@ export function SystemsDetailTab({
                     aria-pressed={isNodeActive}
                     aria-controls={cardId}
                     onClick={() => {
-                      setHighlightedFindingId(f.id);
+                      setHighlightedFinding({ memberId: overview.member.id, id: f.id });
                       setExpandedTextIds((prev) => ({ ...prev, [f.id]: true }));
-                      const cardEl = document.getElementById(cardId);
-                      if (cardEl && typeof cardEl.scrollIntoView === 'function') {
-                        const reduceMotion = typeof window !== 'undefined'
-                          && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-                        cardEl.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'nearest' });
-                      }
+                      scrollIntoViewSafe(document.getElementById(cardId));
                     }}
                   >
                     <span className={`v4-dot v4-dot--${f.severityHint === 'urgent' ? 'urgent' : f.severityHint === 'attention' ? 'attention' : 'normal'}`} />
@@ -396,21 +409,21 @@ export function SystemsDetailTab({
                         <strong style={{ fontSize: 16 }}>{f.title}</strong>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <span className={`v4-pill ${f.severityHint === 'urgent' ? 'v4-pill--urgent' : f.severityHint === 'attention' ? 'v4-pill--attention' : 'v4-pill--normal'}`}>
-                          {f.severityHint === 'urgent' ? '建议就医' : f.severityHint === 'attention' ? '需关注' : f.severityHint === 'normal' ? '未见异常' : '待核'}
+                        <span className={`v4-pill ${f.severityHint === 'urgent' ? 'v4-pill--urgent' : f.needsAttention || f.severityHint === 'attention' || f.severityHint === 'unknown' ? 'v4-pill--attention' : 'v4-pill--normal'}`}>
+                          {findingSeverityLabel(f.severityHint, f.needsAttention)}
                         </span>
                         <button
                           type="button"
                           className="secondary-button"
-                          style={{ minHeight: 44, fontSize: 14 }}
+                          style={{ fontSize: 14 }}
                           onClick={() => onOpenEditDrawer({ kind: 'clinical_finding', item: f })}
                         >
-                          <Edit3 size={14} /> 对照原图
+                          <Edit3 size={14} /> {f.needsAttention ? '核对原图' : '查看/修改'}
                         </button>
                       </div>
                     </div>
 
-                    <p style={{ margin: 0, fontSize: 15, color: 'var(--warm-900)', lineHeight: 1.6 }}>
+                    <p style={{ margin: 0, fontSize: 16, color: 'var(--warm-900)', lineHeight: 1.65 }}>
                       <strong>结论：</strong>{summaryLine}
                     </p>
 
@@ -419,17 +432,20 @@ export function SystemsDetailTab({
                         <button
                           type="button"
                           className="text-button"
-                          style={{ minHeight: 44, fontSize: 14, padding: 0 }}
+                          style={{ fontSize: 14, padding: 0 }}
                           aria-expanded={isExpanded}
                           aria-controls={detailBodyId}
                           onClick={() => setExpandedTextIds((prev) => ({ ...prev, [f.id]: !prev[f.id] }))}
                         >
+                          <ChevronDown size={15} className={`v4-chevron ${isExpanded ? 'is-rotated' : ''}`} />
                           {isExpanded ? '收起检查所见' : '查看完整检查所见与建议'}
                         </button>
-                        <div id={detailBodyId} hidden={!isExpanded} className="v4-finding-extra">
-                          <div><strong>检查所见：</strong>{f.findings}</div>
-                          {f.recommendations && <div><strong>原建议：</strong>{f.recommendations}</div>}
-                        </div>
+                        <SmoothDisclosure open={isExpanded} id={detailBodyId}>
+                          <div className="v4-finding-extra">
+                            <div><strong>检查所见：</strong>{f.findings}</div>
+                            {f.recommendations && <div><strong>原建议：</strong>{f.recommendations}</div>}
+                          </div>
+                        </SmoothDisclosure>
                       </div>
                     )}
                   </article>

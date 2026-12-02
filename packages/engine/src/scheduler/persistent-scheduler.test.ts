@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCanvas } from '@napi-rs/canvas';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ChunkExtractionOutputSchema,
   EXTRACTION_PROMPT_VERSION,
@@ -12,6 +12,7 @@ import {
   type SchedulerEvent,
   type StructuredRequest
 } from '@engine';
+import { DirectHttpModelClient } from '../ai/http-sse-driver.js';
 import { createSchedulerStoreAdapter, openV4HealthStore } from '@storage';
 
 const tempDirs: string[] = [];
@@ -102,9 +103,9 @@ describe('PersistentV4Scheduler SQLite 队列：独立隔离、429 恢复、wait
             return {
               data: req.schema.parse({
                 overview: { headline: '血脂需关注', summary: '低密度脂蛋白胆固醇 4.0 mmol/L 偏高，血糖平稳。', limitations: [] },
-                systems: [{ systemId: 'cardiovascular', status: 'attention', headline: '血脂关注', summary: '建议复查或咨询医生', keyFacts: [], sourceRefs: [] }],
+                systems: [{ systemId: 'cardiovascular', status: 'attention', headline: '血脂关注', summary: '建议复查或咨询医生', keyFacts: [], sourceRefs: ['D1'] }],
                 crossSystemInsights: [],
-                actions: [{ id: 'a1', domain: 'review', isTopPriority: true, title: '咨询心内科医生', firstStep: '携带化验单就诊', timing: '2周内', sourceRefs: [] }]
+                actions: [{ id: 'a1', domain: 'review', isTopPriority: true, title: '咨询心内科医生', firstStep: '携带化验单就诊', timing: '2周内', sourceRefs: ['D1'] }]
               }),
               modelId: 'mock-m',
               latencyMs: 5,
@@ -236,6 +237,289 @@ describe('PersistentV4Scheduler SQLite 队列：独立隔离、429 恢复、wait
       expect(store.documents.getDocument(tallDoc.id)!.status).toBe('ready');
       expect(store.facts.listLabResults(member.id)).toHaveLength(1);
     } finally {
+      store.close();
+    }
+  });
+
+  it('综合解读进行到 Step B 前若收到 AbortSignal，立即中止不再向旧客户端发起复核并重入 retry_wait', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'v4-assess-abort-'));
+    tempDirs.push(dir);
+    const store = openV4HealthStore({ workspaceDir: dir });
+
+    try {
+      const member = store.members.createMember({ id: 'm-ab', displayName: '成员甲', relation: '本人' });
+      store.documents.ingestDocument({
+        id: 'doc-ab',
+        memberId: member.id,
+        bytes: makePng('Lab Sample'),
+        displayName: 'ab.png'
+      });
+      store.db.prepare("UPDATE documents SET status = 'ready' WHERE id = 'doc-ab'").run();
+      store.db.prepare("DELETE FROM extraction_jobs WHERE document_id = 'doc-ab'").run();
+      store.jobs.scheduleDebouncedAssessment(member.id, 1, 0);
+
+      const ac = new AbortController();
+      const purposesCalled: string[] = [];
+      const client: ModelClient = {
+        channelKey: 'mock:old',
+        recipient: 'Old',
+        defaultConcurrency: 1,
+        async checkConnection() {
+          return { ok: true, latencyMs: 1, recipient: 'Old', modelId: 'm', message: 'ok' };
+        },
+        async generateStructured<T>(req: StructuredRequest<T>) {
+          purposesCalled.push(req.purpose);
+          if (req.purpose === 'assess') {
+            // Step A 结束后外部立刻取消信号，Step B 不得再发往旧端点
+            ac.abort();
+            return {
+              data: req.schema.parse({
+                overview: { headline: 'ok', summary: 'ok', limitations: [] },
+                systems: [],
+                crossSystemInsights: [],
+                actions: []
+              }),
+              modelId: 'm',
+              latencyMs: 1,
+              httpCallsMade: 1
+            };
+          }
+          throw new Error(`Unexpected call after abort: ${req.purpose}`);
+        }
+      };
+
+      const scheduler = new PersistentV4Scheduler({
+        store: createSchedulerStoreAdapter(store),
+        extractClient: client,
+        enableAssessment: true
+      });
+      await scheduler.runOnePass(ac.signal);
+
+      expect(purposesCalled).toEqual(['assess']);
+      const jobs = store.jobs.listAssessmentJobs(member.id);
+      expect(jobs).toHaveLength(1);
+      expect(jobs[0]!.status).toBe('retry_wait');
+    } finally {
+      store.close();
+    }
+  });
+
+  it('临时目录创建失败时立即停止心跳续租并收尾失败，不留下卡死 running 任务', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'v4-sched-tmpfail-'));
+    tempDirs.push(dir);
+    const store = openV4HealthStore({ workspaceDir: join(dir, 'ws') });
+    const origTmp = process.env.TMPDIR;
+    let renews = 0;
+    try {
+      const member = store.members.createMember({ displayName: '王五', relation: '本人' });
+      store.documents.ingestDocument({
+        id: 'doc-tmpfail',
+        memberId: member.id,
+        bytes: makePng('TmpFail'),
+        displayName: 'tmpfail.png'
+      });
+      const baseAdapter = createSchedulerStoreAdapter(store);
+      const client: ModelClient = {
+        channelKey: 'mock:tmpfail',
+        recipient: 'Mock',
+        defaultConcurrency: 1,
+        async checkConnection() {
+          return { ok: true, latencyMs: 1, recipient: 'Mock', modelId: 'm', message: 'ok' };
+        },
+        async generateStructured<T>(req: StructuredRequest<T>) {
+          return { data: req.schema.parse({}), modelId: 'm', latencyMs: 1, httpCallsMade: 0 };
+        }
+      };
+
+      process.env.TMPDIR = join(dir, 'nonexistent-parent-dir');
+      const scheduler = new PersistentV4Scheduler({
+        store: {
+          ...baseAdapter,
+          renewExtractionLease(...args) {
+            renews += 1;
+            return baseAdapter.renewExtractionLease(...args);
+          }
+        },
+        extractClient: client,
+        leaseHeartbeatMs: 25
+      });
+
+      await scheduler.runOnePass();
+      await new Promise((r) => setTimeout(r, 80));
+
+      const jobs = store.jobs.listExtractionJobs('doc-tmpfail');
+      expect(jobs).toHaveLength(1);
+      expect(jobs[0]!.status).toBe('failed');
+      expect(renews).toBe(0);
+    } finally {
+      if (origTmp === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = origTmp;
+      store.close();
+    }
+  });
+
+  it('准备阶段后若租约已失活，绝不写入预览页也不发起任何提取模型请求', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'v4-sched-lease-zero-call-'));
+    tempDirs.push(dir);
+    const store = openV4HealthStore({ workspaceDir: join(dir, 'ws') });
+    let modelCalls = 0;
+    try {
+      const member = store.members.createMember({ displayName: '赵六', relation: '本人' });
+      store.documents.ingestDocument({
+        id: 'doc-lease-zero',
+        memberId: member.id,
+        bytes: makePng('ZeroCall'),
+        displayName: 'zero-call.png'
+      });
+      const baseAdapter = createSchedulerStoreAdapter(store);
+      const client: ModelClient = {
+        channelKey: 'mock:zero-call',
+        recipient: 'Mock',
+        defaultConcurrency: 1,
+        async checkConnection() {
+          return { ok: true, latencyMs: 1, recipient: 'Mock', modelId: 'm', message: 'ok' };
+        },
+        async generateStructured<T>(req: StructuredRequest<T>) {
+          modelCalls += 1;
+          return { data: req.schema.parse({}), modelId: 'm', latencyMs: 1, httpCallsMade: 1 };
+        }
+      };
+
+      const scheduler = new PersistentV4Scheduler({
+        store: {
+          ...baseAdapter,
+          hasActiveExtractionLease() {
+            return false;
+          }
+        },
+        extractClient: client
+      });
+
+      await scheduler.runOnePass();
+      expect(modelCalls).toBe(0);
+      expect(store.documents.listDocumentPages('doc-lease-zero')).toEqual([]);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('真实 DirectHttpModelClient 在异步编码图片后发送 HTTP 前若租约失活，立即拦截且零次 fetch 调用', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'v4-sched-http-before-send-'));
+    tempDirs.push(dir);
+    const store = openV4HealthStore({ workspaceDir: join(dir, 'ws') });
+    let fetchCalls = 0;
+    try {
+      const member = store.members.createMember({ displayName: '孙七', relation: '本人' });
+      store.documents.ingestDocument({
+        id: 'doc-http-lease-race',
+        memberId: member.id,
+        bytes: makePng('EncodeRace'),
+        displayName: 'encode-race.png'
+      });
+      const baseAdapter = createSchedulerStoreAdapter(store);
+      const httpClient = new DirectHttpModelClient({
+        protocol: 'openai_compatible',
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'test-key-secret',
+        model: 'gpt-4o',
+        defaultConcurrency: 1,
+        fetchImpl: async () => {
+          fetchCalls += 1;
+          return new Response('{}', { status: 200 });
+        }
+      });
+
+      let leaseChecks = 0;
+      const scheduler = new PersistentV4Scheduler({
+        store: {
+          ...baseAdapter,
+          hasActiveExtractionLease(...args) {
+            leaseChecks += 1;
+            // 前 4 次检查（含 generateStructured 入口与编码前 beforeSend）均通过；第 5 次处于异步图片编码完成、临近 fetch 前，模拟此时失租
+            if (leaseChecks >= 5) {
+              return false;
+            }
+            return baseAdapter.hasActiveExtractionLease!(...args);
+          }
+        },
+        extractClient: httpClient
+      });
+
+      await scheduler.runOnePass();
+      expect(leaseChecks).toBe(5);
+      expect(fetchCalls).toBe(0);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('序列化请求体期间租约失效时，最终 beforeSend 必须拦截且绝不触发 fetch 或重试', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'v4-sched-http-stringify-race-'));
+    tempDirs.push(dir);
+    const store = openV4HealthStore({ workspaceDir: join(dir, 'ws') });
+    let fetchCalls = 0;
+    let leaseActive = true;
+    let capturedAbortErr: unknown = null;
+    const realStringify = JSON.stringify.bind(JSON);
+    const stringifySpy = vi.spyOn(JSON, 'stringify').mockImplementation(((value: unknown, ...rest: unknown[]) => {
+      if (value && typeof value === 'object' && 'messages' in (value as Record<string, unknown>)) {
+        leaseActive = false;
+      }
+      return realStringify(value, ...(rest as [never?, never?]));
+    }) as typeof JSON.stringify);
+
+    try {
+      const member = store.members.createMember({ displayName: '周八', relation: '本人' });
+      store.documents.ingestDocument({
+        id: 'doc-http-stringify-race',
+        memberId: member.id,
+        bytes: makePng('StringifyRace'),
+        displayName: 'stringify-race.png'
+      });
+      const baseAdapter = createSchedulerStoreAdapter(store);
+      const rawHttpClient = new DirectHttpModelClient({
+        protocol: 'openai_compatible',
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'test-key-secret',
+        model: 'gpt-4o',
+        defaultConcurrency: 1,
+        fetchImpl: async () => {
+          fetchCalls += 1;
+          return new Response('{}', { status: 200 });
+        }
+      });
+      const trackedClient: ModelClient = {
+        channelKey: rawHttpClient.channelKey,
+        recipient: rawHttpClient.recipient,
+        defaultConcurrency: rawHttpClient.defaultConcurrency,
+        checkConnection: () => rawHttpClient.checkConnection(),
+        generateStructured: async (req) => {
+          try {
+            return await rawHttpClient.generateStructured(req);
+          } catch (err) {
+            capturedAbortErr = err;
+            throw err;
+          }
+        }
+      };
+
+      const scheduler = new PersistentV4Scheduler({
+        store: {
+          ...baseAdapter,
+          hasActiveExtractionLease(...args) {
+            if (!leaseActive) return false;
+            return baseAdapter.hasActiveExtractionLease!(...args);
+          }
+        },
+        extractClient: trackedClient
+      });
+
+      await scheduler.runOnePass();
+      expect(fetchCalls).toBe(0);
+      expect(capturedAbortErr).toBeInstanceOf(ModelError);
+      expect((capturedAbortErr as ModelError).retryable).toBe(false);
+    } finally {
+      stringifySpy.mockRestore();
       store.close();
     }
   });

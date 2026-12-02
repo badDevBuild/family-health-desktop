@@ -2,6 +2,11 @@ import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { JobStatus } from '@engine';
 
+export interface JobLeaseFence {
+  leaseOwner: string;
+  attemptCount: number;
+}
+
 export interface ExtractionJobRecordV4 {
   id: string;
   documentId: string;
@@ -181,18 +186,57 @@ export class JobsRepositoryV4 {
     return claimed;
   }
 
-  renewExtractionLease(jobId: string, workerId: string, leaseMs = 90_000): boolean {
+  hasActiveExtractionLease(jobId: string, fence: JobLeaseFence, nowIso = new Date().toISOString()): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM extraction_jobs
+         WHERE id = ? AND status = 'running' AND lease_owner = ? AND attempt_count = ?
+           AND lease_expires_at IS NOT NULL AND lease_expires_at > ?`
+      )
+      .get(jobId, fence.leaseOwner, fence.attemptCount, nowIso);
+    return Boolean(row);
+  }
+
+  hasActiveAssessmentLease(jobId: string, fence: JobLeaseFence, nowIso = new Date().toISOString()): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM assessment_jobs
+         WHERE id = ? AND status = 'running' AND lease_owner = ? AND attempt_count = ?
+           AND lease_expires_at IS NOT NULL AND lease_expires_at > ?`
+      )
+      .get(jobId, fence.leaseOwner, fence.attemptCount, nowIso);
+    return Boolean(row);
+  }
+
+  renewExtractionLease(jobId: string, workerId: string, leaseMs = 90_000, attemptCount?: number): boolean {
     const now = new Date().toISOString();
     const leaseExpires = new Date(Date.now() + leaseMs).toISOString();
-    const res = this.db
-      .prepare("UPDATE extraction_jobs SET lease_expires_at = ?, updated_at = ? WHERE id = ? AND status = 'running' AND lease_owner = ?")
-      .run(leaseExpires, now, jobId, workerId);
+    const res = attemptCount !== undefined
+      ? this.db
+          .prepare(
+            `UPDATE extraction_jobs SET lease_expires_at = ?, updated_at = ?
+             WHERE id = ? AND status = 'running' AND lease_owner = ? AND attempt_count = ?
+               AND lease_expires_at IS NOT NULL AND lease_expires_at > ?`
+          )
+          .run(leaseExpires, now, jobId, workerId, attemptCount, now)
+      : this.db
+          .prepare(
+            `UPDATE extraction_jobs SET lease_expires_at = ?, updated_at = ?
+             WHERE id = ? AND status = 'running' AND lease_owner = ?
+               AND lease_expires_at IS NOT NULL AND lease_expires_at > ?`
+          )
+          .run(leaseExpires, now, jobId, workerId, now);
     return res.changes > 0;
   }
 
-  completeExtractionJob(jobId: string, callsMadeDelta: number): void {
-    const now = new Date().toISOString();
-    this.db
+  completeExtractionJob(
+    jobId: string,
+    callsMadeDelta: number,
+    fence: JobLeaseFence,
+    nowIso = new Date().toISOString()
+  ): boolean {
+    const now = nowIso;
+    const res = this.db
       .prepare(
         `UPDATE extraction_jobs SET
           status = 'succeeded',
@@ -201,51 +245,156 @@ export class JobsRepositoryV4 {
           lease_expires_at = NULL,
           finished_at = ?,
           updated_at = ?
-        WHERE id = ?`
+        WHERE id = ? AND status = 'running' AND lease_owner = ? AND attempt_count = ?
+          AND lease_expires_at IS NOT NULL AND lease_expires_at > ?`
       )
-      .run(Math.max(0, callsMadeDelta), now, now, jobId);
+      .run(Math.max(0, callsMadeDelta), now, now, jobId, fence.leaseOwner, fence.attemptCount, now);
+    return res.changes > 0;
   }
 
-  scheduleExtractionRetry(jobId: string, delayMs: number, callsMadeDelta: number, errorCode: string, errorMessage: string): void {
+  scheduleExtractionRetry(
+    jobId: string,
+    delayMs: number,
+    callsMadeDelta: number,
+    errorCode: string,
+    errorMessage: string,
+    fence: JobLeaseFence
+  ): boolean {
     const nowMs = Date.now();
     const now = new Date(nowMs).toISOString();
     const nextRetryAt = new Date(nowMs + Math.max(0, delayMs)).toISOString();
-    this.db
-      .prepare(
-        `UPDATE extraction_jobs SET
-          status = 'retry_wait',
-          calls_made = calls_made + ?,
-          next_retry_at = ?,
-          lease_owner = NULL,
-          lease_expires_at = NULL,
-          error_code = ?,
-          error_message = ?,
-          updated_at = ?
-        WHERE id = ?`
-      )
-      .run(Math.max(0, callsMadeDelta), nextRetryAt, errorCode, errorMessage, now, jobId);
+    let updated = false;
+    const tx = this.db.transaction(() => {
+      const res = this.db
+        .prepare(
+          `UPDATE extraction_jobs SET
+            status = 'retry_wait',
+            calls_made = calls_made + ?,
+            next_retry_at = ?,
+            lease_owner = NULL,
+            lease_expires_at = NULL,
+            error_code = ?,
+            error_message = ?,
+            updated_at = ?
+          WHERE id = ? AND status = 'running' AND lease_owner = ? AND attempt_count = ?
+            AND lease_expires_at IS NOT NULL AND lease_expires_at > ?`
+        )
+        .run(Math.max(0, callsMadeDelta), nextRetryAt, errorCode, errorMessage, now, jobId, fence.leaseOwner, fence.attemptCount, now);
+      updated = res.changes > 0;
+      if (updated && errorCode === 'ABORTED') {
+        this.db
+          .prepare(
+            `UPDATE documents SET
+              status = 'queued',
+              updated_at = ?
+            WHERE id = (SELECT document_id FROM extraction_jobs WHERE id = ?)
+              AND status = 'extracting'`
+          )
+          .run(now, jobId);
+      }
+    });
+    tx();
+    return updated;
   }
 
-  parkExtractionWaitingAuth(jobId: string, callsMadeDelta: number, errorCode: string, errorMessage: string): void {
-    const now = new Date().toISOString();
-    this.db
+  /** 文档改归成员后取消既有活跃提取任务，防止旧在途任务继续回写或抢占队列 */
+  cancelActiveExtractionJobs(documentId: string, reasonCode = 'REASSIGNED', nowIso = new Date().toISOString()): number {
+    const res = this.db
       .prepare(
         `UPDATE extraction_jobs SET
-          status = 'waiting_auth',
+          status = 'failed',
+          lease_owner = NULL,
+          lease_expires_at = NULL,
+          next_retry_at = NULL,
+          error_code = ?,
+          error_message = '文档归属成员已变更，已取消旧归属提取任务',
+          finished_at = ?,
+          updated_at = ?
+        WHERE document_id = ? AND status IN ('queued', 'running', 'retry_wait', 'waiting_auth')`
+      )
+      .run(reasonCode, nowIso, nowIso, documentId);
+    return res.changes;
+  }
+
+  /** 仅结束已失效的单个旧归属提取任务，不波及改归后新成员并发启动的任务与文档状态 */
+  finalizeReassignedExtractionJob(
+    jobId: string,
+    callsMadeDelta: number,
+    fence: JobLeaseFence,
+    nowIso = new Date().toISOString()
+  ): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE extraction_jobs SET
+          status = 'failed',
           calls_made = calls_made + ?,
           lease_owner = NULL,
           lease_expires_at = NULL,
-          error_code = ?,
-          error_message = ?,
+          next_retry_at = NULL,
+          error_code = 'REASSIGNED',
+          error_message = '文档已改归其他成员，忽略旧归属回包',
+          finished_at = ?,
           updated_at = ?
-        WHERE id = ?`
+        WHERE id = ? AND status = 'running' AND lease_owner = ? AND attempt_count = ?
+          AND lease_expires_at IS NOT NULL AND lease_expires_at > ?`
       )
-      .run(Math.max(0, callsMadeDelta), errorCode, errorMessage, now, jobId);
+      .run(Math.max(0, callsMadeDelta), nowIso, nowIso, jobId, fence.leaseOwner, fence.attemptCount, nowIso);
+    return res.changes > 0;
   }
 
-  parkAssessmentWaitingAuth(jobId: string, callsMadeDelta: number, errorCode: string, errorMessage: string): void {
+  parkExtractionWaitingAuth(
+    jobId: string,
+    callsMadeDelta: number,
+    errorCode: string,
+    errorMessage: string,
+    fence: JobLeaseFence
+  ): boolean {
     const now = new Date().toISOString();
-    this.db
+    let parked = false;
+    const tx = this.db.transaction(() => {
+      const res = this.db
+        .prepare(
+          `UPDATE extraction_jobs SET
+            status = 'waiting_auth',
+            calls_made = calls_made + ?,
+            lease_owner = NULL,
+            lease_expires_at = NULL,
+            error_code = ?,
+            error_message = ?,
+            updated_at = ?
+          WHERE id = ? AND status = 'running' AND lease_owner = ? AND attempt_count = ?
+            AND lease_expires_at IS NOT NULL AND lease_expires_at > ?`
+        )
+        .run(Math.max(0, callsMadeDelta), errorCode, errorMessage, now, jobId, fence.leaseOwner, fence.attemptCount, now);
+      parked = res.changes > 0;
+      if (parked) {
+        // 挂起鉴权时立刻解除文档上的“读取中”转圈状态，清晰提示需检查模型授权
+        this.db
+          .prepare(
+            `UPDATE documents SET
+              status = 'queued',
+              error_code = ?,
+              error_message = ?,
+              updated_at = ?
+            WHERE id = (SELECT document_id FROM extraction_jobs WHERE id = ?)
+              AND status = 'extracting'`
+          )
+          .run(errorCode, errorMessage, now, jobId);
+      }
+    });
+    tx();
+    return parked;
+  }
+
+  parkAssessmentWaitingAuth(
+    jobId: string,
+    callsMadeDelta: number,
+    errorCode: string,
+    errorMessage: string,
+    fence: JobLeaseFence
+  ): boolean {
+    const now = new Date().toISOString();
+    const res = this.db
       .prepare(
         `UPDATE assessment_jobs SET
           status = 'waiting_auth',
@@ -255,14 +404,23 @@ export class JobsRepositoryV4 {
           error_code = ?,
           error_message = ?,
           updated_at = ?
-        WHERE id = ?`
+        WHERE id = ? AND status = 'running' AND lease_owner = ? AND attempt_count = ?
+          AND lease_expires_at IS NOT NULL AND lease_expires_at > ?`
       )
-      .run(Math.max(0, callsMadeDelta), errorCode, errorMessage, now, jobId);
+      .run(Math.max(0, callsMadeDelta), errorCode, errorMessage, now, jobId, fence.leaseOwner, fence.attemptCount, now);
+    return res.changes > 0;
   }
 
   resumeWaitingAuthJobs(): number {
     const now = new Date().toISOString();
     const tx = this.db.transaction(() => {
+      this.db
+        .prepare(
+          `UPDATE documents SET error_code = NULL, error_message = NULL, updated_at = ?
+           WHERE id IN (SELECT document_id FROM extraction_jobs WHERE status = 'waiting_auth')
+             AND status = 'queued'`
+        )
+        .run(now);
       const extRes = this.db
         .prepare("UPDATE extraction_jobs SET status = 'queued', error_code = NULL, error_message = NULL, updated_at = ? WHERE status = 'waiting_auth'")
         .run(now);
@@ -274,10 +432,18 @@ export class JobsRepositoryV4 {
     return tx();
   }
 
-  failExtractionJob(jobId: string, documentId: string, callsMadeDelta: number, errorCode: string, errorMessage: string): void {
+  failExtractionJob(
+    jobId: string,
+    documentId: string,
+    callsMadeDelta: number,
+    errorCode: string,
+    errorMessage: string,
+    fence: JobLeaseFence
+  ): boolean {
     const now = new Date().toISOString();
+    let failed = false;
     const tx = this.db.transaction(() => {
-      this.db
+      const res = this.db
         .prepare(
           `UPDATE extraction_jobs SET
             status = 'failed',
@@ -288,15 +454,19 @@ export class JobsRepositoryV4 {
             error_message = ?,
             finished_at = ?,
             updated_at = ?
-          WHERE id = ?`
+          WHERE id = ? AND status = 'running' AND lease_owner = ? AND attempt_count = ?
+            AND lease_expires_at IS NOT NULL AND lease_expires_at > ?`
         )
-        .run(Math.max(0, callsMadeDelta), errorCode, errorMessage, now, now, jobId);
-
-      this.db
-        .prepare("UPDATE documents SET status = 'failed', error_code = ?, error_message = ?, updated_at = ? WHERE id = ?")
-        .run(errorCode, errorMessage, now, documentId);
+        .run(Math.max(0, callsMadeDelta), errorCode, errorMessage, now, now, jobId, fence.leaseOwner, fence.attemptCount, now);
+      failed = res.changes > 0;
+      if (failed) {
+        this.db
+          .prepare("UPDATE documents SET status = 'failed', error_code = ?, error_message = ?, updated_at = ? WHERE id = ? AND status = 'extracting'")
+          .run(errorCode, errorMessage, now, documentId);
+      }
     });
     tx();
+    return failed;
   }
 
   cancelExtractionJob(jobId: string): void {
@@ -437,36 +607,81 @@ export class JobsRepositoryV4 {
     return claimed;
   }
 
-  renewAssessmentLease(jobId: string, workerId: string, leaseMs = 180_000): boolean {
+  renewAssessmentLease(jobId: string, workerId: string, leaseMs = 180_000, attemptCount?: number): boolean {
     const now = new Date().toISOString();
     const leaseExpires = new Date(Date.now() + leaseMs).toISOString();
-    const res = this.db
-      .prepare("UPDATE assessment_jobs SET lease_expires_at = ?, updated_at = ? WHERE id = ? AND status = 'running' AND lease_owner = ?")
-      .run(leaseExpires, now, jobId, workerId);
+    const res = attemptCount !== undefined
+      ? this.db
+          .prepare(
+            `UPDATE assessment_jobs SET lease_expires_at = ?, updated_at = ?
+             WHERE id = ? AND status = 'running' AND lease_owner = ? AND attempt_count = ?
+               AND lease_expires_at IS NOT NULL AND lease_expires_at > ?`
+          )
+          .run(leaseExpires, now, jobId, workerId, attemptCount, now)
+      : this.db
+          .prepare(
+            `UPDATE assessment_jobs SET lease_expires_at = ?, updated_at = ?
+             WHERE id = ? AND status = 'running' AND lease_owner = ?
+               AND lease_expires_at IS NOT NULL AND lease_expires_at > ?`
+          )
+          .run(leaseExpires, now, jobId, workerId, now);
     return res.changes > 0;
   }
 
-  completeAssessmentJob(jobId: string, callsMadeDelta: number): void {
-    const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `UPDATE assessment_jobs SET
-          status = 'succeeded',
-          calls_made = calls_made + ?,
-          lease_owner = NULL,
-          lease_expires_at = NULL,
-          finished_at = ?,
-          updated_at = ?
-        WHERE id = ?`
-      )
-      .run(Math.max(0, callsMadeDelta), now, now, jobId);
+  completeAssessmentJob(
+    jobId: string,
+    callsMadeDelta: number,
+    fence: JobLeaseFence,
+    completedDataVersion?: number,
+    nowIso = new Date().toISOString()
+  ): boolean {
+    const now = nowIso;
+    let updated = false;
+    const tx = this.db.transaction(() => {
+      const existing = this.db
+        .prepare('SELECT member_id, trigger_data_version FROM assessment_jobs WHERE id = ?')
+        .get(jobId) as { member_id: string; trigger_data_version: number } | undefined;
+      const res = this.db
+        .prepare(
+          `UPDATE assessment_jobs SET
+            status = 'succeeded',
+            calls_made = calls_made + ?,
+            lease_owner = NULL,
+            lease_expires_at = NULL,
+            finished_at = ?,
+            updated_at = ?
+          WHERE id = ? AND status = 'running' AND lease_owner = ? AND attempt_count = ?
+            AND lease_expires_at IS NOT NULL AND lease_expires_at > ?`
+        )
+        .run(Math.max(0, callsMadeDelta), now, now, jobId, fence.leaseOwner, fence.attemptCount, now);
+      updated = res.changes > 0;
+
+      if (updated && existing && completedDataVersion !== undefined) {
+        const memberRow = this.db
+          .prepare('SELECT data_version FROM members WHERE id = ?')
+          .get(existing.member_id) as { data_version: number } | undefined;
+        const latestVersion = Math.max(existing.trigger_data_version, memberRow?.data_version ?? 0);
+        if (latestVersion > completedDataVersion) {
+          this.scheduleDebouncedAssessment(existing.member_id, latestVersion, 0, now);
+        }
+      }
+    });
+    tx();
+    return updated;
   }
 
-  scheduleAssessmentRetry(jobId: string, delayMs: number, callsMadeDelta: number, errorCode: string, errorMessage: string): void {
+  scheduleAssessmentRetry(
+    jobId: string,
+    delayMs: number,
+    callsMadeDelta: number,
+    errorCode: string,
+    errorMessage: string,
+    fence: JobLeaseFence
+  ): boolean {
     const nowMs = Date.now();
     const now = new Date(nowMs).toISOString();
     const nextRetryAt = new Date(nowMs + Math.max(0, delayMs)).toISOString();
-    this.db
+    const res = this.db
       .prepare(
         `UPDATE assessment_jobs SET
           status = 'retry_wait',
@@ -477,27 +692,56 @@ export class JobsRepositoryV4 {
           error_code = ?,
           error_message = ?,
           updated_at = ?
-        WHERE id = ?`
+        WHERE id = ? AND status = 'running' AND lease_owner = ? AND attempt_count = ?
+          AND lease_expires_at IS NOT NULL AND lease_expires_at > ?`
       )
-      .run(Math.max(0, callsMadeDelta), nextRetryAt, errorCode, errorMessage, now, jobId);
+      .run(Math.max(0, callsMadeDelta), nextRetryAt, errorCode, errorMessage, now, jobId, fence.leaseOwner, fence.attemptCount, now);
+    return res.changes > 0;
   }
 
-  failAssessmentJob(jobId: string, callsMadeDelta: number, errorCode: string, errorMessage: string): void {
+  failAssessmentJob(
+    jobId: string,
+    callsMadeDelta: number,
+    errorCode: string,
+    errorMessage: string,
+    fence: JobLeaseFence,
+    failedDataVersion?: number
+  ): boolean {
     const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `UPDATE assessment_jobs SET
-          status = 'failed',
-          calls_made = calls_made + ?,
-          lease_owner = NULL,
-          lease_expires_at = NULL,
-          error_code = ?,
-          error_message = ?,
-          finished_at = ?,
-          updated_at = ?
-        WHERE id = ?`
-      )
-      .run(Math.max(0, callsMadeDelta), errorCode, errorMessage, now, now, jobId);
+    let updated = false;
+    const tx = this.db.transaction(() => {
+      const existing = this.db
+        .prepare('SELECT member_id, trigger_data_version FROM assessment_jobs WHERE id = ?')
+        .get(jobId) as { member_id: string; trigger_data_version: number } | undefined;
+      const res = this.db
+        .prepare(
+          `UPDATE assessment_jobs SET
+            status = 'failed',
+            calls_made = calls_made + ?,
+            lease_owner = NULL,
+            lease_expires_at = NULL,
+            error_code = ?,
+            error_message = ?,
+            finished_at = ?,
+            updated_at = ?
+          WHERE id = ? AND status = 'running' AND lease_owner = ? AND attempt_count = ?
+            AND lease_expires_at IS NOT NULL AND lease_expires_at > ?`
+        )
+        .run(Math.max(0, callsMadeDelta), errorCode, errorMessage, now, now, jobId, fence.leaseOwner, fence.attemptCount, now);
+      updated = res.changes > 0;
+
+      if (updated && existing && failedDataVersion !== undefined) {
+        const memberRow = this.db
+          .prepare('SELECT data_version FROM members WHERE id = ?')
+          .get(existing.member_id) as { data_version: number } | undefined;
+        const latestVersion = Math.max(existing.trigger_data_version, memberRow?.data_version ?? 0);
+        if (latestVersion > failedDataVersion) {
+          this.scheduleDebouncedAssessment(existing.member_id, latestVersion, 0, now);
+        }
+      }
+    });
+    tx();
+    return updated;
   }
 
   requeueExpiredAssessmentLeases(nowIso = new Date().toISOString()): number {

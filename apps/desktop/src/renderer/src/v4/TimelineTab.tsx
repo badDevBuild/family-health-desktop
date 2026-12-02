@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { CalendarClock, ChevronDown, ChevronRight, Edit3 } from 'lucide-react';
+import { CalendarClock, ChevronDown, Edit3 } from 'lucide-react';
 import type {
   V4ClinicalFindingView,
   V4LabResultView,
@@ -8,7 +8,14 @@ import type {
   V4MemberOverview
 } from '@contracts';
 import type { AttentionEditTarget } from './AttentionEditDrawer.js';
-import { DOC_TYPE_LABELS, FINDING_KIND_LABELS } from './system-meta.js';
+import {
+  abnormalFlagLabel,
+  abnormalFlagPillClass,
+  DOC_TYPE_LABELS,
+  FINDING_KIND_LABELS,
+  isAbnormalFlag
+} from './system-meta.js';
+import { SmoothDisclosure } from './v4-motion.js';
 
 export interface TimelineTabProps {
   overview: V4MemberOverview;
@@ -59,7 +66,7 @@ function buildFallbackDocuments(overview: V4MemberOverview): V4MemberDocumentSum
   }
   for (const l of overview.labResults) {
     const existing = map.get(l.documentId);
-    const isAbn = l.abnormalFlag !== 'normal' && l.abnormalFlag !== 'negative' && l.abnormalFlag !== 'unknown';
+    const isAbn = isAbnormalFlag(l.abnormalFlag);
     if (!existing) {
       map.set(l.documentId, {
         id: l.documentId,
@@ -123,15 +130,23 @@ function dedupeAbnormalLabs(labs: readonly V4LabResultView[]): V4LabResultView[]
 
 function getEntryAttentionState(
   entry: Pick<TimelineEntry, 'abnormalLabs' | 'findings' | 'labs' | 'document'>
-): 'failed' | 'abnormal' | 'verify' | 'normal' {
+): 'failed' | 'pending' | 'abnormal' | 'verify' | 'normal' {
   if (entry.document.status === 'failed') {
     return 'failed';
+  }
+  if (
+    entry.document.status === 'queued'
+    || entry.document.status === 'extracting'
+    || entry.document.status === 'unassigned'
+  ) {
+    return 'pending';
   }
   if (entry.abnormalLabs.length > 0 || entry.document.attentionFindingCount > 0) {
     return 'abnormal';
   }
   if (
     entry.document.status === 'ready_with_attention'
+    || entry.document.status === 'needs_member'
     || entry.labs.some((l) => l.needsAttention || l.abnormalFlag === 'unknown')
     || entry.findings.some((f) => f.needsAttention)
   ) {
@@ -150,10 +165,35 @@ function pickKeyFindingLine(findings: readonly V4ClinicalFindingView[]): string 
   return `${raw.slice(0, 91)}…`;
 }
 
+function matchesCategory(entry: TimelineEntry, filter: TimelineFilter): boolean {
+  const dt = entry.document.docType;
+  if (filter === 'attention') return getEntryAttentionState(entry) !== 'normal';
+  if (filter === 'imaging_pathology') {
+    return dt === 'imaging' || dt === 'pathology' || dt === 'outpatient' || dt === 'discharge';
+  }
+  if (filter === 'checkup') return dt === 'checkup';
+  if (filter === 'lab') return dt === 'lab' || entry.labs.length > 0;
+  return true;
+}
+
 export function TimelineTab({ overview, onOpenEditDrawer }: TimelineTabProps) {
-  const [filter, setFilter] = useState<TimelineFilter>('all');
-  const [selectedYear, setSelectedYear] = useState<string>('all');
+  const [filterChoice, setFilterChoice] = useState<{ memberId: string; filter: TimelineFilter; year: string }>({
+    memberId: overview.member.id,
+    filter: 'all',
+    year: 'all'
+  });
   const [expandedDocIds, setExpandedDocIds] = useState<Record<string, boolean>>({});
+  const filter = filterChoice.memberId === overview.member.id ? filterChoice.filter : 'all';
+  const selectedYear = filterChoice.memberId === overview.member.id ? filterChoice.year : 'all';
+  const setFilter = (nextFilter: TimelineFilter) => {
+    setFilterChoice({ memberId: overview.member.id, filter: nextFilter, year: selectedYear });
+  };
+  const setSelectedYear = (nextYear: string) => {
+    setFilterChoice({ memberId: overview.member.id, filter, year: nextYear });
+  };
+  const clearFilters = () => {
+    setFilterChoice({ memberId: overview.member.id, filter: 'all', year: 'all' });
+  };
 
   const docs = buildFallbackDocuments(overview);
   const findingsByDoc = new Map<string, V4ClinicalFindingView[]>();
@@ -172,9 +212,7 @@ export function TimelineTab({ overview, onOpenEditDrawer }: TimelineTabProps) {
   const allEntries: TimelineEntry[] = docs.map((doc) => {
     const findings = findingsByDoc.get(doc.id) ?? [];
     const labs = labsByDoc.get(doc.id) ?? [];
-    const abnormalLabs = dedupeAbnormalLabs(
-      labs.filter((l) => l.abnormalFlag !== 'normal' && l.abnormalFlag !== 'negative' && l.abnormalFlag !== 'unknown')
-    );
+    const abnormalLabs = dedupeAbnormalLabs(labs.filter((l) => isAbnormalFlag(l.abnormalFlag)));
     const badge = parseDateBadge(doc.examDate);
     const yearLabel = doc.examDate && /^\d{4}/.test(doc.examDate) ? `${doc.examDate.slice(0, 4)} 年` : '日期未标';
     return {
@@ -193,18 +231,21 @@ export function TimelineTab({ overview, onOpenEditDrawer }: TimelineTabProps) {
     yearCounts.set(entry.yearLabel, (yearCounts.get(entry.yearLabel) ?? 0) + 1);
   }
 
+  const rawFilterOptions: Array<{ id: TimelineFilter; label: string; count: number }> = [
+    { id: 'all', label: `全部 (${allEntries.length})`, count: allEntries.length },
+    { id: 'attention', label: '含异常 / 关注', count: allEntries.filter((e) => matchesCategory(e, 'attention')).length },
+    { id: 'imaging_pathology', label: '内镜 / 影像 / 病理', count: allEntries.filter((e) => matchesCategory(e, 'imaging_pathology')).length },
+    { id: 'checkup', label: '综合体检', count: allEntries.filter((e) => matchesCategory(e, 'checkup')).length },
+    { id: 'lab', label: '检验化验', count: allEntries.filter((e) => matchesCategory(e, 'lab')).length }
+  ];
+  const filterOptions = rawFilterOptions.filter((opt) => opt.id === 'all' || opt.count > 0);
+
+  const effectiveFilter = filterOptions.some((o) => o.id === filter) ? filter : 'all';
+  const effectiveYear = selectedYear === 'all' || yearCounts.has(selectedYear) ? selectedYear : 'all';
+
   const filteredEntries = allEntries.filter((entry) => {
-    if (selectedYear !== 'all' && entry.yearLabel !== selectedYear) return false;
-    const dt = entry.document.docType;
-    if (filter === 'attention') {
-      return getEntryAttentionState(entry) !== 'normal';
-    }
-    if (filter === 'imaging_pathology') {
-      return dt === 'imaging' || dt === 'pathology' || dt === 'outpatient' || dt === 'discharge';
-    }
-    if (filter === 'checkup') return dt === 'checkup';
-    if (filter === 'lab') return dt === 'lab' || entry.labs.length > 0;
-    return true;
+    if (effectiveYear !== 'all' && entry.yearLabel !== effectiveYear) return false;
+    return matchesCategory(entry, effectiveFilter);
   });
 
   const groupedByYear = new Map<string, TimelineEntry[]>();
@@ -226,53 +267,64 @@ export function TimelineTab({ overview, onOpenEditDrawer }: TimelineTabProps) {
           <span className="v4-pill v4-pill--info">共 {allEntries.length} 份档案</span>
         </div>
 
-        {/* 类型筛选 + 年份快捷筛选 */}
-        <div className="button-row" role="group" aria-label="按类型筛选时间轴">
-          {[
-            { id: 'all', label: `全部 (${allEntries.length})` },
-            { id: 'attention', label: '含异常 / 关注' },
-            { id: 'imaging_pathology', label: '内镜 / 影像 / 病理' },
-            { id: 'checkup', label: '综合体检' },
-            { id: 'lab', label: '检验化验' }
-          ].map((opt) => (
-            <button
-              key={opt.id}
-              type="button"
-              className={filter === opt.id ? 'primary-button' : 'secondary-button'}
-              onClick={() => setFilter(opt.id as TimelineFilter)}
-            >
-              {opt.label}
-            </button>
-          ))}
-        </div>
+        {/* 类型筛选（隐藏空分类） */}
+        {filterOptions.length > 1 && (
+          <div className="button-row" role="group" aria-label="按类型筛选时间轴">
+            {filterOptions.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                aria-pressed={effectiveFilter === opt.id}
+                className={`v4-filter-chip ${effectiveFilter === opt.id ? 'is-active' : ''}`}
+                onClick={() => setFilter(opt.id)}
+              >
+                {opt.id === 'all' ? opt.label : `${opt.label} (${opt.count})`}
+              </button>
+            ))}
+          </div>
+        )}
 
-        <div className="v4-kv-row" role="group" aria-label="按年份跳转">
-          <button
-            type="button"
-            className={`v4-year-chip ${selectedYear === 'all' ? 'is-active' : ''}`}
-            onClick={() => setSelectedYear('all')}
-          >
-            全部年份
-          </button>
-          {[...yearCounts.entries()].map(([year, cnt]) => (
+        {/* 仅超过 1 个年份时展示年份跳转条 */}
+        {yearCounts.size > 1 && (
+          <div className="v4-kv-row" role="group" aria-label="按年份跳转">
             <button
-              key={year}
               type="button"
-              className={`v4-year-chip ${selectedYear === year ? 'is-active' : ''}`}
-              onClick={() => setSelectedYear(year)}
+              aria-pressed={effectiveYear === 'all'}
+              className={`v4-year-chip ${effectiveYear === 'all' ? 'is-active' : ''}`}
+              onClick={() => setSelectedYear('all')}
             >
-              {year} ({cnt})
+              全部年份
             </button>
-          ))}
-        </div>
+            {[...yearCounts.entries()].map(([year, cnt]) => (
+              <button
+                key={year}
+                type="button"
+                aria-pressed={effectiveYear === year}
+                className={`v4-year-chip ${effectiveYear === year ? 'is-active' : ''}`}
+                onClick={() => setSelectedYear(year)}
+              >
+                {year} ({cnt})
+              </button>
+            ))}
+          </div>
+        )}
       </section>
 
       {filteredEntries.length === 0 ? (
-        <section className="panel">
+        <section className="panel" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
           <p style={{ margin: 0, color: 'var(--warm-600)' }}>当前筛选条件下没有对应的检查记录。</p>
+          {(effectiveFilter !== 'all' || effectiveYear !== 'all') && (
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={clearFilters}
+            >
+              显示全部检查记录
+            </button>
+          )}
         </section>
       ) : (
-        <div style={{ display: 'grid', gap: 18 }}>
+        <div key={`${effectiveFilter}:${effectiveYear}`} className="v4-panel-enter" style={{ display: 'grid', gap: 18 }}>
           {[...groupedByYear.entries()].map(([year, entries]) => (
             <section key={year} style={{ display: 'grid', gap: 10 }}>
               <div className="v4-timeline-year">
@@ -307,33 +359,35 @@ export function TimelineTab({ overview, onOpenEditDrawer }: TimelineTabProps) {
                           </div>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                             {attnState === 'failed' ? (
-                              <span className="v4-pill v4-pill--urgent">提取失败</span>
+                              <span className="v4-pill v4-pill--urgent">未能读取</span>
+                            ) : attnState === 'pending' ? (
+                              <span className="v4-pill v4-pill--info">待整理</span>
                             ) : attnState === 'abnormal' ? (
                               <span className="v4-pill v4-pill--attention">
-                                {entry.document.attentionFindingCount > 0 ? `${entry.document.attentionFindingCount} 项关注` : ''}
+                                {entry.document.attentionFindingCount > 0 ? `${entry.document.attentionFindingCount} 项需关注` : ''}
                                 {entry.document.attentionFindingCount > 0 && entry.abnormalLabs.length > 0 ? ' · ' : ''}
                                 {entry.abnormalLabs.length > 0 ? `${entry.abnormalLabs.length} 项异常` : ''}
                               </span>
                             ) : attnState === 'verify' ? (
                               <span className="v4-pill v4-pill--attention">待核对</span>
                             ) : (
-                              <span className="v4-pill v4-pill--normal">平稳</span>
+                              <span className="v4-pill v4-pill--normal">正常</span>
                             )}
                             <button
                               type="button"
                               className="secondary-button"
-                              style={{ minHeight: 44, fontSize: 14 }}
+                              style={{ fontSize: 14 }}
                               aria-expanded={isExpanded}
                               onClick={() => toggleExpand(entry.key)}
                             >
-                              {isExpanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+                              <ChevronDown size={15} className={`v4-chevron ${isExpanded ? 'is-rotated' : ''}`} />
                               {isExpanded ? '收起' : `明细 (${entry.findings.length + entry.labs.length})`}
                             </button>
                           </div>
                         </div>
 
                         {highlightLine && (
-                          <p style={{ margin: 0, fontSize: 15, color: 'var(--warm-700)', lineHeight: 1.55 }}>
+                          <p style={{ margin: 0, fontSize: 16, color: 'var(--warm-700)', lineHeight: 1.65 }}>
                             {highlightLine}
                           </p>
                         )}
@@ -351,7 +405,7 @@ export function TimelineTab({ overview, onOpenEditDrawer }: TimelineTabProps) {
                           </div>
                         )}
 
-                        {isExpanded && (
+                        <SmoothDisclosure open={isExpanded}>
                           <div style={{ display: 'grid', gap: 10, paddingTop: 10, borderTop: '1px solid var(--warm-200)' }}>
                             {entry.findings.map((f) => (
                               <div key={f.id} className="v4-soft-surface" style={{ display: 'grid', gap: 6 }}>
@@ -360,14 +414,14 @@ export function TimelineTab({ overview, onOpenEditDrawer }: TimelineTabProps) {
                                   <button
                                     type="button"
                                     className="text-button"
-                                    style={{ minHeight: 34, fontSize: 13 }}
+                                    style={{ fontSize: 13.5 }}
                                     onClick={() => onOpenEditDrawer({ kind: 'clinical_finding', item: f })}
                                   >
-                                    <Edit3 size={14} /> 对照原图
+                                    <Edit3 size={14} /> {f.needsAttention ? '核对原图' : '查看/修改'}
                                   </button>
                                 </div>
-                                <p style={{ margin: 0, fontSize: 14, color: 'var(--warm-700)' }}>{f.findings}</p>
-                                {f.impression && <p style={{ margin: 0, fontSize: 14, color: 'var(--warm-900)' }}><strong>结论：</strong>{f.impression}</p>}
+                                <p style={{ margin: 0, fontSize: 16, lineHeight: 1.65, color: 'var(--warm-700)' }}>{f.findings}</p>
+                                {f.impression && <p style={{ margin: 0, fontSize: 16, lineHeight: 1.65, color: 'var(--warm-900)' }}><strong>结论：</strong>{f.impression}</p>}
                               </div>
                             ))}
 
@@ -390,24 +444,18 @@ export function TimelineTab({ overview, onOpenEditDrawer }: TimelineTabProps) {
                                         <td>{lab.valueText} {lab.unit ?? ''}</td>
                                         <td>{lab.refText ?? '—'}</td>
                                         <td>
-                                          {lab.needsAttention ? (
-                                            <span className="v4-pill v4-pill--attention">待核对</span>
-                                          ) : lab.abnormalFlag !== 'normal' && lab.abnormalFlag !== 'negative' && lab.abnormalFlag !== 'unknown' ? (
-                                            <span className="v4-pill v4-pill--attention">异常</span>
-                                          ) : lab.abnormalFlag === 'unknown' ? (
-                                            <span className="v4-pill v4-pill--attention">待核对</span>
-                                          ) : (
-                                            <span className="v4-pill v4-pill--normal">平稳</span>
-                                          )}
+                                          <span className={`v4-pill ${abnormalFlagPillClass(lab.abnormalFlag, lab.needsAttention)}`}>
+                                            {abnormalFlagLabel(lab.abnormalFlag, lab.needsAttention)}
+                                          </span>
                                         </td>
                                         <td>
                                           <button
                                             type="button"
                                             className="secondary-button"
-                                            style={{ minHeight: 36, fontSize: 13 }}
+                                            style={{ fontSize: 13.5 }}
                                             onClick={() => onOpenEditDrawer({ kind: 'lab_result', item: lab })}
                                           >
-                                            <Edit3 size={14} /> 对照原图
+                                            <Edit3 size={14} /> {lab.needsAttention ? '核对原图' : '查看/修改'}
                                           </button>
                                         </td>
                                       </tr>
@@ -417,7 +465,7 @@ export function TimelineTab({ overview, onOpenEditDrawer }: TimelineTabProps) {
                               </div>
                             )}
                           </div>
-                        )}
+                        </SmoothDisclosure>
                       </div>
                     </article>
                   );

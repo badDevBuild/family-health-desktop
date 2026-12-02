@@ -1,14 +1,13 @@
-import { existsSync, statSync } from 'node:fs';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ChunkExtractionOutputSchema,
   EXTRACTION_PROMPT_VERSION,
   MemberAssessmentDraftV4Schema
 } from '@engine';
-import { openV4HealthStore, V4_TABLE_NAMES } from './index.js';
+import { createSchedulerStoreAdapter, openV4HealthStore, V4_TABLE_NAMES } from './index.js';
 
 const tempDirs: string[] = [];
 
@@ -200,6 +199,875 @@ describe('V4 13表 SQLite Schema、Vault 保险箱、行内微调、行动项状
       expect(store.facts.listLabResults(memberB.id)).toHaveLength(0);
       expect(store.jobs.listExtractionJobs('doc-1')).toHaveLength(0);
     } finally {
+      store.close();
+    }
+  });
+
+  it('改归属复用缓存时忽略仅用于跨批缝合的 ::seam-fuse 切片并在完整覆盖下叠加缝合成果，缺页则退回 queued', () => {
+    const store = createTempStore();
+    try {
+      const m1 = store.members.createMember({ displayName: '张三', relation: '本人' });
+      const m2 = store.members.createMember({ displayName: '李四', relation: '配偶' });
+
+      const emptyPdf = Buffer.from('%PDF-1.4\n%fake');
+      const { document } = store.documents.ingestDocument({
+        id: 'doc-seam-reuse',
+        memberId: m1.id,
+        displayName: 'report.pdf',
+        bytes: emptyPdf
+      });
+      store.db.prepare("UPDATE documents SET page_count = 4, status = 'needs_member' WHERE id = ?").run(document.id);
+
+      const makeOut = (labs: Array<{ rawName: string; pageNumber: number; valueText: string; needsAttention?: boolean; attentionReason?: string | null }>) =>
+        ChunkExtractionOutputSchema.parse({
+          isMedicalDocument: true,
+          nonMedicalReason: null,
+          documentMeta: {
+            docType: 'checkup',
+            title: '四页体检',
+            organization: null,
+            department: null,
+            examDate: '2026-04-10',
+            reportDate: null,
+            patientName: '李四',
+            patientGender: null,
+            patientAge: null
+          },
+          labResults: labs.map((l) => ({
+            rawName: l.rawName,
+            valueText: l.valueText,
+            numericValue: null,
+            comparator: null,
+            unit: null,
+            refLow: null,
+            refHigh: null,
+            refText: null,
+            abnormalFlag: l.needsAttention ? 'unknown' : 'normal',
+            examDate: '2026-04-10',
+            specimen: '血清',
+            method: null,
+            pageNumber: l.pageNumber,
+            regionHint: null,
+            needsAttention: Boolean(l.needsAttention),
+            attentionReason: l.attentionReason ?? null
+          })),
+          clinicalFindings: []
+        });
+
+      store.documents.saveCachedChunk({
+        documentId: document.id,
+        sourceSha256: document.sha256,
+        modelId: 'm-main',
+        startPage: 1,
+        endPage: 2,
+        promptVersion: EXTRACTION_PROMPT_VERSION,
+        output: makeOut([
+          { rawName: '白细胞', pageNumber: 1, valueText: '6.2' },
+          { rawName: '血糖', pageNumber: 2, valueText: '待核对', needsAttention: true, attentionReason: '跨页截断' }
+        ])
+      });
+      store.documents.saveCachedChunk({
+        documentId: document.id,
+        sourceSha256: document.sha256,
+        modelId: 'm-main',
+        startPage: 3,
+        endPage: 4,
+        promptVersion: EXTRACTION_PROMPT_VERSION,
+        output: makeOut([{ rawName: '肌酐', pageNumber: 4, valueText: '70' }])
+      });
+      // seam-fuse 晚于主批写入
+      store.documents.saveCachedChunk({
+        documentId: document.id,
+        sourceSha256: document.sha256,
+        modelId: 'm-main::seam-fuse',
+        startPage: 2,
+        endPage: 3,
+        promptVersion: EXTRACTION_PROMPT_VERSION,
+        output: makeOut([{ rawName: '血糖', pageNumber: 2, valueText: '5.1' }])
+      });
+      store.db.prepare("UPDATE extraction_chunks SET updated_at = '2026-04-10T10:00:00.000Z' WHERE document_id = ? AND model_id = 'm-main' AND start_page = 1").run(document.id);
+      store.db.prepare("UPDATE extraction_chunks SET updated_at = '2026-04-10T10:00:01.000Z' WHERE document_id = ? AND model_id = 'm-main' AND start_page = 3").run(document.id);
+      store.db.prepare("UPDATE extraction_chunks SET updated_at = '2026-04-10T10:00:05.000Z' WHERE document_id = ? AND model_id = 'm-main::seam-fuse'").run(document.id);
+
+      const res = store.documents.reassignDocumentMember(document.id, m2.id);
+      expect(res.reusedChunks).toBe(true);
+      const labs = store.facts.listLabResults(m2.id);
+      expect(labs.map((l) => `${l.rawName}:${l.valueText}`).sort()).toEqual(['白细胞:6.2', '肌酐:70', '血糖:5.1']);
+
+      // 若缓存区间存在重叠 ([1,2] 与 [1,3] 与 [4,4])，改归属优先选出互不重叠覆盖 [1,3]+[4,4]，绝不重复落库第 1、2 页
+      store.documents.saveCachedChunk({
+        documentId: document.id,
+        sourceSha256: document.sha256,
+        modelId: 'm-main',
+        startPage: 1,
+        endPage: 3,
+        promptVersion: EXTRACTION_PROMPT_VERSION,
+        output: makeOut([{ rawName: '白细胞', pageNumber: 1, valueText: '6.2' }])
+      });
+      store.db.prepare("UPDATE extraction_chunks SET updated_at = '2026-04-10T10:00:02.000Z' WHERE document_id = ? AND model_id = 'm-main' AND start_page = 1 AND end_page = 3").run(document.id);
+      store.documents.saveCachedChunk({
+        documentId: document.id,
+        sourceSha256: document.sha256,
+        modelId: 'm-main',
+        startPage: 4,
+        endPage: 4,
+        promptVersion: EXTRACTION_PROMPT_VERSION,
+        output: makeOut([{ rawName: '肌酐', pageNumber: 4, valueText: '70' }])
+      });
+      const dedupedOverlapRes = store.documents.reassignDocumentMember(document.id, m2.id);
+      expect(dedupedOverlapRes.reusedChunks).toBe(true);
+      // 选用不重叠最小覆盖 [1,3]+[4,4] 再叠加 seam-fuse，绝不把 [1,2] 的白细胞与 [1,3] 的白细胞重复写入两份
+      const labsAfterDedup = store.facts.listLabResults(m2.id);
+      expect(labsAfterDedup.filter((l) => l.rawName === '白细胞')).toHaveLength(1);
+      expect(labsAfterDedup.map((l) => l.rawName).sort()).toEqual(['白细胞', '肌酐', '血糖']);
+
+      // 若缺少第 1~2 页主缓存且无互不重叠完整覆盖（如仅留 [1,2] 与 [2,4]），不得伪装整份复用
+      store.db.prepare("DELETE FROM extraction_chunks WHERE document_id = ? AND model_id = 'm-main'").run(document.id);
+      store.documents.saveCachedChunk({
+        documentId: document.id,
+        sourceSha256: document.sha256,
+        modelId: 'm-main',
+        startPage: 1,
+        endPage: 2,
+        promptVersion: EXTRACTION_PROMPT_VERSION,
+        output: makeOut([{ rawName: '白细胞', pageNumber: 1, valueText: '6.2' }])
+      });
+      store.documents.saveCachedChunk({
+        documentId: document.id,
+        sourceSha256: document.sha256,
+        modelId: 'm-main',
+        startPage: 2,
+        endPage: 4,
+        promptVersion: EXTRACTION_PROMPT_VERSION,
+        output: makeOut([{ rawName: '肌酐', pageNumber: 4, valueText: '70' }])
+      });
+      const incompleteRes = store.documents.reassignDocumentMember(document.id, m1.id);
+      expect(incompleteRes.reusedChunks).toBe(false);
+      expect(incompleteRes.document.status).toBe('queued');
+    } finally {
+      store.close();
+    }
+  });
+
+  it('updateLabResult 修改已换算单位项目的数值时不二次换算既有的参考区间上下限', () => {
+    const store = createTempStore();
+    try {
+      const m1 = store.members.createMember({ displayName: '张三', relation: '本人' });
+      const { document } = store.documents.ingestDocument({
+        id: 'doc-conv',
+        memberId: m1.id,
+        displayName: 'glu.pdf',
+        bytes: Buffer.from('%PDF-1.4\n%conv')
+      });
+      store.db.prepare(`
+        INSERT INTO lab_results (
+          id, document_id, member_id, raw_name, canonical_code, display_name, system_id,
+          value_text, numeric_value, unit, normalized_value, normalized_unit, converted_from_unit,
+          ref_low, ref_high, ref_text, abnormal_flag, exam_date, specimen, page_number,
+          needs_attention, user_edited, created_at, updated_at
+        ) VALUES (
+          'lab-mgdl', ?, ?, '空腹血糖', 'metabolic-fasting-glucose', '空腹血糖', 'endocrine_metabolic',
+          '100', 100, 'mg/dL', 5.55, 'mmol/l', 'mg/dl',
+          3.89, 6.105, '3.89 - 6.105', 'normal', '2026-03-10', '血清', 1,
+          1, 0, '2026-03-10', '2026-03-10'
+        )
+      `).run(document.id, m1.id);
+
+      const updated = store.facts.updateLabResult('lab-mgdl', {
+        valueText: '108',
+        numericValue: 108,
+        unit: 'mg/dl',
+        abnormalFlag: 'normal'
+      });
+      expect(updated.refLow).toBeCloseTo(3.89, 2);
+      expect(updated.refHigh).toBeCloseTo(6.105, 3);
+      expect(updated.refText).toBe('3.89 - 6.105');
+      expect(updated.normalizedValue).toBeCloseTo(108 / 18.018, 2);
+      expect(updated.abnormalFlag).toBe('normal');
+
+      // 即使调用方传入过时 abnormalFlag='normal'，将 108 mg/dL 改为 180 mg/dL（~9.99 mmol/L > 6.105）后仍自动重判为 high
+      const escalated = store.facts.updateLabResult('lab-mgdl', {
+        valueText: '180',
+        numericValue: 180,
+        unit: 'mg/dL',
+        abnormalFlag: 'normal'
+      });
+      expect(escalated.abnormalFlag).toBe('high');
+
+      // 单侧更新已换算记录的上限（refHigh=120 mg/dL -> ~6.66 mmol/L）不得对既已换算的另一侧下限（3.89）二次换算
+      const oneSidedUpdate = store.facts.updateLabResult('lab-mgdl', {
+        refHigh: 120,
+        unit: 'mg/dL'
+      });
+      expect(oneSidedUpdate.refLow).toBeCloseTo(3.89, 2);
+      expect(oneSidedUpdate.refHigh).toBeCloseTo(120 / 18.018, 2);
+      expect(oneSidedUpdate.refText).toContain('3.89');
+
+      // 比较符区间判定：<180 面对上界 <150 属于不确定区间（unknown），绝不能按精确值 180 判高；<100 才为 normal，>180 为 high
+      const ltHighAmbiguous = store.facts.updateLabResult('lab-mgdl', {
+        valueText: '<180',
+        unit: 'mmol/L',
+        refLow: null,
+        refHigh: 150,
+        refText: '<150'
+      });
+      expect(ltHighAmbiguous.numericValue).toBe(180);
+      expect(ltHighAmbiguous.comparator).toBe('lt');
+      expect(ltHighAmbiguous.abnormalFlag).toBe('unknown');
+
+      const ltSafeNormal = store.facts.updateLabResult('lab-mgdl', {
+        valueText: '<100',
+        unit: 'mmol/L',
+        refLow: null,
+        refHigh: 150,
+        refText: '<150'
+      });
+      expect(ltSafeNormal.abnormalFlag).toBe('normal');
+
+      const gtHighFlag = store.facts.updateLabResult('lab-mgdl', {
+        valueText: '>180',
+        unit: 'mmol/L',
+        refLow: null,
+        refHigh: 150,
+        refText: '<150'
+      });
+      expect(gtHighFlag.abnormalFlag).toBe('high');
+
+      // 严格上限 '<5' 在只改日期时不得改写为 '<=5'，且边界值 5 仍保持 'high'
+      const strictPre = store.facts.updateLabResult('lab-mgdl', {
+        valueText: '5',
+        unit: 'mmol/L',
+        refLow: null,
+        refHigh: 5,
+        refText: '<5',
+        examDate: '2026-03-01'
+      });
+      expect(strictPre.refText).toBe('<5');
+      expect(strictPre.abnormalFlag).toBe('high');
+      const strictDateOnly = store.facts.updateLabResult('lab-mgdl', {
+        examDate: '2026-04-02'
+      });
+      expect(strictDateOnly.refText).toBe('<5');
+      expect(strictDateOnly.abnormalFlag).toBe('high');
+
+      // 当既有记录为 normal 时，修改数值并清空参考区间（即使传入原 normal 标记），绝不保留过时的“正常”标记，且同步去掉 '<' 比较符
+      store.facts.updateLabResult('lab-mgdl', {
+        valueText: '90',
+        numericValue: 90,
+        unit: 'mg/dL',
+        refLow: 3.89,
+        refHigh: 6.105,
+        refText: '3.89 - 6.105',
+        abnormalFlag: 'normal'
+      });
+      store.db.prepare("UPDATE lab_results SET comparator = 'lt', value_text = '<90' WHERE id = 'lab-mgdl'").run();
+      const clearedRef = store.facts.updateLabResult('lab-mgdl', {
+        valueText: '180',
+        numericValue: 180,
+        unit: 'mmol/L',
+        refLow: null,
+        refHigh: null,
+        refText: null,
+        abnormalFlag: 'normal'
+      });
+      expect(clearedRef.abnormalFlag).toBe('unknown');
+      expect(clearedRef.comparator).toBeNull();
+    } finally {
+      store.close();
+    }
+  });
+
+  it('旧归属提取回包绝不撤销或标坏新任务（含 A->B 与 A->B->A），waiting_auth 复位提取中状态，且综合任务拒绝过期快照并在失败时补排新版', () => {
+    const store = createTempStore();
+    try {
+      const m1 = store.members.createMember({ displayName: '张三', relation: '本人' });
+      const m2 = store.members.createMember({ displayName: '李四', relation: '配偶' });
+      const { document } = store.documents.ingestDocument({
+        id: 'doc-race',
+        memberId: m1.id,
+        displayName: 'race.pdf',
+        bytes: Buffer.from('%PDF-1.4\n%race')
+      });
+      const claimedOld = store.jobs.claimNextExtractionJobs('w-old', 1, 60_000)[0]!;
+      expect(claimedOld.documentId).toBe(document.id);
+
+      // 改归成员李四后：旧任务即使触发 failExtractionJob，也不得把已归属新成员的文档标为 failed
+      const reassignRes = store.documents.reassignDocumentMember(document.id, m2.id);
+      expect(reassignRes.document.memberId).toBe(m2.id);
+      expect(
+        store.jobs.failExtractionJob(claimedOld.id, document.id, 1, 'OLD_ERR', '旧失败', {
+          leaseOwner: 'w-old',
+          attemptCount: claimedOld.attemptCount
+        })
+      ).toBe(false);
+      expect(store.documents.getDocument(document.id)?.status).toBe('queued');
+
+      // 若接着执行 B -> A 改回原成员并用 adapter 拦截旧 jobId（A->B->A），也严禁旧任务回包覆盖或落库
+      const schedulerStore = createSchedulerStoreAdapter(store);
+      const backToA = store.documents.reassignDocumentMember(document.id, m1.id);
+      expect(backToA.document.memberId).toBe(m1.id);
+      const staleAdapterRes = schedulerStore.commitExtractionSuccess({
+        jobId: claimedOld.id,
+        documentId: document.id,
+        expectedMemberId: m1.id,
+        leaseOwner: 'w-old',
+        attemptCount: claimedOld.attemptCount,
+        callsMadeDelta: 1,
+        result: {
+          documentId: document.id,
+          isMedicalDocument: true,
+          nonMedicalReason: null,
+          pageCount: 1,
+          preparationWarnings: [],
+          documentMeta: {
+            docType: 'lab',
+            title: '旧回包',
+            organization: null,
+            department: null,
+            examDate: '2026-03-10',
+            reportDate: null,
+            patientName: '张三',
+            patientGender: null,
+            patientAge: null
+          },
+          labResults: [{
+            rawName: '肌酐',
+            valueText: '80',
+            numericValue: 80,
+            comparator: null,
+            unit: 'umol/L',
+            refLow: null,
+            refHigh: 104,
+            refText: '<104',
+            abnormalFlag: 'normal',
+            examDate: '2026-03-10',
+            specimen: '血清',
+            method: null,
+            pageNumber: 1,
+            regionHint: null,
+            needsAttention: false,
+            attentionReason: null
+          }],
+          clinicalFindings: [],
+          identityResolution: {
+            status: 'matched',
+            reportedName: '张三',
+            reportedNames: ['张三'],
+            matchedMemberId: m1.id,
+            reason: null
+          },
+          needsAttentionCount: 0,
+          callsMade: 1,
+          chunksCompleted: 1
+        }
+      });
+      expect(staleAdapterRes.applied).toBe(false);
+      expect(store.facts.listLabResults(m1.id)).toEqual([]);
+
+      // 同一文档租约过期后（即使尚未被后台回收），旧 worker 既不能靠心跳续活租约，也不能直接把报告写成 ready；被 w-lease-2 重领后旧轮次的返错/写库/分片缓存亦全部拦截
+      const claimedAttempt1 = store.jobs.claimNextExtractionJobs('w-lease-1', 1, 1)[0]!;
+      expect(claimedAttempt1.attemptCount).toBe(1);
+      const expiredPastIso = new Date(Date.now() - 5_000).toISOString();
+      store.db.prepare('UPDATE extraction_jobs SET lease_expires_at = ? WHERE id = ?').run(expiredPastIso, claimedAttempt1.id);
+      // 尚未执行 requeueExpiredExtractionLeases 的空窗期内：心跳与提交全部被拒，文档绝不会变 ready
+      expect(store.jobs.renewExtractionLease(claimedAttempt1.id, 'w-lease-1', 60_000, claimedAttempt1.attemptCount)).toBe(false);
+      expect(schedulerStore.hasActiveExtractionLease?.(claimedAttempt1.id, 'w-lease-1', claimedAttempt1.attemptCount)).toBe(false);
+      const expiredPreReclaimCommit = schedulerStore.commitExtractionSuccess({
+        jobId: claimedAttempt1.id,
+        documentId: document.id,
+        expectedMemberId: m1.id,
+        leaseOwner: 'w-lease-1',
+        attemptCount: claimedAttempt1.attemptCount,
+        callsMadeDelta: 1,
+        result: {
+          documentId: document.id,
+          isMedicalDocument: true,
+          nonMedicalReason: null,
+          pageCount: 1,
+          preparationWarnings: [],
+          documentMeta: {
+            docType: 'lab',
+            title: '空窗期过期回包',
+            organization: null,
+            department: null,
+            examDate: '2026-03-10',
+            reportDate: null,
+            patientName: '张三',
+            patientGender: null,
+            patientAge: null
+          },
+          labResults: [],
+          clinicalFindings: [],
+          identityResolution: {
+            status: 'matched',
+            reportedName: '张三',
+            reportedNames: ['张三'],
+            matchedMemberId: m1.id,
+            reason: null
+          },
+          needsAttentionCount: 0,
+          callsMade: 1,
+          chunksCompleted: 1
+        }
+      });
+      expect(expiredPreReclaimCommit.applied).toBe(false);
+      expect(expiredPreReclaimCommit.reassigned).toBe(false);
+      expect(store.documents.getDocument(document.id)?.status).toBe('extracting');
+
+      const futureIso = new Date(Date.now() + 60_000).toISOString();
+      expect(store.jobs.requeueExpiredExtractionLeases(futureIso)).toBe(1);
+      const claimedAttempt2 = store.jobs.claimNextExtractionJobs('w-lease-2', 1, 60_000)[0]!;
+      expect(claimedAttempt2.id).toBe(claimedAttempt1.id);
+      expect(claimedAttempt2.attemptCount).toBe(2);
+      expect(schedulerStore.hasActiveExtractionLease?.(claimedAttempt1.id, 'w-lease-1', claimedAttempt1.attemptCount)).toBe(false);
+      const lateAttempt1Commit = schedulerStore.commitExtractionSuccess({
+        jobId: claimedAttempt1.id,
+        documentId: document.id,
+        expectedMemberId: m1.id,
+        leaseOwner: 'w-lease-1',
+        attemptCount: claimedAttempt1.attemptCount,
+        callsMadeDelta: 1,
+        result: {
+          documentId: document.id,
+          isMedicalDocument: true,
+          nonMedicalReason: null,
+          pageCount: 1,
+          preparationWarnings: [],
+          documentMeta: {
+            docType: 'lab',
+            title: '过期租约旧回包',
+            organization: null,
+            department: null,
+            examDate: '2026-03-10',
+            reportDate: null,
+            patientName: '张三',
+            patientGender: null,
+            patientAge: null
+          },
+          labResults: [],
+          clinicalFindings: [],
+          identityResolution: {
+            status: 'matched',
+            reportedName: '张三',
+            reportedNames: ['张三'],
+            matchedMemberId: m1.id,
+            reason: null
+          },
+          needsAttentionCount: 0,
+          callsMade: 1,
+          chunksCompleted: 1
+        }
+      });
+      expect(lateAttempt1Commit.applied).toBe(false);
+      expect(lateAttempt1Commit.reassigned).toBe(false);
+      expect(store.jobs.listExtractionJobs(document.id).find((j) => j.id === claimedAttempt2.id)?.status).toBe('running');
+      expect(
+        store.jobs.completeExtractionJob(claimedAttempt1.id, 1, {
+          leaseOwner: 'w-lease-1',
+          attemptCount: claimedAttempt1.attemptCount
+        })
+      ).toBe(false);
+      expect(
+        store.jobs.failExtractionJob(claimedAttempt1.id, document.id, 1, 'LATE_ERR', '过期失败', {
+          leaseOwner: 'w-lease-1',
+          attemptCount: claimedAttempt1.attemptCount
+        })
+      ).toBe(false);
+
+      // 当前合法持有人 w-lease-2 (attempt 3) 提交成功后，租约完整收口
+      const validAttempt2Commit = schedulerStore.commitExtractionSuccess({
+        jobId: claimedAttempt2.id,
+        documentId: document.id,
+        expectedMemberId: m1.id,
+        leaseOwner: 'w-lease-2',
+        attemptCount: claimedAttempt2.attemptCount,
+        callsMadeDelta: 1,
+        result: {
+          documentId: document.id,
+          isMedicalDocument: true,
+          nonMedicalReason: null,
+          pageCount: 1,
+          preparationWarnings: [],
+          documentMeta: {
+            docType: 'lab',
+            title: '有效租约提交',
+            organization: null,
+            department: null,
+            examDate: '2026-03-10',
+            reportDate: null,
+            patientName: '张三',
+            patientGender: null,
+            patientAge: null
+          },
+          labResults: [],
+          clinicalFindings: [],
+          identityResolution: {
+            status: 'matched',
+            reportedName: '张三',
+            reportedNames: ['张三'],
+            matchedMemberId: m1.id,
+            reason: null
+          },
+          needsAttentionCount: 0,
+          callsMade: 1,
+          chunksCompleted: 1
+        }
+      });
+      expect(validAttempt2Commit.applied).toBe(true);
+
+      // parkExtractionWaitingAuth 立刻释放文档的 extracting 转圈状态为 queued
+      const docAuth = store.documents.ingestDocument({
+        id: 'doc-auth-release',
+        memberId: m1.id,
+        displayName: 'auth.pdf',
+        bytes: Buffer.from('%PDF-1.4\n%auth')
+      }).document;
+      const activeJobB = store.jobs.claimNextExtractionJobs('w-auth', 1, 60_000)[0]!;
+      expect(store.documents.getDocument(docAuth.id)?.status).toBe('extracting');
+      expect(
+        store.jobs.parkExtractionWaitingAuth(activeJobB.id, 1, 'auth_failed', '密钥无效', {
+          leaseOwner: 'w-auth',
+          attemptCount: activeJobB.attemptCount
+        })
+      ).toBe(true);
+      expect(store.documents.getDocument(docAuth.id)?.status).toBe('queued');
+
+      // 综合任务租约过期后（即使尚未被回收）无法靠心跳续租也不能发布快照；被回收回到 queued 后旧 worker 同样不得发布快照
+      store.jobs.scheduleDebouncedAssessment(m2.id, 1, 0);
+      const assessJob = store.jobs.claimDueAssessmentJobs('w-assess-1', 1, 1)[0]!;
+      store.db.prepare('UPDATE assessment_jobs SET lease_expires_at = ? WHERE id = ?').run(expiredPastIso, assessJob.id);
+      expect(store.jobs.renewAssessmentLease(assessJob.id, 'w-assess-1', 60_000, assessJob.attemptCount)).toBe(false);
+      const preReclaimAssessPub = schedulerStore.publishAssessmentSuccess({
+        jobId: assessJob.id,
+        memberId: m2.id,
+        leaseOwner: 'w-assess-1',
+        attemptCount: assessJob.attemptCount,
+        basedOnDataVersion: 1,
+        callsMadeDelta: 1,
+        assessModelId: 'm',
+        snapshot: {
+          version: 1,
+          publishedAt: '2026-04-01T00:00:00Z',
+          reviewStatus: 'verified_passed',
+          draft: { overview: { headline: '过期空窗快照', summary: '应被拒绝', limitations: [] }, systems: [], crossSystemInsights: [], actions: [] },
+          callsMade: 1,
+          safetyRemovedCount: 0
+        },
+        sourceRefMap: {},
+        noteRefMap: {}
+      });
+      expect(preReclaimAssessPub).toEqual({ published: false, applied: false });
+      expect(store.assessments.getPublishedSnapshot(m2.id)).toBeNull();
+      expect(store.jobs.requeueExpiredAssessmentLeases(futureIso)).toBe(1);
+      const staleQueuedPub = schedulerStore.publishAssessmentSuccess({
+        jobId: assessJob.id,
+        memberId: m2.id,
+        leaseOwner: 'w-assess-1',
+        attemptCount: assessJob.attemptCount,
+        basedOnDataVersion: 1,
+        callsMadeDelta: 1,
+        assessModelId: 'm',
+        snapshot: {
+          version: 1,
+          publishedAt: '2026-04-01T00:00:00Z',
+          reviewStatus: 'verified_passed',
+          draft: { overview: { headline: '租约失效快照', summary: '应被拒绝', limitations: [] }, systems: [], crossSystemInsights: [], actions: [] },
+          callsMade: 1,
+          safetyRemovedCount: 0
+        },
+        sourceRefMap: {},
+        noteRefMap: {}
+      });
+      expect(staleQueuedPub).toEqual({ published: false, applied: false });
+      expect(store.assessments.getPublishedSnapshot(m2.id)).toBeNull();
+
+      // 重新领取后若版本推进到 2，先验发布版本 1 应跳过 publishSnapshot 并直接补排版本 2
+      const assessAttempt2 = store.jobs.claimDueAssessmentJobs('w-assess-1b', 1, 60_000)[0]!;
+      store.jobs.scheduleDebouncedAssessment(m2.id, 2, 0);
+      const pubRes = schedulerStore.publishAssessmentSuccess({
+        jobId: assessAttempt2.id,
+        memberId: m2.id,
+        leaseOwner: 'w-assess-1b',
+        attemptCount: assessAttempt2.attemptCount,
+        basedOnDataVersion: 1,
+        callsMadeDelta: 1,
+        assessModelId: 'm',
+        snapshot: {
+          version: 1,
+          publishedAt: '2026-04-01T00:00:00Z',
+          reviewStatus: 'verified_passed',
+          draft: { overview: { headline: '过期', summary: '过期', limitations: [] }, systems: [], crossSystemInsights: [], actions: [] },
+          callsMade: 1,
+          safetyRemovedCount: 0
+        },
+        sourceRefMap: {},
+        noteRefMap: {}
+      });
+      expect(pubRes).toEqual({ published: false, applied: true });
+      expect(store.assessments.getPublishedSnapshot(m2.id)).toBeNull();
+
+      // 迟到的 failAssessmentJob 绝不得把已成功的综合任务反写成 failed
+      expect(
+        store.jobs.failAssessmentJob(
+          assessAttempt2.id,
+          1,
+          'LATE_FAIL',
+          '迟到失败',
+          { leaseOwner: 'w-assess-1b', attemptCount: assessAttempt2.attemptCount },
+          1
+        )
+      ).toBe(false);
+      expect(store.jobs.listAssessmentJobs(m2.id).find((j) => j.id === assessAttempt2.id)?.status).toBe('succeeded');
+
+      const assessJobV2 = store.jobs.claimDueAssessmentJobs('w-assess-2', 1, 60_000)[0]!;
+      // 若期间又更新至版本 3 且本轮终态 failed，仍必须补排版本 3 排队任务
+      store.jobs.scheduleDebouncedAssessment(m2.id, 3, 0);
+      expect(
+        store.jobs.failAssessmentJob(
+          assessJobV2.id,
+          1,
+          'REVIEW_REJECTED',
+          '复核未通过',
+          { leaseOwner: 'w-assess-2', attemptCount: assessJobV2.attemptCount },
+          2
+        )
+      ).toBe(true);
+      const queuedV3 = store.jobs.listAssessmentJobs(m2.id).filter((j) => j.status === 'queued');
+      expect(queuedV3).toHaveLength(1);
+      expect(queuedV3[0]!.triggerDataVersion).toBeGreaterThanOrEqual(3);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('savePreparedPages / saveCachedChunk 在事务内复核租约围栏，且成功提交严格遵循先认领完成再写库（Claim-First）', async () => {
+    const store = createTempStore();
+    try {
+      const m = store.members.createMember({ displayName: '王五', relation: '父亲' });
+      const { document } = store.documents.ingestDocument({
+        id: 'doc-claim-first',
+        memberId: m.id,
+        displayName: 'claim-first.pdf',
+        bytes: Buffer.from('%PDF-1.4\n%claim-first')
+      });
+      const schedulerStore = createSchedulerStoreAdapter(store);
+      const job = store.jobs.claimNextExtractionJobs('w-cf-1', 1, 60_000)[0]!;
+
+      const tempImgDir = mkdtempSync(join(tmpdir(), 'v4-prep-img-'));
+      tempDirs.push(tempImgDir);
+      const imgPath = join(tempImgDir, 'page1.png');
+      writeFileSync(imgPath, Buffer.from('png-placeholder'));
+      const prepared = {
+        documentId: document.id,
+        displayName: 'claim-first.pdf',
+        kind: 'pdf' as const,
+        sha256: document.sha256,
+        pageCount: 1,
+        batches: [],
+        warnings: [],
+        pages: [{
+          pageNumber: 1,
+          sourcePageNumber: 1,
+          sliceIndex: 0,
+          imagePath: imgPath,
+          mediaType: 'image/png' as const,
+          width: 100,
+          height: 100,
+          byteSize: 15,
+          isOverlapSlice: false,
+          nativeText: '空腹血糖 6.5 mmol/L'
+        }]
+      };
+
+      // 1) 先提交一版合法页预览并记录物理文件；模拟第二次写预览在复制阶段失租：必须抛出异常且不得覆盖旧页字节，暂存 rev 目录同步清理
+      const origImgPath = join(tempImgDir, 'orig-v1.png');
+      writeFileSync(origImgPath, Buffer.from('ORIGINAL-BYTES-V1'));
+      const committedPages = store.documents.savePreparedPages(document.id, {
+        ...prepared,
+        pages: [{ ...prepared.pages[0]!, imagePath: origImgPath }]
+      });
+      expect(committedPages).toHaveLength(1);
+      const committedAbsPath = store.vault.resolveSafePath(committedPages[0]!.imageRelPath);
+      expect(readFileSync(committedAbsPath).toString('utf8')).toBe('ORIGINAL-BYTES-V1');
+
+      const corruptImgPath = join(tempImgDir, 'corrupt-v2.png');
+      writeFileSync(corruptImgPath, Buffer.from('CORRUPT-STALE-V2'));
+      let checks = 0;
+      expect(() =>
+        store.documents.savePreparedPages(
+          document.id,
+          {
+            ...prepared,
+            pages: [{ ...prepared.pages[0]!, imagePath: corruptImgPath }]
+          },
+          () => {
+            checks += 1;
+            return checks === 1;
+          }
+        )
+      ).toThrow('WORKER_LEASE_LOST');
+      const pagesAfterAbort = store.documents.listDocumentPages(document.id);
+      expect(pagesAfterAbort).toHaveLength(1);
+      expect(pagesAfterAbort[0]!.imageRelPath).toBe(committedPages[0]!.imageRelPath);
+      expect(readFileSync(committedAbsPath).toString('utf8')).toBe('ORIGINAL-BYTES-V1');
+      expect(store.documents.getDocument(document.id)?.pageCount).toBe(1);
+      expect(readdirSync(join(store.vault.pagesDir, document.id)).filter((e) => e.startsWith('rev-'))).toHaveLength(1);
+
+      // 2) 租约失效后调用 adapter.savePreparedPages / saveCachedChunk 均被拒绝且保持已提交快照不变
+      expect(() =>
+        schedulerStore.savePreparedPages(
+          document.id,
+          {
+            ...prepared,
+            pages: [{ ...prepared.pages[0]!, imagePath: corruptImgPath }]
+          },
+          {
+            jobId: job.id,
+            leaseOwner: 'wrong-worker',
+            attemptCount: job.attemptCount
+          }
+        )
+      ).toThrow('WORKER_LEASE_LOST');
+      const staleChunk = ChunkExtractionOutputSchema.parse({
+        isMedicalDocument: true,
+        documentMeta: { docType: 'lab', title: '失租分片', examDate: '2026-04-02' },
+        labResults: [],
+        clinicalFindings: []
+      });
+      await expect(
+        schedulerStore.saveCachedChunk!(
+          {
+            documentId: document.id,
+            sourceSha256: document.sha256,
+            modelId: 'm',
+            promptVersion: EXTRACTION_PROMPT_VERSION,
+            startPage: 1,
+            endPage: 1,
+            output: staleChunk
+          },
+          { jobId: job.id, leaseOwner: 'wrong-worker', attemptCount: job.attemptCount }
+        )
+      ).rejects.toThrow('WORKER_LEASE_LOST');
+      expect(store.documents.listDocumentPages(document.id).map((p) => p.imageRelPath)).toEqual([
+        committedPages[0]!.imageRelPath
+      ]);
+      expect(readFileSync(committedAbsPath).toString('utf8')).toBe('ORIGINAL-BYTES-V1');
+      expect(
+        store.documents.listCachedChunks({
+          documentId: document.id,
+          sourceSha256: document.sha256,
+          modelId: 'm',
+          promptVersion: EXTRACTION_PROMPT_VERSION
+        })
+      ).toEqual([]);
+
+      // 3) 正常提交验证：completeExtractionJob / completeAssessmentJob 均先于业务表写入执行
+      const callOrder: string[] = [];
+      const origCompleteExtract = store.jobs.completeExtractionJob.bind(store.jobs);
+      const origCommitExtract = store.documents.commitExtractionResult.bind(store.documents);
+      vi.spyOn(store.jobs, 'completeExtractionJob').mockImplementation((...args) => {
+        callOrder.push('completeExtractionJob');
+        return origCompleteExtract(...args);
+      });
+      vi.spyOn(store.documents, 'commitExtractionResult').mockImplementation((...args) => {
+        callOrder.push('commitExtractionResult');
+        return origCommitExtract(...args);
+      });
+
+      const extractRes = schedulerStore.commitExtractionSuccess({
+        jobId: job.id,
+        documentId: document.id,
+        expectedMemberId: m.id,
+        leaseOwner: 'w-cf-1',
+        attemptCount: job.attemptCount,
+        callsMadeDelta: 1,
+        result: {
+          documentId: document.id,
+          isMedicalDocument: true,
+          nonMedicalReason: null,
+          pageCount: 1,
+          preparationWarnings: [],
+          documentMeta: {
+            docType: 'lab',
+            title: '先认领测试',
+            organization: null,
+            department: null,
+            examDate: '2026-04-02',
+            reportDate: null,
+            patientName: '王五',
+            patientGender: null,
+            patientAge: null
+          },
+          labResults: [{
+            rawName: '空腹血糖',
+            valueText: '6.5',
+            numericValue: 6.5,
+            comparator: null,
+            unit: 'mmol/L',
+            refLow: 3.9,
+            refHigh: 6.1,
+            refText: '3.9-6.1',
+            abnormalFlag: 'high',
+            examDate: '2026-04-02',
+            specimen: '静脉血',
+            method: null,
+            pageNumber: 1,
+            regionHint: null,
+            needsAttention: false,
+            attentionReason: null
+          }],
+          clinicalFindings: [],
+          identityResolution: {
+            status: 'matched',
+            reportedName: '王五',
+            reportedNames: ['王五'],
+            matchedMemberId: m.id,
+            reason: null
+          },
+          needsAttentionCount: 0,
+          callsMade: 1,
+          chunksCompleted: 1
+        }
+      });
+      expect(extractRes.applied).toBe(true);
+      expect(callOrder).toEqual(['completeExtractionJob', 'commitExtractionResult']);
+
+      store.jobs.scheduleDebouncedAssessment(m.id, extractRes.memberDataVersion, 0);
+      const assessJob = store.jobs.claimDueAssessmentJobs('w-cf-assess', 1, 60_000)[0]!;
+      const origCompleteAssess = store.jobs.completeAssessmentJob.bind(store.jobs);
+      const origPublishAssess = store.assessments.publishSnapshot.bind(store.assessments);
+      vi.spyOn(store.jobs, 'completeAssessmentJob').mockImplementation((...args) => {
+        callOrder.push('completeAssessmentJob');
+        return origCompleteAssess(...args);
+      });
+      vi.spyOn(store.assessments, 'publishSnapshot').mockImplementation((...args) => {
+        callOrder.push('publishSnapshot');
+        return origPublishAssess(...args);
+      });
+
+      const publishRes = schedulerStore.publishAssessmentSuccess({
+        jobId: assessJob.id,
+        memberId: m.id,
+        leaseOwner: 'w-cf-assess',
+        attemptCount: assessJob.attemptCount,
+        basedOnDataVersion: extractRes.memberDataVersion,
+        callsMadeDelta: 1,
+        assessModelId: 'm',
+        snapshot: {
+          version: 1,
+          publishedAt: '2026-04-02T00:00:00Z',
+          reviewStatus: 'verified_passed',
+          draft: { overview: { headline: '先认领综合', summary: '血糖偏高', limitations: [] }, systems: [], crossSystemInsights: [], actions: [] },
+          callsMade: 1,
+          safetyRemovedCount: 0
+        },
+        sourceRefMap: {},
+        noteRefMap: {}
+      });
+      expect(publishRes).toEqual({ published: true, applied: true });
+      expect(callOrder.slice(-2)).toEqual(['completeAssessmentJob', 'publishSnapshot']);
+    } finally {
+      vi.restoreAllMocks();
       store.close();
     }
   });

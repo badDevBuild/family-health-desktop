@@ -74,48 +74,67 @@ export interface V4SchedulerStore {
   recoverInterruptedJobsOnStartup(): void;
   requeueExpiredLeases(): void;
   claimNextExtractionJobs(workerId: string, limit: number, leaseMs: number): ScheduledExtractionJob[];
-  renewExtractionLease(jobId: string, workerId: string, leaseMs: number): boolean;
+  renewExtractionLease(jobId: string, workerId: string, leaseMs: number, attemptCount?: number): boolean;
+  hasActiveExtractionLease?(jobId: string, workerId: string, attemptCount: number): boolean;
   getExtractionContext(documentId: string): SchedulerExtractionContext | null;
-  savePreparedPages(documentId: string, prepared: PreparedDocument): void;
+  savePreparedPages(
+    documentId: string,
+    prepared: PreparedDocument,
+    lease?: { jobId: string; leaseOwner: string; attemptCount: number }
+  ): void;
   getCachedChunk?: ChunkCacheLookup;
   listCachedChunks?: ChunkCacheListByDoc;
-  saveCachedChunk?: ChunkCacheSave;
+  saveCachedChunk?: (
+    entry: Parameters<ChunkCacheSave>[0],
+    lease?: { jobId: string; leaseOwner: string; attemptCount: number }
+  ) => ReturnType<ChunkCacheSave>;
   commitExtractionSuccess(params: {
     jobId: string;
     documentId: string;
     expectedMemberId: string;
+    leaseOwner: string;
+    attemptCount: number;
     result: ExtractedDocumentResult;
     callsMadeDelta: number;
-  }): { memberId: string; documentStatus: DocumentStatus; memberDataVersion: number };
+  }): { memberId: string; documentStatus: DocumentStatus; memberDataVersion: number; applied?: boolean; reassigned?: boolean };
   scheduleExtractionRetry(params: {
     jobId: string;
     documentId: string;
+    leaseOwner: string;
+    attemptCount: number;
     delayMs: number;
     callsMadeDelta: number;
     errorCode: string;
     errorMessage: string;
-  }): void;
+  }): boolean | void;
   parkExtractionWaitingAuth(params: {
     jobId: string;
     documentId: string;
+    leaseOwner: string;
+    attemptCount: number;
     callsMadeDelta: number;
     errorCode: string;
     errorMessage: string;
-  }): void;
+  }): boolean | void;
   failExtractionJob(params: {
     jobId: string;
     documentId: string;
+    leaseOwner: string;
+    attemptCount: number;
     callsMadeDelta: number;
     errorCode: string;
     errorMessage: string;
-  }): void;
+  }): boolean | void;
   scheduleDebouncedAssessment(memberId: string, dataVersion: number, debounceMs: number): void;
   claimDueAssessmentJobs(workerId: string, limit: number, leaseMs: number): ScheduledAssessmentJob[];
-  renewAssessmentLease(jobId: string, workerId: string, leaseMs: number): boolean;
+  renewAssessmentLease(jobId: string, workerId: string, leaseMs: number, attemptCount?: number): boolean;
+  hasActiveAssessmentLease?(jobId: string, workerId: string, attemptCount: number): boolean;
   getAssessmentContext(memberId: string): SchedulerAssessmentContext | null;
   publishAssessmentSuccess(params: {
     jobId: string;
     memberId: string;
+    leaseOwner: string;
+    attemptCount: number;
     basedOnDataVersion: number;
     callsMadeDelta: number;
     assessModelId: string;
@@ -123,29 +142,36 @@ export interface V4SchedulerStore {
     snapshot: PublishedAssessmentSnapshotV4;
     sourceRefMap: Record<string, string>;
     noteRefMap: Record<string, string>;
-  }): void;
+  }): { published?: boolean; applied?: boolean } | void;
   scheduleAssessmentRetry(params: {
     jobId: string;
     memberId: string;
+    leaseOwner: string;
+    attemptCount: number;
     delayMs: number;
     callsMadeDelta: number;
     errorCode: string;
     errorMessage: string;
-  }): void;
+  }): boolean | void;
   parkAssessmentWaitingAuth(params: {
     jobId: string;
     memberId: string;
+    leaseOwner: string;
+    attemptCount: number;
     callsMadeDelta: number;
     errorCode: string;
     errorMessage: string;
-  }): void;
+  }): boolean | void;
   failAssessmentJob(params: {
     jobId: string;
     memberId: string;
+    leaseOwner: string;
+    attemptCount: number;
     callsMadeDelta: number;
     errorCode: string;
     errorMessage: string;
-  }): void;
+    basedOnDataVersion?: number;
+  }): boolean | void;
   getEarliestWakeDelayMs(): number | null;
   appendSanitizedLog?(event: Record<string, unknown>): void;
 }
@@ -173,8 +199,19 @@ export interface PersistentSchedulerConfig {
   onEvent?: (event: SchedulerEvent) => void;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function isAuthErrorCode(code: string): boolean {
@@ -184,6 +221,27 @@ function isAuthErrorCode(code: string): boolean {
 function isRetryableExtractionCode(code: string, err: unknown): boolean {
   if (err instanceof ModelError) return err.retryable;
   return code === 'rate_limited' || code === 'server_busy' || code === 'timeout';
+}
+
+function wrapClientWithLeaseGuard(client: ModelClient, assertLeaseActive: () => void): ModelClient {
+  return {
+    channelKey: client.channelKey,
+    recipient: client.recipient,
+    ...(client.modelId !== undefined ? { modelId: client.modelId } : {}),
+    defaultConcurrency: client.defaultConcurrency,
+    checkConnection: () => client.checkConnection(),
+    generateStructured(req) {
+      assertLeaseActive();
+      const origBeforeSend = req.beforeSend;
+      return client.generateStructured({
+        ...req,
+        beforeSend: () => {
+          assertLeaseActive();
+          origBeforeSend?.();
+        }
+      });
+    }
+  };
 }
 
 /**
@@ -253,6 +311,8 @@ export class PersistentV4Scheduler {
       this.store.failExtractionJob({
         jobId: job.id,
         documentId: job.documentId,
+        leaseOwner: this.workerId,
+        attemptCount: job.attemptCount,
         callsMadeDelta: 0,
         errorCode: 'DOCUMENT_NOT_FOUND',
         errorMessage: '未找到文档记录或成员归属信息'
@@ -260,41 +320,88 @@ export class PersistentV4Scheduler {
       return;
     }
 
+    const jobAbort = new AbortController();
+    const onOuterAbort = () => jobAbort.abort(signal?.reason);
+    if (signal?.aborted) {
+      jobAbort.abort(signal.reason);
+    } else if (signal) {
+      signal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+
     const heartbeat = setInterval(() => {
-      this.store.renewExtractionLease(job.id, this.workerId, this.extractLeaseMs);
+      const renewed = this.store.renewExtractionLease(job.id, this.workerId, this.extractLeaseMs, job.attemptCount);
+      if (!renewed) {
+        clearInterval(heartbeat);
+        jobAbort.abort(new Error('WORKER_LEASE_LOST'));
+      }
     }, this.leaseHeartbeatMs);
 
-    const tempDir = await mkdtemp(join(tmpdir(), 'v4-sched-'));
+    let tempDir: string | null = null;
     try {
+      tempDir = await mkdtemp(join(tmpdir(), 'v4-sched-'));
       const prepared = await this.prepareSemaphore.run(() =>
         prepareDocument({
           documentId: ctx.document.documentId,
           filePath: ctx.document.filePath,
           displayName: ctx.document.displayName,
-          workDir: tempDir,
+          workDir: tempDir!,
           ...(this.maxPagesPerBatch !== undefined ? { maxPagesPerBatch: this.maxPagesPerBatch } : {})
         })
       );
-      this.store.savePreparedPages(job.documentId, prepared);
+      if (this.store.hasActiveExtractionLease && !this.store.hasActiveExtractionLease(job.id, this.workerId, job.attemptCount)) {
+        return;
+      }
+      this.store.savePreparedPages(job.documentId, prepared, {
+        jobId: job.id,
+        leaseOwner: this.workerId,
+        attemptCount: job.attemptCount
+      });
 
+      const rawSaveCachedChunk = this.store.saveCachedChunk;
+      const guardedSaveCachedChunk = rawSaveCachedChunk
+        ? (async (entry: Parameters<NonNullable<typeof rawSaveCachedChunk>>[0]) => {
+          if (this.store.hasActiveExtractionLease && !this.store.hasActiveExtractionLease(job.id, this.workerId, job.attemptCount)) {
+            throw new Error('WORKER_LEASE_LOST: extraction lease expired before saving cached chunk');
+          }
+          await rawSaveCachedChunk(entry, {
+            jobId: job.id,
+            leaseOwner: this.workerId,
+            attemptCount: job.attemptCount
+          });
+        })
+        : undefined;
+
+      const assertExtractLease = () => {
+        if (this.store.hasActiveExtractionLease && !this.store.hasActiveExtractionLease(job.id, this.workerId, job.attemptCount)) {
+          jobAbort.abort(new Error('WORKER_LEASE_LOST'));
+          throw new Error('WORKER_LEASE_LOST: extraction lease lost before HTTP send');
+        }
+      };
+      const guardedExtractClient = wrapClientWithLeaseGuard(this.extractClient, assertExtractLease);
+      const guardedVerifyClient = wrapClientWithLeaseGuard(this.assessClient, assertExtractLease);
       const shouldPassVerifyModel = Boolean(this.assessModelOverride)
         && this.assessModelOverride !== (this.extractModelOverride ?? this.extractClient.modelId);
       const shouldPassVerifyClient = shouldPassVerifyModel || this.assessClient !== this.extractClient;
       const extraction = await extractDocument({
         prepared,
         documentRef: job.documentId,
-        client: this.extractClient,
-        ...(shouldPassVerifyClient ? { verifyClient: this.assessClient } : {}),
+        client: guardedExtractClient,
+        ...(shouldPassVerifyClient ? { verifyClient: guardedVerifyClient } : {}),
         ...(shouldPassVerifyModel && this.assessModelOverride ? { verifyModelOverride: this.assessModelOverride } : {}),
         expectedMember: ctx.expectedMember,
         allMembers: ctx.allMembers,
         ...(this.extractModelOverride ? { modelOverride: this.extractModelOverride } : {}),
         ...(this.store.getCachedChunk ? { getCachedChunk: this.store.getCachedChunk } : {}),
         ...(this.store.listCachedChunks ? { listCachedChunks: this.store.listCachedChunks } : {}),
-        ...(this.store.saveCachedChunk ? { saveCachedChunk: this.store.saveCachedChunk } : {}),
-        ...(signal ? { signal } : {}),
+        ...(guardedSaveCachedChunk ? { saveCachedChunk: guardedSaveCachedChunk } : {}),
+        signal: jobAbort.signal,
         schedule: (fn, onAttemptFailed) =>
-          this.rateLimiter.run(fn, {
+          this.rateLimiter.run(() => {
+            if (this.store.hasActiveExtractionLease && !this.store.hasActiveExtractionLease(job.id, this.workerId, job.attemptCount)) {
+              throw new Error('WORKER_LEASE_LOST: extraction lease expired before model call');
+            }
+            return fn();
+          }, {
             maxRetries: 2,
             baseBackoffMs: this.baseBackoffMs,
             ...(onAttemptFailed ? { onAttemptFailed } : {})
@@ -305,9 +412,25 @@ export class PersistentV4Scheduler {
         jobId: job.id,
         documentId: job.documentId,
         expectedMemberId: ctx.expectedMember.id,
+        leaseOwner: this.workerId,
+        attemptCount: job.attemptCount,
         result: extraction,
         callsMadeDelta: extraction.callsMade
       });
+
+      if (committed.applied === false || committed.memberId !== ctx.expectedMember.id) {
+        if (committed.reassigned) {
+          this.onEvent?.({
+            type: 'job_updated',
+            kind: 'extract',
+            jobId: job.id,
+            targetId: job.documentId,
+            status: 'failed',
+            errorCode: 'REASSIGNED'
+          });
+        }
+        return;
+      }
 
       this.onEvent?.({
         type: 'job_updated',
@@ -335,6 +458,14 @@ export class PersistentV4Scheduler {
         );
       }
     } catch (error) {
+      if (
+        (error instanceof Error
+          && (error.message.startsWith('WORKER_LEASE_LOST')
+            || (error.cause instanceof Error && error.cause.message.startsWith('WORKER_LEASE_LOST'))))
+        || (jobAbort.signal.aborted && !signal?.aborted)
+      ) {
+        return;
+      }
       const callsMadeDelta = error instanceof ExtractionRunError
         ? error.callsMade
         : (error instanceof ModelError ? (error.httpCallsMade ?? 0) : 0);
@@ -361,76 +492,146 @@ export class PersistentV4Scheduler {
         callsMadeDelta
       });
 
-      if (isAuthErrorCode(code)) {
-        this.store.parkExtractionWaitingAuth({
+      if (signal?.aborted || code === 'ABORTED') {
+        const applied = this.store.scheduleExtractionRetry({
           jobId: job.id,
           documentId: job.documentId,
+          leaseOwner: this.workerId,
+          attemptCount: job.attemptCount,
+          delayMs: 0,
+          callsMadeDelta,
+          errorCode: 'ABORTED',
+          errorMessage: '模型配置已切换，将使用新服务继续整理'
+        });
+        if (applied !== false) {
+          this.onEvent?.({
+            type: 'job_updated',
+            kind: 'extract',
+            jobId: job.id,
+            targetId: job.documentId,
+            status: 'retry_wait',
+            errorCode: 'ABORTED'
+          });
+        }
+      } else if (isAuthErrorCode(code)) {
+        const applied = this.store.parkExtractionWaitingAuth({
+          jobId: job.id,
+          documentId: job.documentId,
+          leaseOwner: this.workerId,
+          attemptCount: job.attemptCount,
           callsMadeDelta,
           errorCode: code,
           errorMessage: safeMessage
         });
-        this.onEvent?.({
-          type: 'job_updated',
-          kind: 'extract',
-          jobId: job.id,
-          targetId: job.documentId,
-          status: 'waiting_auth',
-          errorCode: code
-        });
+        if (applied !== false) {
+          this.onEvent?.({
+            type: 'job_updated',
+            kind: 'extract',
+            jobId: job.id,
+            targetId: job.documentId,
+            status: 'waiting_auth',
+            errorCode: code
+          });
+          this.onEvent?.({
+            type: 'document_updated',
+            documentId: job.documentId,
+            memberId: ctx.expectedMember.id,
+            status: 'queued'
+          });
+        }
       } else if (isRetryableExtractionCode(code, error) && job.attemptCount < this.maxAttempts) {
         const retryAfterMs = error instanceof ModelError ? error.retryAfterMs : undefined;
         const delayMs = retryAfterMs ?? Math.min(30_000, this.baseBackoffMs * 2 ** (job.attemptCount - 1));
-        this.store.scheduleExtractionRetry({
+        const applied = this.store.scheduleExtractionRetry({
           jobId: job.id,
           documentId: job.documentId,
+          leaseOwner: this.workerId,
+          attemptCount: job.attemptCount,
           delayMs,
           callsMadeDelta,
           errorCode: code,
           errorMessage: safeMessage
         });
-        this.onEvent?.({
-          type: 'job_updated',
-          kind: 'extract',
-          jobId: job.id,
-          targetId: job.documentId,
-          status: 'retry_wait',
-          errorCode: code
-        });
+        if (applied !== false) {
+          this.onEvent?.({
+            type: 'job_updated',
+            kind: 'extract',
+            jobId: job.id,
+            targetId: job.documentId,
+            status: 'retry_wait',
+            errorCode: code
+          });
+        }
       } else {
-        this.store.failExtractionJob({
+        const applied = this.store.failExtractionJob({
           jobId: job.id,
           documentId: job.documentId,
+          leaseOwner: this.workerId,
+          attemptCount: job.attemptCount,
           callsMadeDelta,
           errorCode: code,
           errorMessage: safeMessage
         });
-        this.onEvent?.({
-          type: 'job_updated',
-          kind: 'extract',
-          jobId: job.id,
-          targetId: job.documentId,
-          status: 'failed',
-          errorCode: code
-        });
-        this.onEvent?.({
-          type: 'document_updated',
-          documentId: job.documentId,
-          memberId: ctx.expectedMember.id,
-          status: 'failed'
-        });
+        if (applied !== false) {
+          this.onEvent?.({
+            type: 'job_updated',
+            kind: 'extract',
+            jobId: job.id,
+            targetId: job.documentId,
+            status: 'failed',
+            errorCode: code
+          });
+          this.onEvent?.({
+            type: 'document_updated',
+            documentId: job.documentId,
+            memberId: ctx.expectedMember.id,
+            status: 'failed'
+          });
+        }
       }
     } finally {
       clearInterval(heartbeat);
-      await rm(tempDir, { recursive: true, force: true });
+      if (signal) {
+        signal.removeEventListener('abort', onOuterAbort);
+      }
+      if (tempDir) {
+        await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+      }
     }
   }
 
-  private async runAssessmentJob(job: ScheduledAssessmentJob): Promise<void> {
+  private async runAssessmentJob(job: ScheduledAssessmentJob, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) {
+      const applied = this.store.scheduleAssessmentRetry({
+        jobId: job.id,
+        memberId: job.memberId,
+        leaseOwner: this.workerId,
+        attemptCount: job.attemptCount,
+        delayMs: 0,
+        callsMadeDelta: 0,
+        errorCode: 'ABORTED',
+        errorMessage: '模型配置已切换，将使用新服务继续综合解读'
+      });
+      if (applied !== false) {
+        this.onEvent?.({
+          type: 'job_updated',
+          kind: 'assess',
+          jobId: job.id,
+          targetId: job.memberId,
+          status: 'retry_wait',
+          errorCode: 'ABORTED'
+        });
+      }
+      return;
+    }
+
     const ctx = this.store.getAssessmentContext(job.memberId);
     if (!ctx) {
       this.store.failAssessmentJob({
         jobId: job.id,
         memberId: job.memberId,
+        leaseOwner: this.workerId,
+        attemptCount: job.attemptCount,
         callsMadeDelta: 0,
         errorCode: 'MEMBER_NOT_FOUND',
         errorMessage: '未找到成员档案或可用于综合分析的资料'
@@ -438,11 +639,26 @@ export class PersistentV4Scheduler {
       return;
     }
 
+    const jobAbort = new AbortController();
+    const onOuterAbort = () => jobAbort.abort(signal?.reason);
+    if (signal?.aborted) {
+      jobAbort.abort(signal.reason);
+    } else if (signal) {
+      signal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+
     const heartbeat = setInterval(() => {
-      this.store.renewAssessmentLease(job.id, this.workerId, this.assessLeaseMs);
+      const renewed = this.store.renewAssessmentLease(job.id, this.workerId, this.assessLeaseMs, job.attemptCount);
+      if (!renewed) {
+        clearInterval(heartbeat);
+        jobAbort.abort(new Error('WORKER_LEASE_LOST'));
+      }
     }, this.leaseHeartbeatMs);
 
     try {
+      if (this.store.hasActiveAssessmentLease && !this.store.hasActiveAssessmentLease(job.id, this.workerId, job.attemptCount)) {
+        return;
+      }
       const analysisDate = this.analysisDate ?? new Date().toISOString().slice(0, 10);
       const input = buildMemberAnalysisInput({
         analysisDate,
@@ -453,22 +669,38 @@ export class PersistentV4Scheduler {
         knownNames: ctx.knownNames
       });
 
+      const assertAssessLease = () => {
+        if (this.store.hasActiveAssessmentLease && !this.store.hasActiveAssessmentLease(job.id, this.workerId, job.attemptCount)) {
+          jobAbort.abort(new Error('WORKER_LEASE_LOST'));
+          throw new Error('WORKER_LEASE_LOST: assessment lease lost before HTTP send');
+        }
+      };
+      const guardedAssessClient = wrapClientWithLeaseGuard(this.assessClient, assertAssessLease);
+      const guardedReviewClient = wrapClientWithLeaseGuard(this.reviewClient, assertAssessLease);
+
       const res = await runMemberAssessment({
         input,
-        assessClient: this.assessClient,
-        reviewClient: this.reviewClient,
+        assessClient: guardedAssessClient,
+        reviewClient: guardedReviewClient,
         ...(this.assessModelOverride ? { assessModelOverride: this.assessModelOverride } : {}),
         ...(this.reviewModelOverride ? { reviewModelOverride: this.reviewModelOverride } : {}),
+        signal: jobAbort.signal,
         previousPublished: ctx.previousPublished,
         hasNewMaterial: ctx.hasNewMaterial
       });
 
+      if (jobAbort.signal.aborted && !signal?.aborted) {
+        return;
+      }
+
       if (res.status === 'published') {
         const sourceRefMap = Object.fromEntries(input.docRefMap.entries());
         const noteRefMap = Object.fromEntries(input.noteRefMap.entries());
-        this.store.publishAssessmentSuccess({
+        const pubRes = this.store.publishAssessmentSuccess({
           jobId: job.id,
           memberId: job.memberId,
+          leaseOwner: this.workerId,
+          attemptCount: job.attemptCount,
           basedOnDataVersion: ctx.currentDataVersion,
           callsMadeDelta: res.snapshot.callsMade,
           assessModelId: this.assessModelOverride ?? this.assessClient.modelId ?? this.assessClient.channelKey,
@@ -479,99 +711,146 @@ export class PersistentV4Scheduler {
           sourceRefMap,
           noteRefMap
         });
-        this.onEvent?.({
-          type: 'job_updated',
-          kind: 'assess',
-          jobId: job.id,
-          targetId: job.memberId,
-          status: 'succeeded'
-        });
-        this.onEvent?.({
-          type: 'assessment_updated',
-          memberId: job.memberId,
-          status: 'published',
-          version: res.snapshot.version
-        });
+        if (!pubRes || pubRes.applied !== false) {
+          this.onEvent?.({
+            type: 'job_updated',
+            kind: 'assess',
+            jobId: job.id,
+            targetId: job.memberId,
+            status: 'succeeded'
+          });
+          if (!pubRes || pubRes.published !== false) {
+            this.onEvent?.({
+              type: 'assessment_updated',
+              memberId: job.memberId,
+              status: 'published',
+              version: res.snapshot.version
+            });
+          }
+        }
         return;
       }
 
-      if (isAuthErrorCode(res.errorCode)) {
-        this.store.parkAssessmentWaitingAuth({
+      if (signal?.aborted || res.errorCode === 'ABORTED') {
+        const applied = this.store.scheduleAssessmentRetry({
           jobId: job.id,
           memberId: job.memberId,
+          leaseOwner: this.workerId,
+          attemptCount: job.attemptCount,
+          delayMs: 0,
+          callsMadeDelta: res.callsMade,
+          errorCode: 'ABORTED',
+          errorMessage: '模型配置已切换，将使用新服务继续综合解读'
+        });
+        if (applied !== false) {
+          this.onEvent?.({
+            type: 'job_updated',
+            kind: 'assess',
+            jobId: job.id,
+            targetId: job.memberId,
+            status: 'retry_wait',
+            errorCode: 'ABORTED'
+          });
+        }
+      } else if (isAuthErrorCode(res.errorCode)) {
+        const applied = this.store.parkAssessmentWaitingAuth({
+          jobId: job.id,
+          memberId: job.memberId,
+          leaseOwner: this.workerId,
+          attemptCount: job.attemptCount,
           callsMadeDelta: res.callsMade,
           errorCode: res.errorCode,
           errorMessage: res.errorMessage
         });
-        this.onEvent?.({
-          type: 'job_updated',
-          kind: 'assess',
-          jobId: job.id,
-          targetId: job.memberId,
-          status: 'waiting_auth',
-          errorCode: res.errorCode
-        });
+        if (applied !== false) {
+          this.onEvent?.({
+            type: 'job_updated',
+            kind: 'assess',
+            jobId: job.id,
+            targetId: job.memberId,
+            status: 'waiting_auth',
+            errorCode: res.errorCode
+          });
+        }
       } else if (res.retryable && job.attemptCount < this.maxAssessAttempts) {
         const delayMs = Math.min(30_000, this.baseBackoffMs * 2 ** (job.attemptCount - 1));
-        this.store.scheduleAssessmentRetry({
+        const applied = this.store.scheduleAssessmentRetry({
           jobId: job.id,
           memberId: job.memberId,
+          leaseOwner: this.workerId,
+          attemptCount: job.attemptCount,
           delayMs,
           callsMadeDelta: res.callsMade,
           errorCode: res.errorCode,
           errorMessage: res.errorMessage
         });
-        this.onEvent?.({
-          type: 'job_updated',
-          kind: 'assess',
-          jobId: job.id,
-          targetId: job.memberId,
-          status: 'retry_wait',
-          errorCode: res.errorCode
-        });
+        if (applied !== false) {
+          this.onEvent?.({
+            type: 'job_updated',
+            kind: 'assess',
+            jobId: job.id,
+            targetId: job.memberId,
+            status: 'retry_wait',
+            errorCode: res.errorCode
+          });
+        }
       } else {
-        this.store.failAssessmentJob({
+        const applied = this.store.failAssessmentJob({
           jobId: job.id,
           memberId: job.memberId,
+          leaseOwner: this.workerId,
+          attemptCount: job.attemptCount,
           callsMadeDelta: res.callsMade,
           errorCode: res.errorCode,
-          errorMessage: res.errorMessage
+          errorMessage: res.errorMessage,
+          basedOnDataVersion: ctx.currentDataVersion
         });
-        this.onEvent?.({
-          type: 'job_updated',
-          kind: 'assess',
-          jobId: job.id,
-          targetId: job.memberId,
-          status: 'failed',
-          errorCode: res.errorCode
-        });
-        this.onEvent?.({
-          type: 'assessment_updated',
-          memberId: job.memberId,
-          status: 'failed',
-          errorCode: res.errorCode
-        });
+        if (applied !== false) {
+          this.onEvent?.({
+            type: 'job_updated',
+            kind: 'assess',
+            jobId: job.id,
+            targetId: job.memberId,
+            status: 'failed',
+            errorCode: res.errorCode
+          });
+          this.onEvent?.({
+            type: 'assessment_updated',
+            memberId: job.memberId,
+            status: 'failed',
+            errorCode: res.errorCode
+          });
+        }
       }
     } finally {
       clearInterval(heartbeat);
+      if (signal) {
+        signal.removeEventListener('abort', onOuterAbort);
+      }
     }
   }
 
   /** 执行一轮队列领取并并发运行；返回本轮实际处理任务数 */
   async runOnePass(signal?: AbortSignal): Promise<{ extractionCount: number; assessmentCount: number }> {
+    if (signal?.aborted) return { extractionCount: 0, assessmentCount: 0 };
     this.store.requeueExpiredLeases();
 
     const extractSlots = Math.max(1, this.extractClient.defaultConcurrency);
-    const extractJobs = this.store.claimNextExtractionJobs(this.workerId, extractSlots, this.extractLeaseMs);
-    const assessJobs = this.enableAssessment
-      ? this.store.claimDueAssessmentJobs(this.workerId, 2, this.assessLeaseMs)
-      : [];
+    const extractJobs = signal?.aborted
+      ? []
+      : this.store.claimNextExtractionJobs(this.workerId, extractSlots, this.extractLeaseMs);
 
     if (extractJobs.length > 0) {
       await Promise.allSettled(extractJobs.map((job) => this.runExtractionJob(job, signal)));
     }
+    if (signal?.aborted) {
+      return { extractionCount: extractJobs.length, assessmentCount: 0 };
+    }
+    const assessJobs = this.enableAssessment
+      ? this.store.claimDueAssessmentJobs(this.workerId, 2, this.assessLeaseMs)
+      : [];
     if (assessJobs.length > 0) {
-      await Promise.allSettled(assessJobs.map((job) => this.runAssessmentJob(job)));
+      await Promise.allSettled(assessJobs.map((job) => this.runAssessmentJob(job, signal)));
     }
     return { extractionCount: extractJobs.length, assessmentCount: assessJobs.length };
   }
@@ -584,12 +863,13 @@ export class PersistentV4Scheduler {
     for (let i = 0; i < maxIterations; i += 1) {
       if (opts?.signal?.aborted) break;
       const res = await this.runOnePass(opts?.signal);
+      if (opts?.signal?.aborted) break;
       if (res.extractionCount > 0 || res.assessmentCount > 0) {
         continue;
       }
       const wakeDelay = this.store.getEarliestWakeDelayMs();
       if (wakeDelay === null) break;
-      await sleep(Math.min(maxWaitSliceMs, Math.max(10, wakeDelay)));
+      await sleep(Math.min(maxWaitSliceMs, Math.max(10, wakeDelay)), opts?.signal);
     }
   }
 }

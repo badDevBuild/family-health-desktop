@@ -89,6 +89,8 @@ export type V4Result<T> =
       message: string;
       retryable: boolean;
       recipientLabel?: string;
+      endpointUrl?: string;
+      endpointKey?: string;
     };
   };
 
@@ -103,11 +105,46 @@ export const v4MemberSaveInputSchema = z.object({
 });
 export type V4MemberSaveInput = z.infer<typeof v4MemberSaveInputSchema>;
 
+/** 校验健康档案日期（仅接受合法公历 YYYY、YYYY-MM 或 YYYY-MM-DD） */
+export function isValidHealthDateString(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (/^\d{4}$/.test(trimmed)) {
+    const year = Number(trimmed);
+    return year >= 1900 && year <= 2100;
+  }
+  const ym = /^(\d{4})-(\d{2})$/.exec(trimmed);
+  if (ym) {
+    const year = Number(ym[1]);
+    const month = Number(ym[2]);
+    return year >= 1900 && year <= 2100 && month >= 1 && month <= 12;
+  }
+  const ymd = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (!ymd) return false;
+  const year = Number(ymd[1]);
+  const month = Number(ymd[2]);
+  const day = Number(ymd[3]);
+  if (year < 1900 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return false;
+  }
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
+}
+
+const optionalHealthDateSchema = z
+  .string()
+  .trim()
+  .max(20)
+  .refine((v) => !v || isValidHealthDateString(v), {
+    message: '日期格式或日历范围无效（支持 YYYY、YYYY-MM 或 YYYY-MM-DD）'
+  })
+  .nullable()
+  .optional();
+
 export const v4MemberNoteSaveInputSchema = z.object({
   id: z.string().min(1).max(120).optional(),
   memberId: z.string().min(1).max(120),
   kind: z.string().trim().min(1).max(40).default('self_note'),
-  effectiveDate: z.string().trim().max(20).nullable().optional(),
+  effectiveDate: optionalHealthDateSchema,
   content: z.string().trim().min(1).max(2_000)
 });
 export type V4MemberNoteSaveInput = z.infer<typeof v4MemberNoteSaveInputSchema>;
@@ -125,14 +162,14 @@ export const v4FactsUpdateInputSchema = z.discriminatedUnion('kind', [
     refHigh: z.number().finite().nullable().optional(),
     refText: z.string().trim().max(120).nullable().optional(),
     abnormalFlag: v4AbnormalFlagSchema.optional(),
-    examDate: z.string().trim().max(20).nullable().optional()
+    examDate: optionalHealthDateSchema
   }),
   z.object({
     kind: z.literal('clinical_finding'),
     id: z.string().min(1).max(120),
     delete: z.boolean().optional(),
     title: z.string().trim().min(1).max(160).optional(),
-    examDate: z.string().trim().max(20).nullable().optional(),
+    examDate: optionalHealthDateSchema,
     findings: z.string().trim().min(1).max(4_000).optional(),
     impression: z.string().trim().max(2_000).nullable().optional(),
     recommendations: z.string().trim().max(2_000).nullable().optional(),
@@ -165,6 +202,7 @@ export type V4DocumentsReassignInput = z.infer<typeof v4DocumentsReassignInputSc
 
 export const v4QueueProcessAllInputSchema = z.object({
   consentAcceptedRecipient: z.string().trim().min(1).max(120).optional(),
+  consentAcceptedEndpointKey: z.string().trim().min(1).max(500).optional(),
   includeFailed: z.boolean().optional(),
   triggerAssessmentForMemberId: z.string().min(1).max(120).optional()
 });
@@ -486,6 +524,7 @@ export interface V4BootstrapPayload {
   aiSettings: V4AiSettingsView;
   queueStats: V4QueueStats;
   legacyMigratedCount: number;
+  reduceMotion?: boolean;
 }
 
 export interface V4EventPayloadMap {

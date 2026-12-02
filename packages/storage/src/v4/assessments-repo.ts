@@ -376,6 +376,7 @@ export class AssessmentsRepositoryV4 {
     title: string;
     firstStep: string;
     timing: string;
+    sourceRefs?: string[];
     status: ActionItemRecordV4['status'];
     userScheduleText?: string | null;
     updatedAt?: string;
@@ -387,7 +388,7 @@ export class AssessmentsRepositoryV4 {
           id, member_id, snapshot_id, action_key, domain, is_top_priority,
           title, first_step, timing, department, caution, source_refs_json,
           status, user_schedule_text, created_at, updated_at, completed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '[]', ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         input.id ?? randomUUID(),
@@ -399,6 +400,7 @@ export class AssessmentsRepositoryV4 {
         input.title,
         input.firstStep,
         input.timing,
+        JSON.stringify(input.sourceRefs ?? []),
         input.status,
         input.userScheduleText ?? null,
         now,

@@ -1,7 +1,12 @@
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { basename, extname, join } from 'node:path';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, dirname, extname, join } from 'node:path';
 import { createCanvas } from '@napi-rs/canvas';
 import {
+  hasUrlEmbeddedCredential,
+  sanitizeEndpointUrlForDisplay,
   v4ActionUpdateInputSchema,
   v4AiSaveAndTestInputSchema,
   v4DocumentsImportPathsInputSchema,
@@ -31,6 +36,7 @@ import {
   DirectHttpModelClient,
   openPdfDocument,
   PersistentV4Scheduler,
+  prepareDocument,
   type ModelClient,
   type SchedulerEvent
 } from '@engine';
@@ -46,6 +52,8 @@ import { ApiKeyVault, type SafeStorageBackend } from './ai-providers/api-key-vau
 const AI_SETTINGS_KEY = 'ai_connection_v4';
 const CONSENT_SETTINGS_KEY = 'ai_consent_v4';
 const ACTIVE_MEMBER_KEY = 'active_member_id_v4';
+const DISPLAY_PREFS_KEY = 'display_preferences_v4';
+const FREELIST_SCRUB_STATE_KEY = 'freelist_scrub_v1';
 const DEFAULT_CONCURRENCY = 2;
 const MAX_IMPORT_FILE_BYTES = 80 * 1024 * 1024;
 const SUPPORTED_EXTS = new Set(['.pdf', '.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif', '.docx', '.doc', '.txt']);
@@ -66,6 +74,7 @@ interface StoredAiConfig {
 
 interface StoredConsent {
   recipientLabel: string;
+  endpointKey?: string;
   consentedAt: string;
 }
 
@@ -83,24 +92,72 @@ export type V4ModelClientFactory = (params: {
   recipient: string;
 }) => ModelClient;
 
-function fail<T>(code: string, message: string, retryable = false, recipientLabel?: string): V4Result<T> {
+function fail<T>(
+  code: string,
+  message: string,
+  retryable = false,
+  extra?: { recipientLabel?: string; endpointUrl?: string; endpointKey?: string }
+): V4Result<T> {
   return {
     ok: false,
     error: {
       code,
       message,
       retryable,
-      ...(recipientLabel ? { recipientLabel } : {})
+      ...(extra?.recipientLabel ? { recipientLabel: extra.recipientLabel } : {}),
+      ...(extra?.endpointUrl ? { endpointUrl: extra.endpointUrl } : {}),
+      ...(extra?.endpointKey ? { endpointKey: extra.endpointKey } : {})
     }
   };
 }
 
-function buildVaultProviderKey(protocol: V4ApiProtocol, baseUrl: string): string {
+function normalizeEndpointBaseUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
   try {
-    const parsed = new URL(baseUrl);
+    const parsed = new URL(trimmed);
+    parsed.hash = '';
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${cleanPath}${parsed.search || ''}`;
+  } catch {
+    const noHash = trimmed.replace(/#.*$/, '');
+    const qIdx = noHash.indexOf('?');
+    if (qIdx >= 0) {
+      return `${noHash.slice(0, qIdx).replace(/\/+$/, '')}${noHash.slice(qIdx)}`;
+    }
+    return noHash.replace(/\/+$/, '');
+  }
+}
+
+function canonicalEndpointKey(protocol: V4ApiProtocol, baseUrl: string): string {
+  let rawCanonical: string;
+  try {
+    const parsed = new URL(baseUrl.trim());
+    const pathname = parsed.pathname.replace(/\/+$/, '') || '/';
+    rawCanonical = `v4:${protocol}:${parsed.origin.toLowerCase()}${pathname}${parsed.search || ''}`;
+  } catch {
+    const noHash = baseUrl.trim().replace(/#.*$/, '');
+    const qIdx = noHash.indexOf('?');
+    const pathPart = (qIdx >= 0 ? noHash.slice(0, qIdx) : noHash).replace(/\/+$/, '').toLowerCase() || 'custom';
+    const searchPart = qIdx >= 0 ? noHash.slice(qIdx) : '';
+    rawCanonical = `v4:${protocol}:${pathPart}${searchPart}`;
+  }
+  if (rawCanonical.length <= 120) {
+    return rawCanonical;
+  }
+  const digest = createHash('sha256').update(rawCanonical).digest('hex');
+  return `v4h:${protocol}:${digest}`;
+}
+
+function buildVaultProviderKey(protocol: V4ApiProtocol, baseUrl: string): string {
+  return canonicalEndpointKey(protocol, baseUrl);
+}
+
+function legacyHostProviderKey(protocol: V4ApiProtocol, baseUrl: string): string | null {
+  try {
+    const parsed = new URL(baseUrl.trim());
     return `v4:${protocol}:${parsed.host.toLowerCase()}`;
   } catch {
-    return `v4:${protocol}:custom`;
+    return null;
   }
 }
 
@@ -168,6 +225,9 @@ export class V4AppService {
   private readonly clientFactory: V4ModelClientFactory;
   private activeAbortController: AbortController | null = null;
   private runningPromise: Promise<void> | null = null;
+  private aiConfigRevision = 0;
+  private runningConfigRevision: number | null = null;
+  private runToken = 0;
 
   constructor(params: {
     workspaceDir: string;
@@ -209,6 +269,27 @@ export class V4AppService {
     }
     this.legacyMigratedCount = migrated;
     this.store.jobs.recoverInterruptedJobsOnStartup();
+    try {
+      this.scrubLegacyConsentCredential();
+      this.migrateLegacyHostKeyForConfig(this.getStoredAiConfig());
+      this.ensureFreelistCompacted(false);
+    } catch {
+      // 畸形或超长旧密钥记录不阻断主进程启动
+    }
+  }
+
+  /** 启动或切换端点时将旧版仅按主机保存的密钥一次性迁至精确端点（并清理旧主机键），杜绝后续跨路径误继承 */
+  private migrateLegacyHostKeyForConfig(cfg: StoredAiConfig | null | undefined): void {
+    if (!cfg?.configured) return;
+    const exactKey = buildVaultProviderKey(cfg.protocol, cfg.baseUrl);
+    const legacyKey = legacyHostProviderKey(cfg.protocol, cfg.baseUrl);
+    if (!legacyKey || legacyKey === exactKey) return;
+    const legacySecret = this.vaultSecrets.getApiKey(legacyKey);
+    if (!legacySecret) return;
+    if (!this.vaultSecrets.getApiKey(exactKey)) {
+      this.vaultSecrets.setApiKey(exactKey, legacySecret);
+    }
+    this.vaultSecrets.deleteApiKey(legacyKey);
   }
 
   private mapMemberSummary(member: MemberRecordV4): V4MemberSummary {
@@ -231,28 +312,141 @@ export class V4AppService {
     };
   }
 
+  private markFreelistCompactPending(): void {
+    this.store.jobs.setSetting(FREELIST_SCRUB_STATE_KEY, {
+      status: 'pending',
+      updatedAt: new Date().toISOString()
+    });
+  }
+
+  private isWalCheckpointIncomplete(result: unknown): boolean {
+    const rows = Array.isArray(result) ? result : (result && typeof result === 'object' ? [result] : []);
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue;
+      const rec = row as { busy?: unknown; log?: unknown; checkpointed?: unknown };
+      if (typeof rec.busy === 'number' && rec.busy !== 0) {
+        return true;
+      }
+      if (
+        typeof rec.log === 'number'
+        && typeof rec.checkpointed === 'number'
+        && rec.log >= 0
+        && rec.checkpointed >= 0
+        && rec.checkpointed < rec.log
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 在清洗/覆盖敏感 URL 或升级旧库后清零释放页并截断 WAL；若遇 busy/未完全截断或 SQLITE_BUSY 则保留 pending 并在下次读/重开时自动重跑 */
+  private ensureFreelistCompacted(force = false): void {
+    const state = this.store.jobs.getSetting<{ status?: string }>(FREELIST_SCRUB_STATE_KEY);
+    if (!force && state?.status === 'done') {
+      return;
+    }
+    try {
+      const preCheckpoint = this.store.db.pragma('wal_checkpoint(TRUNCATE)');
+      if (this.isWalCheckpointIncomplete(preCheckpoint)) {
+        this.markFreelistCompactPending();
+        return;
+      }
+      this.store.db.exec('VACUUM');
+      const postCheckpoint = this.store.db.pragma('wal_checkpoint(TRUNCATE)');
+      if (this.isWalCheckpointIncomplete(postCheckpoint)) {
+        this.markFreelistCompactPending();
+        return;
+      }
+      this.store.jobs.setSetting(FREELIST_SCRUB_STATE_KEY, {
+        status: 'done',
+        updatedAt: new Date().toISOString()
+      });
+    } catch {
+      this.markFreelistCompactPending();
+    }
+  }
+
+  /** 清洗历史 ai_consent_v4 中可能携带 userinfo 或敏感 query 参数（如 ?token= / ?client_secret=）的 endpointKey，命中则直接删除旧知情同意记录 */
+  private scrubLegacyConsentCredential(): StoredConsent | null {
+    const consent = this.store.jobs.getSetting<StoredConsent>(CONSENT_SETTINGS_KEY);
+    if (!consent) return null;
+    if (typeof consent.endpointKey === 'string' && consent.endpointKey.length > 0) {
+      const candidateUrl = consent.endpointKey.replace(/^v4:[^:]+:/i, '');
+      const hasCreds =
+        hasUrlEmbeddedCredential(candidateUrl)
+        || hasUrlEmbeddedCredential(consent.endpointKey)
+        || (!/^[a-z][a-z0-9+.-]*:\/\//i.test(candidateUrl) && hasUrlEmbeddedCredential(`https://${candidateUrl}`));
+      if (hasCreds) {
+        this.store.db.prepare('DELETE FROM app_settings WHERE key = ?').run(CONSENT_SETTINGS_KEY);
+        this.markFreelistCompactPending();
+        this.ensureFreelistCompacted(true);
+        return null;
+      }
+    }
+    return consent;
+  }
+
+  private scrubEmbeddedCredentialsFromStoredConfig(cfg: StoredAiConfig): StoredAiConfig {
+    this.scrubLegacyConsentCredential();
+    if (!cfg.configured || !hasUrlEmbeddedCredential(cfg.baseUrl)) {
+      this.ensureFreelistCompacted(false);
+      return cfg;
+    }
+    const safeBaseUrl = sanitizeEndpointUrlForDisplay(cfg.baseUrl);
+    try {
+      const oldVaultKey = buildVaultProviderKey(cfg.protocol, cfg.baseUrl);
+      const newVaultKey = buildVaultProviderKey(cfg.protocol, safeBaseUrl);
+      if (oldVaultKey !== newVaultKey) {
+        const existingSecret = this.vaultSecrets.getApiKey(oldVaultKey);
+        if (existingSecret && !this.vaultSecrets.getApiKey(newVaultKey)) {
+          this.vaultSecrets.setApiKey(newVaultKey, existingSecret);
+        }
+        if (existingSecret) {
+          this.vaultSecrets.deleteApiKey(oldVaultKey);
+        }
+      }
+    } catch {
+      // 旧配置含异常键时不阻断清洗落盘
+    }
+    const scrubbed: StoredAiConfig = { ...cfg, baseUrl: safeBaseUrl };
+    this.store.jobs.setSetting(AI_SETTINGS_KEY, scrubbed);
+    this.markFreelistCompactPending();
+    this.ensureFreelistCompacted(true);
+    return scrubbed;
+  }
+
   private getStoredAiConfig(): StoredAiConfig {
-    return this.store.jobs.getSetting<StoredAiConfig>(AI_SETTINGS_KEY) ?? defaultAiConfig();
+    const raw = this.store.jobs.getSetting<StoredAiConfig>(AI_SETTINGS_KEY) ?? defaultAiConfig();
+    return this.scrubEmbeddedCredentialsFromStoredConfig(raw);
+  }
+
+  private getStoredApiKeyForConfig(protocol: V4ApiProtocol, baseUrl: string): string | null {
+    return this.vaultSecrets.getApiKey(buildVaultProviderKey(protocol, baseUrl));
   }
 
   private buildAiSettingsView(): V4AiSettingsView {
     const cfg = this.getStoredAiConfig();
-    const consent = this.store.jobs.getSetting<StoredConsent>(CONSENT_SETTINGS_KEY);
-    const providerKey = buildVaultProviderKey(cfg.protocol, cfg.baseUrl);
-    const hasStoredApiKey = this.vaultSecrets.hasApiKey(providerKey);
+    const consent = this.scrubLegacyConsentCredential();
+    const currentEndpoint = canonicalEndpointKey(cfg.protocol, cfg.baseUrl);
+    const hasStoredApiKey = Boolean(this.getStoredApiKeyForConfig(cfg.protocol, cfg.baseUrl));
+    const consentMatchesEndpoint = Boolean(
+      consent
+      && consent.recipientLabel === cfg.recipientLabel
+      && (!consent.endpointKey || consent.endpointKey === currentEndpoint)
+    );
+    const safeBaseUrl = sanitizeEndpointUrlForDisplay(cfg.baseUrl);
     return {
       ...cfg,
+      baseUrl: safeBaseUrl,
       hasStoredApiKey,
-      consentedRecipient: consent?.recipientLabel ?? null
+      consentedRecipient: consentMatchesEndpoint ? consent!.recipientLabel : null
     };
   }
 
   private computeQueueStats(memberId?: string | null): V4QueueStats {
     const docs = memberId ? this.store.documents.listDocuments({ memberId }) : this.store.documents.listDocuments();
-    const extJobs = this.store.jobs.listExtractionJobs();
-    const runningExt = extJobs.some((j) => j.status === 'running' || j.status === 'retry_wait');
-    const assessJobs = this.store.jobs.listAssessmentJobs();
-    const runningAssess = assessJobs.some((j) => j.status === 'running' || j.status === 'retry_wait');
+    const isActivelyRunning = Boolean(this.runningPromise) && !(this.activeAbortController?.signal.aborted);
 
     let queuedCount = 0;
     let runningCount = 0;
@@ -263,8 +457,10 @@ export class V4AppService {
 
     for (const d of docs) {
       if (d.status === 'unassigned' || d.status === 'queued') queuedCount += 1;
-      else if (d.status === 'extracting') runningCount += 1;
-      else if (d.status === 'needs_member') needsMemberCount += 1;
+      else if (d.status === 'extracting') {
+        if (isActivelyRunning) runningCount += 1;
+        else queuedCount += 1;
+      } else if (d.status === 'needs_member') needsMemberCount += 1;
       else if (d.status === 'ready_with_attention') {
         needsAttentionCount += 1;
         readyCount += 1;
@@ -280,8 +476,29 @@ export class V4AppService {
       needsAttentionCount,
       failedCount,
       readyCount,
-      isProcessing: Boolean(this.runningPromise) || runningExt || runningAssess || runningCount > 0
+      isProcessing: isActivelyRunning
     };
+  }
+
+  private getEffectiveReduceMotion(): boolean {
+    const saved = this.store.jobs.getSetting<{ reduceMotion?: boolean }>(DISPLAY_PREFS_KEY);
+    if (saved && typeof saved.reduceMotion === 'boolean') {
+      return saved.reduceMotion;
+    }
+    const legacyStatePath = join(dirname(this.store.workspaceDir), 'desktop-state.json');
+    if (existsSync(legacyStatePath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(legacyStatePath, 'utf8')) as {
+          displayPreferences?: { reduceMotion?: unknown };
+        };
+        const reduceMotion = parsed?.displayPreferences?.reduceMotion === true;
+        this.store.jobs.setSetting(DISPLAY_PREFS_KEY, { reduceMotion });
+        return reduceMotion;
+      } catch {
+        // 损坏的旧配置文件不阻断启动
+      }
+    }
+    return false;
   }
 
   bootstrap(platform: 'darwin' | 'win32' | 'linux', appVersion: string): V4Result<V4BootstrapPayload> {
@@ -297,7 +514,8 @@ export class V4AppService {
         activeMemberId,
         aiSettings: this.buildAiSettingsView(),
         queueStats: this.computeQueueStats(),
-        legacyMigratedCount: this.legacyMigratedCount
+        legacyMigratedCount: this.legacyMigratedCount,
+        reduceMotion: this.getEffectiveReduceMotion()
       }
     };
   }
@@ -665,9 +883,13 @@ export class V4AppService {
   async getPagePreview(documentId: string, pageNumber = 1): Promise<V4Result<V4PagePreviewPayload>> {
     const doc = this.store.documents.getDocument(documentId);
     if (!doc) return fail('DOC_NOT_FOUND', '未找到报告记录');
+    const requestedPage = Math.max(1, Math.trunc(pageNumber || 1));
     let pages = this.store.documents.listDocumentPages(documentId);
 
     if (pages.length === 0 && (doc.mediaType === 'image/jpeg' || doc.mediaType === 'image/png' || doc.mediaType === 'image/webp')) {
+      if (requestedPage > 1) {
+        return fail('PREVIEW_PAGE_UNAVAILABLE', `该原图共 1 页，未包含第 ${requestedPage} 页`);
+      }
       const abs = this.store.vault.resolveSafePath(doc.vaultRelPath);
       if (existsSync(abs)) {
         const b64 = readFileSync(abs).toString('base64');
@@ -686,7 +908,6 @@ export class V4AppService {
     }
 
     // 兼容旧版 V3 迁移文档或尚未完成提取的 PDF：按请求页即时渲染单页预览并缓存
-    const requestedPage = Math.max(1, Math.trunc(pageNumber || 1));
     if (doc.mediaType === 'application/pdf' && !pages.some((p) => p.pageNumber === requestedPage)) {
       const absPdf = this.store.vault.resolveSafePath(doc.vaultRelPath);
       if (existsSync(absPdf)) {
@@ -695,7 +916,10 @@ export class V4AppService {
           const { pdf, loadingTask } = await openPdfDocument(new Uint8Array(pdfBytes));
           try {
             const totalPages = Math.max(1, pdf.numPages);
-            const targetNum = Math.min(requestedPage, totalPages);
+            if (requestedPage > totalPages) {
+              return fail('PREVIEW_PAGE_UNAVAILABLE', `该报告共 ${totalPages} 页，未包含第 ${requestedPage} 页`);
+            }
+            const targetNum = requestedPage;
             const page = await pdf.getPage(targetNum);
             const baseViewport = page.getViewport({ scale: 1 });
             const scale = Math.min(2.2, 1600 / Math.max(1, baseViewport.width, baseViewport.height));
@@ -742,10 +966,80 @@ export class V4AppService {
     }
 
     if (pages.length === 0) {
-      return fail('PREVIEW_NOT_READY', '原件尚未生成页预览图，请先点击【整理全部待处理】');
+      const absSource = this.store.vault.resolveSafePath(doc.vaultRelPath);
+      if (existsSync(absSource)) {
+        let tempWorkDir: string | null = null;
+        try {
+          tempWorkDir = await mkdtemp(join(tmpdir(), 'v4-preview-'));
+          const prepared = await prepareDocument({
+            documentId,
+            filePath: absSource,
+            displayName: doc.displayName,
+            workDir: tempWorkDir
+          });
+          if (prepared.pages.length === 0 && prepared.kind === 'txt' && prepared.batches.length > 0) {
+            const synthPages = await Promise.all(
+              prepared.batches.map(async (b, idx) => {
+                const text = (b.nativeTextOnly ?? '').slice(0, 3_000);
+                const canvas = createCanvas(900, 1_100);
+                const ctx = canvas.getContext('2d');
+                ctx.fillStyle = '#FFFFFF';
+                ctx.fillRect(0, 0, 900, 1_100);
+                ctx.fillStyle = '#2C2824';
+                ctx.font = '20px sans-serif';
+                const lines = text.split(/\r?\n/).flatMap((line) => {
+                  const chunks: string[] = [];
+                  for (let i = 0; i < line.length; i += 36) chunks.push(line.slice(i, i + 36));
+                  return chunks.length > 0 ? chunks : [''];
+                });
+                lines.slice(0, 34).forEach((ln, lIdx) => {
+                  ctx.fillText(ln, 48, 72 + lIdx * 28);
+                });
+                const buf = canvas.toBuffer('image/jpeg', 86);
+                const imgPath = join(tempWorkDir!, `txt-page-${idx + 1}.jpg`);
+                await writeFile(imgPath, buf, { mode: 0o600 });
+                return {
+                  pageNumber: idx + 1,
+                  sourcePageNumber: idx + 1,
+                  sliceIndex: 0,
+                  imagePath: imgPath,
+                  mediaType: 'image/jpeg' as const,
+                  width: 900,
+                  height: 1_100,
+                  byteSize: buf.byteLength,
+                  isOverlapSlice: false,
+                  nativeText: b.nativeTextOnly ?? ''
+                };
+              })
+            );
+            this.store.documents.savePreparedPages(documentId, {
+              ...prepared,
+              pageCount: synthPages.length,
+              pages: synthPages
+            });
+          } else {
+            this.store.documents.savePreparedPages(documentId, prepared);
+          }
+          pages = this.store.documents.listDocumentPages(documentId);
+        } catch {
+          // 无法即时转码时回退到下方明确错误提示
+        } finally {
+          if (tempWorkDir) {
+            await rm(tempWorkDir, { recursive: true, force: true }).catch(() => {});
+          }
+        }
+      }
     }
 
-    const target = pages.find((p) => p.pageNumber === requestedPage) ?? pages[0]!;
+    if (pages.length === 0) {
+      return fail('PREVIEW_NOT_READY', '无法从此原件生成预览图，请确认原件文件完整或重新上传');
+    }
+
+    const target = pages.find((p) => p.pageNumber === requestedPage)
+      ?? (requestedPage <= 1 ? pages[0] : undefined);
+    if (!target) {
+      return fail('PREVIEW_PAGE_UNAVAILABLE', `暂未生成第 ${requestedPage} 页原图预览，请确认页码或重新整理`);
+    }
     const absPath = this.store.vault.resolveSafePath(target.imageRelPath);
     if (!existsSync(absPath)) return fail('PREVIEW_MISSING', '页预览图文件不存在');
     const b64 = readFileSync(absPath).toString('base64');
@@ -841,31 +1135,41 @@ export class V4AppService {
     const parsed = v4AiSaveAndTestInputSchema.safeParse(rawInput);
     if (!parsed.success) return fail('INVALID_INPUT', '请填写完整的模型接口地址与模型名称');
     const input = parsed.data;
-    const providerKey = buildVaultProviderKey(input.protocol, input.baseUrl);
-    const recipientLabel = inferRecipientLabel(input.protocol, input.baseUrl, input.recipientLabel);
-
-    if (input.clearStoredKey) {
-      this.vaultSecrets.deleteApiKey(providerKey);
-    } else if (input.apiKey && input.apiKey.trim().length > 0) {
-      this.vaultSecrets.setApiKey(providerKey, input.apiKey.trim());
+    if (hasUrlEmbeddedCredential(input.baseUrl)) {
+      return fail(
+        'INVALID_BASE_URL_CREDENTIAL',
+        '请勿在接口地址（Base URL）中携带 key/token 等密钥参数或账号密码，请改填在下方 API Key 输入框中'
+      );
     }
+    const normalizedBaseUrl = normalizeEndpointBaseUrl(input.baseUrl);
+    const providerKey = buildVaultProviderKey(input.protocol, normalizedBaseUrl);
+    const legacyKey = legacyHostProviderKey(input.protocol, normalizedBaseUrl);
+    const storedCfg = this.store.jobs.getSetting<StoredAiConfig>(AI_SETTINGS_KEY);
+    const matchesStoredEndpoint = Boolean(
+      storedCfg && storedCfg.configured && canonicalEndpointKey(storedCfg.protocol, storedCfg.baseUrl) === providerKey
+    );
+    const recipientLabel = inferRecipientLabel(input.protocol, normalizedBaseUrl, input.recipientLabel);
 
-    const storedKey = this.vaultSecrets.getApiKey(providerKey);
-    const effectiveKey = storedKey ?? (isLocalPrivateUrl(input.baseUrl) ? 'local' : null);
+    // 在测试未通过前绝不覆盖磁盘中的已有密钥与已保存配置
+    const candidateInputKey = input.apiKey && input.apiKey.trim().length > 0 ? input.apiKey.trim() : null;
+    const existingEndpointKey = input.clearStoredKey ? null : this.getStoredApiKeyForConfig(input.protocol, normalizedBaseUrl);
+    const candidateKey = input.clearStoredKey
+      ? (isLocalPrivateUrl(normalizedBaseUrl) ? 'local' : null)
+      : (candidateInputKey ?? existingEndpointKey ?? (isLocalPrivateUrl(normalizedBaseUrl) ? 'local' : null));
 
     let lastTestOk: boolean | null = null;
     let lastTestMessage: string | null = null;
     let lastTestLatencyMs: number | null = null;
 
     if (input.runConnectionTest !== false) {
-      if (!effectiveKey) {
+      if (!candidateKey) {
         return fail('API_KEY_REQUIRED', '公网模型服务请先填写 API Key');
       }
       try {
         const client = this.clientFactory({
           protocol: input.protocol,
-          baseUrl: input.baseUrl,
-          apiKey: effectiveKey,
+          baseUrl: normalizedBaseUrl,
+          apiKey: candidateKey,
           model: input.model,
           concurrency: input.concurrency,
           recipient: recipientLabel
@@ -875,20 +1179,6 @@ export class V4AppService {
         lastTestMessage = check.message;
         lastTestLatencyMs = check.latencyMs;
         if (!check.ok) {
-          const nextCfg: StoredAiConfig = {
-            configured: true,
-            protocol: input.protocol,
-            baseUrl: input.baseUrl,
-            model: input.model,
-            assessModel: input.assessModel?.trim() || null,
-            reviewModel: input.reviewModel?.trim() || null,
-            concurrency: input.concurrency,
-            recipientLabel,
-            lastTestOk: false,
-            lastTestMessage: check.message,
-            lastTestLatencyMs: check.latencyMs
-          };
-          this.store.jobs.setSetting(AI_SETTINGS_KEY, nextCfg);
           return fail(check.errorCode ?? 'CONNECTION_TEST_FAILED', check.message, true);
         }
       } catch (error) {
@@ -900,7 +1190,7 @@ export class V4AppService {
     const nextCfg: StoredAiConfig = {
       configured: true,
       protocol: input.protocol,
-      baseUrl: input.baseUrl,
+      baseUrl: normalizedBaseUrl,
       model: input.model,
       assessModel: input.assessModel?.trim() || null,
       reviewModel: input.reviewModel?.trim() || null,
@@ -910,7 +1200,102 @@ export class V4AppService {
       lastTestMessage,
       lastTestLatencyMs
     };
-    this.store.jobs.setSetting(AI_SETTINGS_KEY, nextCfg);
+    const nextEndpointKey = canonicalEndpointKey(nextCfg.protocol, nextCfg.baseUrl);
+    const prevProviderSecret = this.vaultSecrets.getApiKey(providerKey);
+    const prevLegacySecret = legacyKey && legacyKey !== providerKey ? this.vaultSecrets.getApiKey(legacyKey) : null;
+
+    // 先完成密钥库落盘；若磁盘满/密钥存储失败则绝不改动 SQLite 配置与知情同意，也不错误中止旧调度
+    let secretModified = false;
+    if (input.clearStoredKey) {
+      let deletedLegacyKey = false;
+      let deletedProviderKey = false;
+      try {
+        const currentBeforeClear = this.store.jobs.getSetting<StoredAiConfig>(AI_SETTINGS_KEY);
+        const currentMatchesEndpoint = Boolean(
+          currentBeforeClear
+          && currentBeforeClear.configured
+          && canonicalEndpointKey(currentBeforeClear.protocol, currentBeforeClear.baseUrl) === providerKey
+        );
+        // 先删旧主机键，再删精确端点键；任一步失败均按原快照回滚，确保不会丢掉精确端点密钥
+        if ((currentMatchesEndpoint || matchesStoredEndpoint) && legacyKey && legacyKey !== providerKey) {
+          this.vaultSecrets.deleteApiKey(legacyKey);
+          deletedLegacyKey = true;
+        }
+        this.vaultSecrets.deleteApiKey(providerKey);
+        deletedProviderKey = true;
+        secretModified = true;
+      } catch (error) {
+        try {
+          if (deletedProviderKey && prevProviderSecret !== null) {
+            this.vaultSecrets.setApiKey(providerKey, prevProviderSecret);
+          }
+          if (deletedLegacyKey && legacyKey && legacyKey !== providerKey && prevLegacySecret !== null) {
+            this.vaultSecrets.setApiKey(legacyKey, prevLegacySecret);
+          }
+        } catch {
+          // 尽力恢复未完成清除前的原密钥
+        }
+        const msg = error instanceof Error ? error.message : '磁盘或密钥存储异常';
+        return fail('SECRET_SAVE_FAILED', `清理 API Key 失败，当前模型配置未变更：${msg}`);
+      }
+    } else if (candidateInputKey) {
+      try {
+        this.vaultSecrets.setApiKey(providerKey, candidateInputKey);
+        secretModified = true;
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : '磁盘或密钥存储异常';
+        return fail('SECRET_SAVE_FAILED', `保存 API Key 失败，当前模型配置未变更：${msg}`);
+      }
+    }
+
+    let commitStoredCfg: StoredAiConfig | null = null;
+    const commitSettingsTx = this.store.db.transaction(() => {
+      // 提交前在事务内重新读取当前配置，避免异步连接测速交错导致基于过期配置误保留旧知情同意
+      commitStoredCfg = this.store.jobs.getSetting<StoredAiConfig>(AI_SETTINGS_KEY);
+      const prevEndpointKey = commitStoredCfg?.configured
+        ? canonicalEndpointKey(commitStoredCfg.protocol, commitStoredCfg.baseUrl)
+        : null;
+      const prevRecipient = commitStoredCfg?.configured ? commitStoredCfg.recipientLabel : null;
+      if (prevEndpointKey !== nextEndpointKey || prevRecipient !== nextCfg.recipientLabel) {
+        this.store.db.prepare('DELETE FROM app_settings WHERE key = ?').run(CONSENT_SETTINGS_KEY);
+      }
+      this.store.jobs.setSetting(AI_SETTINGS_KEY, nextCfg);
+    });
+    try {
+      commitSettingsTx();
+    } catch (error) {
+      if (secretModified) {
+        try {
+          if (prevProviderSecret !== null) {
+            this.vaultSecrets.setApiKey(providerKey, prevProviderSecret);
+          } else if (input.clearStoredKey || candidateInputKey) {
+            this.vaultSecrets.deleteApiKey(providerKey);
+          }
+          if (input.clearStoredKey && legacyKey && legacyKey !== providerKey && prevLegacySecret !== null) {
+            this.vaultSecrets.setApiKey(legacyKey, prevLegacySecret);
+          }
+        } catch {
+          // 尽力回滚密钥存储
+        }
+      }
+      const msg = error instanceof Error ? error.message : '保存模型配置失败';
+      return fail('SETTINGS_SAVE_FAILED', msg);
+    }
+
+    // 事务一旦提交，零可抛错 I/O 阻断地立即推进配置版本并中止旧配置驱动的运行中调度
+    this.aiConfigRevision += 1;
+    if (this.activeAbortController) {
+      this.activeAbortController.abort();
+    }
+
+    const latestBeforeCommit = commitStoredCfg as StoredAiConfig | null;
+    if (latestBeforeCommit?.configured) {
+      try {
+        this.migrateLegacyHostKeyForConfig(latestBeforeCommit);
+      } catch {
+        // 旧或超长密钥键忽略
+      }
+    }
     return { ok: true, data: this.buildAiSettingsView() };
   }
 
@@ -921,29 +1306,45 @@ export class V4AppService {
 
     const cfg = this.getStoredAiConfig();
     if (!cfg.configured) {
-      return fail('AI_NOT_CONFIGURED', '请先在右上角【模型设置】配置本地或云端模型接口');
+      return fail('AI_NOT_CONFIGURED', '请先在顶部右侧【设置模型服务】配置本地或云端模型接口');
     }
 
-    const providerKey = buildVaultProviderKey(cfg.protocol, cfg.baseUrl);
-    const effectiveKey = this.vaultSecrets.getApiKey(providerKey) ?? (isLocalPrivateUrl(cfg.baseUrl) ? 'local' : null);
+    const currentEndpointKey = canonicalEndpointKey(cfg.protocol, cfg.baseUrl);
+    const effectiveKey = this.getStoredApiKeyForConfig(cfg.protocol, cfg.baseUrl)
+      ?? (isLocalPrivateUrl(cfg.baseUrl) ? 'local' : null);
     if (!effectiveKey) {
       return fail('API_KEY_REQUIRED', '缺少 API Key，请在模型设置中补充后重试');
     }
 
-    if (input.consentAcceptedRecipient && input.consentAcceptedRecipient === cfg.recipientLabel) {
+    if (
+      input.consentAcceptedRecipient
+      && input.consentAcceptedRecipient === cfg.recipientLabel
+      && input.consentAcceptedEndpointKey === currentEndpointKey
+    ) {
       this.store.jobs.setSetting(CONSENT_SETTINGS_KEY, {
         recipientLabel: cfg.recipientLabel,
+        endpointKey: currentEndpointKey,
         consentedAt: new Date().toISOString()
       } satisfies StoredConsent);
     }
 
-    const consent = this.store.jobs.getSetting<StoredConsent>(CONSENT_SETTINGS_KEY);
-    if (!consent || consent.recipientLabel !== cfg.recipientLabel) {
+    const consent = this.scrubLegacyConsentCredential();
+    if (
+      !consent
+      || consent.recipientLabel !== cfg.recipientLabel
+      || consent.endpointKey !== currentEndpointKey
+    ) {
+      const safeConsentUrl = sanitizeEndpointUrlForDisplay(cfg.baseUrl);
+      const safeConsentKey = canonicalEndpointKey(cfg.protocol, safeConsentUrl);
       return fail(
         'CONSENT_REQUIRED',
-        `即将向“${cfg.recipientLabel}”发送健康资料进行解读，请先确认知情同意`,
+        `即将向“${cfg.recipientLabel}”（${safeConsentUrl}）发送健康资料进行解读，请先确认知情同意`,
         false,
-        cfg.recipientLabel
+        {
+          recipientLabel: cfg.recipientLabel,
+          endpointUrl: safeConsentUrl,
+          endpointKey: safeConsentKey
+        }
       );
     }
 
@@ -970,7 +1371,12 @@ export class V4AppService {
     const queuedCount = this.computeQueueStats().queuedCount + resumedAuthCount + requeuedFailedCount;
     if (!pendingWake) return fail('AI_NOT_CONFIGURED', '请先配置模型服务');
 
-    if (!this.runningPromise) {
+    if (!this.runningPromise || this.runningConfigRevision !== this.aiConfigRevision) {
+      const priorPromise = this.runningPromise;
+      if (this.activeAbortController) {
+        this.activeAbortController.abort();
+      }
+      const configRev = this.aiConfigRevision;
       const client = this.clientFactory({
         protocol: cfg.protocol,
         baseUrl: cfg.baseUrl,
@@ -981,7 +1387,9 @@ export class V4AppService {
       });
 
       const controller = new AbortController();
+      const myToken = ++this.runToken;
       this.activeAbortController = controller;
+      this.runningConfigRevision = configRev;
       const scheduler = new PersistentV4Scheduler({
         store: createSchedulerStoreAdapter(this.store),
         extractClient: client,
@@ -993,13 +1401,23 @@ export class V4AppService {
         onEvent: (ev: SchedulerEvent) => this.forwardSchedulerEvent(ev)
       });
 
-      this.runningPromise = scheduler
-        .runUntilIdle({ signal: controller.signal })
+      this.runningPromise = (priorPromise ? priorPromise.catch(() => {}) : Promise.resolve())
+        .then(() => {
+          if (controller.signal.aborted) return;
+          return scheduler.runUntilIdle({ signal: controller.signal });
+        })
         .finally(() => {
-          if (this.activeAbortController === controller) {
+          if (this.runToken === myToken) {
             this.activeAbortController = null;
+            this.runningPromise = null;
+            this.runningConfigRevision = null;
+            this.onEvent?.('jobUpdated', {
+              kind: 'extract',
+              jobId: 'scheduler',
+              targetId: 'queue',
+              status: 'queued'
+            });
           }
-          this.runningPromise = null;
         });
     }
 

@@ -286,4 +286,87 @@ describe('DirectHttpModelClient & 4 种多模态 SSE / 非流式协议', () => {
       })
     ).rejects.toMatchObject({ code: 'context_too_large', retryable: false, httpCallsMade: 1 });
   });
+
+  it('带查询参数与锚点的 baseUrl 正确构造 pathname、剔除 #frag 且通过 channelKey 隔离不同端点', () => {
+    expect(
+      buildProtocolEndpoint({
+        protocol: 'openai_compatible',
+        baseUrl: 'https://gw.example/v1/?tenant=a#frag',
+        model: 'gpt-4o'
+      })
+    ).toBe('https://gw.example/v1/chat/completions?tenant=a');
+
+    expect(
+      buildProtocolEndpoint({
+        protocol: 'openai_responses',
+        baseUrl: 'https://gw.example/v1?tenant=a#sec',
+        model: 'gpt-4o'
+      })
+    ).toBe('https://gw.example/v1/responses?tenant=a');
+
+    expect(
+      buildProtocolEndpoint({
+        protocol: 'anthropic',
+        baseUrl: 'https://gw.example/proxy?tenant=a#sec',
+        model: 'claude-sonnet-4'
+      })
+    ).toBe('https://gw.example/proxy/v1/messages?tenant=a');
+
+    expect(
+      buildProtocolEndpoint({
+        protocol: 'gemini',
+        baseUrl: 'https://gw.example/v1beta?tenant=a#frag',
+        model: 'models/gemini-2.5-flash'
+      })
+    ).toBe('https://gw.example/v1beta/models/gemini-2.5-flash:streamGenerateContent?tenant=a&alt=sse');
+
+    // URL 内嵌密钥或 userinfo 必须被拦截，且 channelKey 对查询串做摘要隔离不落明文
+    expect(() =>
+      buildProtocolEndpoint({
+        protocol: 'gemini',
+        baseUrl: 'https://gw.example/v1beta?key=secret-abc#frag',
+        model: 'models/gemini-2.5-flash'
+      })
+    ).toThrow('API Key');
+    expect(() =>
+      new DirectHttpModelClient({
+        protocol: 'openai_compatible',
+        baseUrl: 'https://user:pass@gw.example/v1',
+        apiKey: 'k1',
+        model: 'model-a'
+      })
+    ).toThrow('API Key');
+    expect(() =>
+      buildProtocolEndpoint({
+        protocol: 'openai_compatible',
+        baseUrl: 'https://gw.example/v1?api_key=leak-123&token=t-456',
+        model: 'gpt-4o'
+      })
+    ).toThrow('API Key');
+
+    const clientA = new DirectHttpModelClient({
+      protocol: 'openai_compatible',
+      baseUrl: 'https://gw-a.example/v1?tenant=secret-tenant-tag',
+      apiKey: 'k1',
+      model: 'model-a'
+    });
+    expect(clientA.channelKey).not.toContain('secret-tenant-tag');
+    const clientB = new DirectHttpModelClient({
+      protocol: 'openai_compatible',
+      baseUrl: 'https://gw-b.example/v1?tenant=1',
+      apiKey: 'k2',
+      model: 'model-a'
+    });
+    expect(clientA.channelKey).not.toBe(clientB.channelKey);
+
+    // 同一端点仅更换 API Key 时，channelKey 必须变化以隔离缓存且绝不泄露明文密钥
+    const clientSameHostOtherKey = new DirectHttpModelClient({
+      protocol: 'openai_compatible',
+      baseUrl: 'https://gw-a.example/v1?tenant=secret-tenant-tag',
+      apiKey: 'secret-token-other-999',
+      model: 'model-a'
+    });
+    expect(clientA.channelKey).not.toBe(clientSameHostOtherKey.channelKey);
+    expect(clientSameHostOtherKey.channelKey).not.toContain('secret-token-other-999');
+  });
 });

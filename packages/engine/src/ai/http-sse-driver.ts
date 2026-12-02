@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { hasUrlEmbeddedCredential } from '@contracts';
 import { z } from 'zod';
 import { parseStructuredJson } from '../contracts.js';
 import {
@@ -37,10 +39,6 @@ const DEFAULT_MAX_OUTPUT_TOKENS = 16_384;
 const REQUEST_ID_RE = /^[A-Za-z0-9._-]{4,64}$/;
 const TRUNCATION_REASONS = new Set(['length', 'max_tokens', 'MAX_TOKENS', 'max_output_tokens']);
 
-function trimTrailingSlash(url: string): string {
-  return url.trim().replace(/\/+$/, '');
-}
-
 function assertValidProtocol(protocol: string): asserts protocol is DirectApiProtocol {
   if (!(DIRECT_API_PROTOCOLS as readonly string[]).includes(protocol)) {
     throw new ModelError({
@@ -68,7 +66,9 @@ function isPrivateLanOrTailnetHost(host: string): boolean {
   return false;
 }
 
-/** 仅允许 HTTPS 远端，或本机回环 / RFC1918 私网 / Tailscale 组网地址 HTTP（防止向公网明文外发） */
+/** 仅允许 HTTPS 远端，或本机回环 / RFC1918 私网 / Tailscale 组网地址 HTTP（防止向公网明文外发或 URL 内嵌凭据） */
+export { hasUrlEmbeddedCredential };
+
 export function assertSafeApiBaseUrl(rawUrl: string): URL {
   let parsed: URL;
   try {
@@ -78,6 +78,13 @@ export function assertSafeApiBaseUrl(rawUrl: string): URL {
       code: 'fatal',
       retryable: false,
       safeMessage: '模型接口地址格式无效，请检查 Base URL'
+    });
+  }
+  if (hasUrlEmbeddedCredential(parsed)) {
+    throw new ModelError({
+      code: 'fatal',
+      retryable: false,
+      safeMessage: '请勿在接口地址（Base URL）中携带 key/token 或账号密码，请改填在下方 API Key 输入框中'
     });
   }
   const host = parsed.hostname.toLowerCase();
@@ -100,31 +107,43 @@ function isOpenAiReasoningModel(model: string): boolean {
   return /^(?:o1|o3|o4|gpt-5)(?:[-_./]|$)/.test(lower);
 }
 
-/** 构造各协议实际请求 URL（绝不含密钥于日志字符串中） */
+/** 构造各协议实际请求 URL（基于 URL.pathname 拼接并清除哈希锚点，绝不含密钥于日志字符串中） */
 export function buildProtocolEndpoint(
   config: Pick<DirectHttpClientConfig, 'protocol' | 'baseUrl' | 'model'>,
   modelOverride?: string
 ): string {
   assertValidProtocol(config.protocol);
-  assertSafeApiBaseUrl(config.baseUrl);
-  const base = trimTrailingSlash(config.baseUrl);
+  const parsed = assertSafeApiBaseUrl(config.baseUrl);
+  parsed.hash = '';
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
   const rawModel = modelOverride?.trim() || config.model;
   switch (config.protocol) {
     case 'openai_compatible':
-      return base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
+      parsed.pathname = cleanPath.endsWith('/chat/completions')
+        ? cleanPath
+        : `${cleanPath}/chat/completions`;
+      return parsed.toString();
     case 'openai_responses':
-      return base.endsWith('/responses') ? base : `${base}/responses`;
+      parsed.pathname = cleanPath.endsWith('/responses')
+        ? cleanPath
+        : `${cleanPath}/responses`;
+      return parsed.toString();
     case 'gemini': {
-      const root = base.includes('/v1beta') || base.includes('/v1') ? base : `${base}/v1beta`;
+      const rootPath = cleanPath.includes('/v1beta') || cleanPath.includes('/v1')
+        ? cleanPath
+        : `${cleanPath}/v1beta`;
       const modelName = normalizeGeminiModelName(rawModel);
-      return `${root}/models/${encodeURIComponent(modelName)}:streamGenerateContent?alt=sse`;
+      parsed.pathname = `${rootPath}/models/${encodeURIComponent(modelName)}:streamGenerateContent`;
+      parsed.searchParams.set('alt', 'sse');
+      return parsed.toString();
     }
     case 'anthropic':
-      return base.endsWith('/messages')
-        ? base
-        : base.endsWith('/v1')
-          ? `${base}/messages`
-          : `${base}/v1/messages`;
+      parsed.pathname = cleanPath.endsWith('/messages')
+        ? cleanPath
+        : cleanPath.endsWith('/v1')
+          ? `${cleanPath}/messages`
+          : `${cleanPath}/v1/messages`;
+      return parsed.toString();
   }
 }
 
@@ -783,9 +802,14 @@ export class DirectHttpModelClient implements ModelClient {
 
   constructor(config: DirectHttpClientConfig) {
     assertValidProtocol(config.protocol);
-    assertSafeApiBaseUrl(config.baseUrl);
+    const parsedBase = assertSafeApiBaseUrl(config.baseUrl);
+    const normPath = parsedBase.pathname.replace(/\/+$/, '') || '/';
+    const searchPart = parsedBase.search
+      ? `:q=${createHash('sha256').update(parsedBase.search).digest('hex').slice(0, 12)}`
+      : '';
+    const keyFingerprint = createHash('sha256').update(config.apiKey.trim()).digest('hex').slice(0, 12);
     this.config = config;
-    this.channelKey = `direct_api:${config.protocol}`;
+    this.channelKey = `direct_api:${config.protocol}:${parsedBase.origin.toLowerCase()}${normPath}${searchPart}:k=${keyFingerprint}`;
     this.recipient = config.recipient ?? `Direct API (${config.protocol})`;
     this.modelId = config.model.trim();
     this.defaultConcurrency = config.defaultConcurrency ?? 4;
@@ -795,6 +819,7 @@ export class DirectHttpModelClient implements ModelClient {
   async generateStructured<T>(req: StructuredRequest<T>): Promise<StructuredResponse<T>> {
     const startAt = Date.now();
     const modelId = req.modelOverride?.trim() || this.config.model;
+    req.beforeSend?.();
     const encodedImages = await encodeImagesBase64(req.images);
     let httpCallsMade = 0;
 
@@ -835,15 +860,23 @@ export class DirectHttpModelClient implements ModelClient {
           maxOutputTokens: req.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
           temperature: req.temperature ?? 0.1
         });
-
-        httpCallsMade += 1;
-        const response = await this.fetchImpl(endpoint, {
+        // 在最终发送前门禁之前完成 JSON 序列化，确保租约校验与 fetch 之间零 JS 序列化窗口
+        const serializedBody = JSON.stringify(body);
+        const fetchInit: RequestInit = {
           method: 'POST',
           headers,
-          body: JSON.stringify(body),
+          body: serializedBody,
           redirect: 'error',
           signal: controller.signal
-        });
+        };
+
+        if (req.signal?.aborted) {
+          throw new ModelError({ code: 'fatal', retryable: false, safeMessage: '请求已被上层取消', httpCallsMade });
+        }
+        req.beforeSend?.();
+
+        httpCallsMade += 1;
+        const response = await this.fetchImpl(endpoint, fetchInit);
         clearTimeout(ttfbTimer);
 
         if (!response.ok) {
@@ -890,7 +923,7 @@ export class DirectHttpModelClient implements ModelClient {
             cause: error
           });
         }
-        if (req.signal?.aborted) {
+        if (req.signal?.aborted || (error instanceof Error && error.message.startsWith('WORKER_LEASE_LOST'))) {
           throw new ModelError({ code: 'fatal', retryable: false, safeMessage: '请求已被取消', httpCallsMade, cause: error });
         }
         if (timeoutKind === 'ttfb' || timeoutKind === 'idle' || timeoutKind === 'total') {

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
@@ -7,7 +7,6 @@ import {
   ChevronDown,
   ChevronRight,
   Edit3,
-  FileText,
   HeartPulse,
   Leaf,
   Plus,
@@ -19,6 +18,7 @@ import {
 import type {
   V4ActionItemView,
   V4AttentionItemView,
+  V4ClinicalFindingView,
   V4LabResultView,
   V4LabTrendPointView,
   V4LabTrendSeriesView,
@@ -32,8 +32,11 @@ import { LifestyleGuideTab } from './LifestyleGuideTab.js';
 import { SystemsDetailTab } from './SystemsDetailTab.js';
 import { TimelineTab } from './TimelineTab.js';
 import {
+  abnormalFlagLabel,
+  abnormalFlagPillClass,
   FINDING_KIND_LABELS,
   mergeAssessmentSystems,
+  resolveSourceRefLabels,
   STATUS_SORT_WEIGHT,
   SYSTEM_LABELS,
   SYSTEM_ORDER,
@@ -41,15 +44,41 @@ import {
   systemStatusLabel,
   systemStatusPillClass
 } from './system-meta.js';
+import {
+  humanizeErrorMessage,
+  localTodayIso,
+  normalizeDateInput,
+  scrollIntoViewSafe,
+  SmoothDisclosure,
+  useSlidingIndicator
+} from './v4-motion.js';
 
-type OverviewSubTab = 'overview' | 'systems' | 'timeline' | 'lifestyle';
+export type OverviewSubtab = 'overview' | 'systems' | 'timeline' | 'lifestyle';
+
+export interface OverviewNoteDraft {
+  kind: string;
+  date: string;
+  content: string;
+}
 
 export interface OverviewPageProps {
   overview: V4MemberOverview;
+  viewTab: OverviewSubtab;
+  onChangeViewTab(tab: OverviewSubtab): void;
+  isSwitching?: boolean;
+  noteDrafts?: Record<string, OverviewNoteDraft>;
+  onUpdateNoteDraft?(memberId: string, draft: OverviewNoteDraft): void;
+  onClearNoteDraftIfUnchanged?(
+    memberId: string,
+    submittedContent: string,
+    submittedDate: string,
+    submittedKind: string
+  ): void;
   onRefresh(): void;
   onTriggerAssessment(): void;
   onOpenEditDrawer(target: AttentionEditTarget): void;
   onOpenDocuments(): void;
+  onToast?(message: string): void;
 }
 
 function selectHighlightTrends(trends: readonly V4LabTrendSeriesView[]): V4LabTrendSeriesView[] {
@@ -74,6 +103,13 @@ function shortenFactChip(raw: string): string {
   return clean.length <= 24 ? clean : `${clean.slice(0, 23)}…`;
 }
 
+function findingSeverityText(f: V4ClinicalFindingView): string {
+  if (f.needsAttention || f.severityHint === 'unknown') return '待核对';
+  if (f.severityHint === 'urgent') return '建议就医';
+  if (f.severityHint === 'attention') return '需关注';
+  return '正常';
+}
+
 const ATTENTION_KIND_LABELS: Record<V4AttentionItemView['itemType'], string> = {
   lab_result: '检验指标',
   clinical_finding: '临床检查',
@@ -83,24 +119,113 @@ const ATTENTION_KIND_LABELS: Record<V4AttentionItemView['itemType'], string> = {
 
 export function OverviewPage({
   overview,
+  viewTab,
+  onChangeViewTab,
+  isSwitching = false,
+  noteDrafts,
+  onUpdateNoteDraft,
+  onClearNoteDraftIfUnchanged,
   onRefresh,
   onTriggerAssessment,
   onOpenEditDrawer,
-  onOpenDocuments
+  onOpenDocuments,
+  onToast
 }: OverviewPageProps) {
+  const snap = overview.publishedAssessment;
+  const sortedSystems = mergeAssessmentSystems(snap?.systems ?? []).sort((a, b) => {
+    const wa = STATUS_SORT_WEIGHT[a.status] ?? 9;
+    const wb = STATUS_SORT_WEIGHT[b.status] ?? 9;
+    if (wa !== wb) return wa - wb;
+    const ia = SYSTEM_ORDER.indexOf(a.systemId);
+    const ib = SYSTEM_ORDER.indexOf(b.systemId);
+    return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+  });
+
+  const attentionSystemCount = sortedSystems.filter((s) => s.status === 'attention' || s.status === 'urgent').length;
+  const docCount = overview.documents?.length ?? overview.member.documentCount;
+  const lifestyleCount = snap?.lifestyleGuide?.items.length
+    ?? overview.actions.filter((a) => a.domain === 'lifestyle').length;
+
   const bridge = getDesktopV4Bridge();
-  const [viewTab, setViewTab] = useState<OverviewSubTab>('overview');
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const subtabsRef = useRef<HTMLElement | null>(null);
+  const slidingThumb = useSlidingIndicator(
+    subtabsRef,
+    viewTab,
+    `${attentionSystemCount}:${docCount}:${lifestyleCount}`
+  );
   const [selectedSystem, setSelectedSystem] = useState<{ memberId: string; systemId: string } | null>(null);
   const [pendingDetailFocus, setPendingDetailFocus] = useState(false);
   const [attentionListMemberId, setAttentionListMemberId] = useState<string | null>(null);
-  const [showSummaryDetail, setShowSummaryDetail] = useState(false);
+  const [summaryDetailMemberId, setSummaryDetailMemberId] = useState<string | null>(null);
   const [expandedActionIds, setExpandedActionIds] = useState<Record<string, boolean>>({});
-  const [factTab, setFactTab] = useState<'findings' | 'labs' | 'notes'>('findings');
+  const [optimisticActionStatus, setOptimisticActionStatus] = useState<Record<string, V4ActionItemView['status']>>({});
+  const [factTabChoice, setFactTabChoice] = useState<{ memberId: string; tab: 'findings' | 'labs' | 'notes' }>({
+    memberId: overview.member.id,
+    tab: 'findings'
+  });
   const [trendsExpandedMemberId, setTrendsExpandedMemberId] = useState<string | null>(null);
-  const [noteKind, setNoteKind] = useState('居家自测');
-  const [noteContent, setNoteContent] = useState('');
-  const [noteDate, setNoteDate] = useState('');
+  const [localNoteDrafts, setLocalNoteDrafts] = useState<Record<string, OverviewNoteDraft>>({});
   const [savingNote, setSavingNote] = useState(false);
+  const [pendingDeleteNote, setPendingDeleteNote] = useState<{ memberId: string; noteId: string } | null>(null);
+  const [deletingNoteId, setDeletingNoteId] = useState<string | null>(null);
+
+  useEffect(() => {
+    const el = shellRef.current;
+    if (el) {
+      el.inert = isSwitching;
+    }
+  }, [isSwitching]);
+
+  const effectiveNoteDrafts = noteDrafts ?? localNoteDrafts;
+  const effectiveNoteDraftsRef = useRef(effectiveNoteDrafts);
+  useEffect(() => {
+    effectiveNoteDraftsRef.current = effectiveNoteDrafts;
+  }, [effectiveNoteDrafts]);
+
+  const showSummaryDetail = summaryDetailMemberId === overview.member.id;
+  const setShowSummaryDetail = (updater: boolean | ((v: boolean) => boolean)) => {
+    setSummaryDetailMemberId((cur) => {
+      const prev = cur === overview.member.id;
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      return next ? overview.member.id : null;
+    });
+  };
+  const factTab = factTabChoice.memberId === overview.member.id ? factTabChoice.tab : 'findings';
+  const setFactTab = (tab: 'findings' | 'labs' | 'notes') => {
+    setFactTabChoice({ memberId: overview.member.id, tab });
+  };
+  const pendingDeleteNoteId = pendingDeleteNote?.memberId === overview.member.id ? pendingDeleteNote.noteId : null;
+  const setPendingDeleteNoteId = (noteId: string | null) => {
+    setPendingDeleteNote(noteId ? { memberId: overview.member.id, noteId } : null);
+  };
+
+  const currentDraft: OverviewNoteDraft = effectiveNoteDrafts[overview.member.id] ?? {
+    kind: '居家自测',
+    date: localTodayIso(),
+    content: ''
+  };
+
+  const updateDraft = (patch: Partial<OverviewNoteDraft>, targetMemberId = overview.member.id) => {
+    const existing = effectiveNoteDraftsRef.current[targetMemberId] ?? {
+      kind: '居家自测',
+      date: localTodayIso(),
+      content: ''
+    };
+    const next: OverviewNoteDraft = { ...existing, ...patch };
+    effectiveNoteDraftsRef.current = {
+      ...effectiveNoteDraftsRef.current,
+      [targetMemberId]: next
+    };
+    if (onUpdateNoteDraft) {
+      onUpdateNoteDraft(targetMemberId, next);
+    } else {
+      setLocalNoteDrafts((prev) => ({
+        ...prev,
+        [targetMemberId]: { ...(prev[targetMemberId] ?? existing), ...patch }
+      }));
+    }
+  };
 
   const selectedSystemId = selectedSystem?.memberId === overview.member.id ? selectedSystem.systemId : null;
   const showAttentionList = attentionListMemberId === overview.member.id && overview.openAttentions.length > 0;
@@ -134,34 +259,71 @@ export function OverviewPage({
   };
 
   const toggleAction = async (act: V4ActionItemView) => {
-    const nextStatus = act.status === 'completed' ? 'open' : 'completed';
-    await bridge.updateAction({ actionId: act.id, status: nextStatus });
+    const currentStatus = optimisticActionStatus[act.id] ?? act.status;
+    const nextStatus: V4ActionItemView['status'] = currentStatus === 'completed' ? 'open' : 'completed';
+    setOptimisticActionStatus((prev) => ({ ...prev, [act.id]: nextStatus }));
+    const res = await bridge.updateAction({ actionId: act.id, status: nextStatus });
+    if (!res.ok) {
+      setOptimisticActionStatus((prev) => ({ ...prev, [act.id]: currentStatus }));
+      onToast?.(res.error.message || '更新复查清单状态失败');
+      return;
+    }
+    onToast?.(nextStatus === 'completed' ? `已完成：${act.title}` : `已恢复待办：${act.title}`);
     onRefresh();
   };
 
   const handleAddNote = async () => {
-    if (!noteContent.trim()) return;
+    const targetMemberId = overview.member.id;
+    const submittedContent = currentDraft.content;
+    const submittedDate = currentDraft.date;
+    const submittedKind = currentDraft.kind;
+    const trimmed = submittedContent.trim();
+    if (!trimmed) return;
     setSavingNote(true);
     try {
+      const normalized = normalizeDateInput(submittedDate);
       const res = await bridge.saveNote({
-        memberId: overview.member.id,
-        kind: noteKind,
-        effectiveDate: noteDate.trim() || null,
-        content: noteContent.trim()
+        memberId: targetMemberId,
+        kind: submittedKind,
+        effectiveDate: normalized || null,
+        content: trimmed
       });
       if (res.ok) {
-        setNoteContent('');
-        setNoteDate('');
+        if (onClearNoteDraftIfUnchanged) {
+          onClearNoteDraftIfUnchanged(targetMemberId, submittedContent, submittedDate, submittedKind);
+        } else {
+          const latest = effectiveNoteDraftsRef.current[targetMemberId];
+          if (
+            !latest
+            || (latest.content === submittedContent && latest.date === submittedDate && latest.kind === submittedKind)
+          ) {
+            updateDraft({ content: '', date: localTodayIso() }, targetMemberId);
+          }
+        }
+        onToast?.('已添加一条个人记录');
         onRefresh();
+      } else {
+        onToast?.(res.error.message || '保存个人记录失败');
       }
     } finally {
       setSavingNote(false);
     }
   };
 
-  const handleDeleteNote = async (noteId: string) => {
-    await bridge.deleteNote(noteId);
-    onRefresh();
+  const handleConfirmDeleteNote = async (noteId: string) => {
+    setDeletingNoteId(noteId);
+    try {
+      const res = await bridge.deleteNote(noteId);
+      setPendingDeleteNoteId(null);
+      if (res.ok) {
+        onToast?.('已删除该条个人记录');
+        onRefresh();
+      } else {
+        onToast?.(res.error.message || '删除记录失败');
+      }
+    } finally {
+      setDeletingNoteId(null);
+    }
   };
 
   const findSourceLabForPoint = (pt: V4LabTrendPointView, series: V4LabTrendSeriesView): V4LabResultView | undefined => {
@@ -184,37 +346,29 @@ export function OverviewPage({
       setSelectedSystem({ memberId: overview.member.id, systemId });
     }
     setPendingDetailFocus(true);
-    setViewTab('systems');
+    onChangeViewTab('systems');
+    scrollIntoViewSafe(subtabsRef.current, { block: 'start' });
   };
 
-  const snap = overview.publishedAssessment;
-  const sortedSystems = mergeAssessmentSystems(snap?.systems ?? []).sort((a, b) => {
-    const wa = STATUS_SORT_WEIGHT[a.status] ?? 9;
-    const wb = STATUS_SORT_WEIGHT[b.status] ?? 9;
-    if (wa !== wb) return wa - wb;
-    const ia = SYSTEM_ORDER.indexOf(a.systemId);
-    const ib = SYSTEM_ORDER.indexOf(b.systemId);
-    return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-  });
-
-  const attentionSystemCount = sortedSystems.filter((s) => s.status === 'attention' || s.status === 'urgent').length;
-  const docCount = overview.documents?.length ?? overview.member.documentCount;
-  const lifestyleCount = snap?.lifestyleGuide?.items.length
-    ?? overview.actions.filter((a) => a.domain === 'lifestyle').length;
-
   const reviewAndWatchActions = overview.actions.filter((a) => a.domain !== 'lifestyle');
-  const rawSidebarActions = reviewAndWatchActions.length > 0 ? reviewAndWatchActions : overview.actions;
-  const sidebarActions = [...rawSidebarActions].sort(
-    (a, b) => Number(a.status === 'completed') - Number(b.status === 'completed')
-  );
-  const doneActionsCount = sidebarActions.filter((a) => a.status === 'completed').length;
+  // 保持行位置稳定：不因刚刚打勾而立刻跳到底部，让长辈明确感知刚才勾选的那一项
+  const sidebarActions = reviewAndWatchActions.length > 0 ? reviewAndWatchActions : overview.actions;
+  const effectiveStatus = (act: V4ActionItemView) => optimisticActionStatus[act.id] ?? act.status;
+  const doneActionsCount = sidebarActions.filter((a) => effectiveStatus(a) === 'completed').length;
   const actionsPct = sidebarActions.length > 0 ? Math.round((doneActionsCount / sidebarActions.length) * 100) : 0;
+
   const highlightTrends = selectHighlightTrends(overview.labTrends);
   const multiPointTrends = overview.labTrends.filter((t) => t.points.length >= 2);
   const visibleTrends = showAllTrends ? multiPointTrends : multiPointTrends.slice(0, 6);
+  const isAssessing = overview.assessmentJobStatus === 'running';
+  const hasAnyClinicalData = overview.member.documentCount > 0 || overview.clinicalFindings.length > 0 || overview.labResults.length > 0;
 
   return (
-    <div className="page-stack">
+    <div
+      ref={shellRef}
+      aria-busy={isSwitching || undefined}
+      className={`page-stack v4-overview-shell ${isSwitching ? 'is-switching' : ''}`}
+    >
       <div className="welcome-row">
         <div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
@@ -225,36 +379,44 @@ export function OverviewPage({
             已整理 {overview.member.documentCount} 份资料 · {overview.labResults.length} 项检验 · {overview.clinicalFindings.length} 条检查记录
           </p>
         </div>
-        <div className="button-row">
-          <button type="button" className="secondary-button" onClick={onOpenDocuments}>
-            <FileText size={18} /> 查看与补充资料
-          </button>
-          <button
-            type="button"
-            className="primary-button"
-            disabled={overview.assessmentJobStatus === 'running' || overview.member.documentCount === 0}
-            onClick={onTriggerAssessment}
-          >
-            <RefreshCw size={18} />
-            {overview.assessmentJobStatus === 'running' ? '正在更新解读…' : (snap ? '更新综合解读' : '生成综合解读')}
-          </button>
-        </div>
+        {overview.member.documentCount > 0 && (
+          <div className="button-row">
+            <button
+              type="button"
+              className="primary-button"
+              disabled={isAssessing}
+              onClick={onTriggerAssessment}
+            >
+              <RefreshCw size={18} className={isAssessing ? 'v4-spin' : undefined} />
+              {isAssessing ? '正在更新解读…' : (snap ? '更新综合解读' : '生成综合解读')}
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* 四视图导航条 */}
-      <nav className="v4-subtabs" aria-label="健康档案视图">
+      {/* 四视图导航条（GPU 顺滑分段滑块） */}
+      <nav
+        ref={subtabsRef}
+        className={`v4-subtabs ${slidingThumb.ready ? 'has-thumb' : ''}`}
+        aria-label="健康档案视图"
+      >
+        {slidingThumb.ready && (
+          <span className="v4-subtabs__thumb" aria-hidden="true" style={slidingThumb.style} />
+        )}
         <button
           type="button"
+          data-segment-key="overview"
           className={`v4-subtab-btn ${viewTab === 'overview' ? 'is-active' : ''}`}
-          onClick={() => setViewTab('overview')}
+          onClick={() => onChangeViewTab('overview')}
         >
           <HeartPulse size={17} />
           <span>健康总览</span>
         </button>
         <button
           type="button"
+          data-segment-key="systems"
           className={`v4-subtab-btn ${viewTab === 'systems' ? 'is-active' : ''}`}
-          onClick={() => setViewTab('systems')}
+          onClick={() => onChangeViewTab('systems')}
         >
           <Activity size={17} />
           <span>身体系统</span>
@@ -262,8 +424,9 @@ export function OverviewPage({
         </button>
         <button
           type="button"
+          data-segment-key="timeline"
           className={`v4-subtab-btn ${viewTab === 'timeline' ? 'is-active' : ''}`}
-          onClick={() => setViewTab('timeline')}
+          onClick={() => onChangeViewTab('timeline')}
         >
           <CalendarClock size={17} />
           <span>检查时间轴</span>
@@ -271,8 +434,9 @@ export function OverviewPage({
         </button>
         <button
           type="button"
+          data-segment-key="lifestyle"
           className={`v4-subtab-btn ${viewTab === 'lifestyle' ? 'is-active' : ''}`}
-          onClick={() => setViewTab('lifestyle')}
+          onClick={() => onChangeViewTab('lifestyle')}
         >
           <Leaf size={17} />
           <span>日常生活指南</span>
@@ -299,13 +463,13 @@ export function OverviewPage({
             <span>
               {showAttentionList ? '收起待核对清单' : `${overview.openAttentions.length} 项建议对照原图核对`}
             </span>
-            {showAttentionList ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+            <ChevronDown size={15} className={`v4-chevron ${showAttentionList ? 'is-rotated' : ''}`} />
           </button>
         )}
       </div>
 
-      {showAttentionList && (
-        <section className="v4-attention-panel" aria-label="待对照原图核对清单">
+      <SmoothDisclosure open={showAttentionList} role="region" ariaLabel="待对照原图核对清单">
+        <section className="v4-attention-panel">
           <div className="v4-attention-panel__head">
             <div>
               <strong>待对照原图核对（{overview.openAttentions.length} 项）</strong>
@@ -314,7 +478,7 @@ export function OverviewPage({
             <button
               type="button"
               className="secondary-button"
-              style={{ minHeight: 40, fontSize: 14 }}
+              style={{ fontSize: 14 }}
               onClick={() => setAttentionListMemberId(null)}
             >
               收起
@@ -336,14 +500,14 @@ export function OverviewPage({
                         {sourceLabel} · 第 {att.pageNumber} 页{att.regionHint ? `（${att.regionHint}）` : ''}
                       </span>
                     </div>
-                    <p style={{ margin: 0, fontSize: 14.5, color: 'var(--warm-700)', lineHeight: 1.55 }}>
+                    <p style={{ margin: 0, fontSize: 16, color: 'var(--warm-700)', lineHeight: 1.6 }}>
                       {att.reason}
                     </p>
                   </div>
                   <button
                     type="button"
                     className="primary-button"
-                    style={{ minHeight: 44, fontSize: 14.5, flexShrink: 0 }}
+                    style={{ fontSize: 14.5, flexShrink: 0 }}
                     onClick={() => openAttentionItem(att)}
                   >
                     <Edit3 size={16} />
@@ -354,47 +518,59 @@ export function OverviewPage({
             })}
           </div>
         </section>
-      )}
+      </SmoothDisclosure>
 
       {snap?.isOutdated && (
         <div className="v4-outdated-banner">
           <span>
-            已有新核对资料加入，当前仍展示第 {snap.version} 版解读，随时可更新。
+            {isAssessing
+              ? '正在为您重新综合梳理近期报告，新结论生成后会自动展示。'
+              : '已有新检查或核对结果加入，点击右侧即可同步更新综合解读。'}
           </span>
-          <button type="button" className="primary-button" style={{ minHeight: 40 }} onClick={onTriggerAssessment}>
-            <Sparkles size={16} /> 立即更新
+          <button type="button" className="primary-button" disabled={isAssessing} onClick={onTriggerAssessment}>
+            {isAssessing ? <RefreshCw size={16} className="v4-spin" /> : <Sparkles size={16} />}
+            {isAssessing ? '正在更新解读…' : '立即更新'}
           </button>
         </div>
       )}
 
       {overview.assessmentJobError && (
-        <div className="v4-pill v4-pill--attention" style={{ padding: '10px 14px' }}>
-          上次刷新未完成（{overview.assessmentJobError}），原有综合解读已完整保留。
+        <div className="v4-outdated-banner" style={{ background: 'var(--alert-bg)', borderColor: '#f0c2b4', color: '#7b2f1b' }}>
+          <span>{humanizeErrorMessage(overview.assessmentJobError)}</span>
+          <button type="button" className="secondary-button" disabled={isAssessing} onClick={onTriggerAssessment}>
+            <RefreshCw size={16} className={isAssessing ? 'v4-spin' : undefined} /> 重新尝试
+          </button>
         </div>
       )}
 
       {viewTab === 'systems' && (
-        <SystemsDetailTab
-          overview={overview}
-          selectedSystemId={selectedSystemId}
-          shouldFocusHeading={pendingDetailFocus}
-          onDidFocusHeading={() => setPendingDetailFocus(false)}
-          onSelectSystem={(sid) => setSelectedSystem({ memberId: overview.member.id, systemId: sid })}
-          onOpenEditDrawer={onOpenEditDrawer}
-          onTriggerAssessment={onTriggerAssessment}
-        />
+        <div key={`tab-systems-${overview.member.id}`} className="v4-panel-enter">
+          <SystemsDetailTab
+            overview={overview}
+            selectedSystemId={selectedSystemId}
+            shouldFocusHeading={pendingDetailFocus}
+            onDidFocusHeading={() => setPendingDetailFocus(false)}
+            onSelectSystem={(sid) => setSelectedSystem({ memberId: overview.member.id, systemId: sid })}
+            onOpenEditDrawer={onOpenEditDrawer}
+            onTriggerAssessment={onTriggerAssessment}
+          />
+        </div>
       )}
 
       {viewTab === 'timeline' && (
-        <TimelineTab overview={overview} onOpenEditDrawer={onOpenEditDrawer} />
+        <div key={`tab-timeline-${overview.member.id}`} className="v4-panel-enter">
+          <TimelineTab overview={overview} onOpenEditDrawer={onOpenEditDrawer} />
+        </div>
       )}
 
       {viewTab === 'lifestyle' && (
-        <LifestyleGuideTab overview={overview} onTriggerAssessment={onTriggerAssessment} />
+        <div key={`tab-lifestyle-${overview.member.id}`} className="v4-panel-enter">
+          <LifestyleGuideTab overview={overview} onTriggerAssessment={onTriggerAssessment} />
+        </div>
       )}
 
       {viewTab === 'overview' && (
-        <>
+        <div key={`tab-overview-${overview.member.id}`} className="v4-panel-enter" style={{ display: 'grid', gap: 24 }}>
           {/* 第一屏：左侧交互式人体健康图谱，右侧比例条 + 核心结论 + 复查清单 */}
           <div className="v4-two-col">
             <section className="v4-hero-card">
@@ -402,13 +578,9 @@ export function OverviewPage({
                 <>
                   <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
                     <span className="v4-pill v4-pill--normal">
-                      {snap.reviewStatus === 'legacy_imported'
-                        ? '已保留旧版综合解读'
-                        : snap.reviewStatus === 'unverified_fallback'
-                          ? `第 ${snap.version} 版解读`
-                          : `第 ${snap.version} 版解读 · 复核已通过`}
+                      {snap.reviewStatus === 'legacy_imported' ? '已保留旧版健康解读' : '最新健康解读'}
                     </span>
-                    <span style={{ fontSize: 13, color: 'var(--warm-400)' }}>
+                    <span style={{ fontSize: 13, color: 'var(--warm-600)' }}>
                       更新于 {snap.publishedAt.slice(0, 10)}
                     </span>
                   </div>
@@ -430,14 +602,15 @@ export function OverviewPage({
                     <button
                       type="button"
                       className="text-button"
-                      style={{ minHeight: 36, padding: 0 }}
+                      style={{ padding: 0 }}
+                      aria-expanded={showSummaryDetail}
                       onClick={() => setShowSummaryDetail((v) => !v)}
                     >
-                      {showSummaryDetail ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+                      <ChevronDown size={16} className={`v4-chevron ${showSummaryDetail ? 'is-rotated' : ''}`} />
                       {showSummaryDetail ? '收起完整文字综述' : '展开完整文字综述'}
                     </button>
-                    {showSummaryDetail && (
-                      <div className="v4-soft-surface" style={{ marginTop: 8, display: 'grid', gap: 10 }}>
+                    <SmoothDisclosure open={showSummaryDetail}>
+                      <div className="v4-soft-surface v4-soft-surface--prose">
                         <p style={{ margin: 0, lineHeight: 1.75 }}>{snap.overview.summary}</p>
                         {snap.crossSystemInsights.length > 0 && snap.crossSystemInsights.map((ci) => (
                           <div key={ci.id} style={{ fontSize: 14, color: 'var(--warm-700)' }}>
@@ -445,7 +618,7 @@ export function OverviewPage({
                           </div>
                         ))}
                       </div>
-                    )}
+                    </SmoothDisclosure>
                   </div>
                 </>
               ) : (
@@ -453,9 +626,16 @@ export function OverviewPage({
                   <h2>尚未生成综合健康解读</h2>
                   <p>
                     {overview.member.documentCount === 0
-                      ? '请先前往“资料与整理”添加体检报告、化验单或检查图片。'
-                      : '已收集好检查数据，点击右上角【生成综合解读】即可生成身体图谱与趋势解读。'}
+                      ? '请先上传体检报告、化验单或检查图片，系统整理后即可生成身体图谱与通俗解读。'
+                      : '已收集好检查数据，点击上方【生成综合解读】即可生成身体图谱与趋势解读。'}
                   </p>
+                  {overview.member.documentCount === 0 && (
+                    <div className="button-row">
+                      <button type="button" className="primary-button" onClick={onOpenDocuments}>
+                        <Plus size={18} /> 前往上传第一份报告
+                      </button>
+                    </div>
+                  )}
                 </>
               )}
             </section>
@@ -463,13 +643,18 @@ export function OverviewPage({
             <aside className="panel">
               <div className="panel__heading">
                 <h3>复查与就医安排</h3>
-                <span className={`v4-pill ${doneActionsCount > 0 ? 'v4-pill--normal' : 'v4-pill--neutral'}`}>
-                  {doneActionsCount > 0 ? `已完成 ${doneActionsCount}/${sidebarActions.length}` : `${sidebarActions.length} 项`}
-                </span>
+                {sidebarActions.length > 0 && (
+                  <span className={`v4-pill ${doneActionsCount > 0 ? 'v4-pill--normal' : 'v4-pill--neutral'}`}>
+                    {doneActionsCount > 0 ? `已完成 ${doneActionsCount}/${sidebarActions.length}` : `${sidebarActions.length} 项`}
+                  </span>
+                )}
               </div>
               {sidebarActions.length > 0 && (
                 <div className="v4-progress-track" aria-hidden="true">
-                  <div className="v4-progress-fill" style={{ width: `${actionsPct}%` }} />
+                  <div
+                    className="v4-progress-fill"
+                    style={{ transform: `scaleX(${actionsPct / 100})` }}
+                  />
                 </div>
               )}
               {sidebarActions.length === 0 ? (
@@ -479,10 +664,11 @@ export function OverviewPage({
               ) : (
                 <div style={{ marginTop: 8 }}>
                   {sidebarActions.map((act) => {
-                    const done = act.status === 'completed';
+                    const done = effectiveStatus(act) === 'completed';
                     const isOpen = Boolean(expandedActionIds[act.id]);
+                    const actionSourceLabels = resolveSourceRefLabels(act.sourceRefs, snap?.sourceRefMap, overview.documents);
                     return (
-                      <div key={act.id} className="v4-action-row">
+                      <div key={act.id} className={`v4-action-row ${done ? 'is-done' : ''}`}>
                         <button
                           type="button"
                           className="v4-check-btn"
@@ -490,29 +676,42 @@ export function OverviewPage({
                           onClick={() => void toggleAction(act)}
                         >
                           <span className={`v4-check-circle ${done ? 'is-done' : ''}`}>
-                            {done && <Check size={14} />}
+                            <Check size={14} />
                           </span>
                         </button>
                         <div style={{ minWidth: 0 }}>
                           <button
                             type="button"
                             className="v4-action-title-btn"
+                            aria-expanded={isOpen}
                             onClick={() => setExpandedActionIds((prev) => ({ ...prev, [act.id]: !prev[act.id] }))}
                           >
-                            <strong style={{ textDecoration: done ? 'line-through' : 'none', color: done ? 'var(--warm-400)' : 'var(--warm-900)' }}>
+                            <strong style={{ textDecoration: done ? 'line-through' : 'none', color: done ? 'var(--warm-600)' : 'var(--warm-900)' }}>
                               {act.title}
                             </strong>
-                            <ChevronDown size={15} style={{ transform: isOpen ? 'rotate(180deg)' : 'none', transition: '150ms' }} />
+                            <ChevronDown size={15} className={`v4-chevron ${isOpen ? 'is-rotated' : ''}`} />
                           </button>
                           <div className="v4-kv-row" style={{ marginTop: 4 }}>
                             <span className="v4-kv-chip">{act.timing}</span>
                             {act.department && <span className="v4-kv-chip">{act.department}</span>}
+                            {act.userScheduleText && act.userScheduleText !== act.timing && (
+                              <span className="v4-kv-chip">安排：{act.userScheduleText}</span>
+                            )}
                           </div>
-                          {isOpen && (
-                            <p style={{ margin: '6px 0 0', fontSize: 14, color: 'var(--warm-600)', lineHeight: 1.6 }}>
-                              {act.firstStep}
-                            </p>
-                          )}
+                          <SmoothDisclosure open={isOpen}>
+                            <div style={{ display: 'grid', gap: 6, marginTop: 6 }}>
+                              <p style={{ margin: 0, fontSize: 16, color: 'var(--warm-600)', lineHeight: 1.6 }}>
+                                {act.firstStep}
+                              </p>
+                              {actionSourceLabels.length > 0 && (
+                                <div className="v4-kv-row">
+                                  {actionSourceLabels.map((label) => (
+                                    <span key={label} className="v4-kv-chip">依据：{label}</span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          </SmoothDisclosure>
                         </div>
                       </div>
                     );
@@ -533,29 +732,29 @@ export function OverviewPage({
               </div>
               <div className="v4-charts-2col">
                 {highlightTrends.map((series) => (
-                    <article key={series.seriesKey} className="v4-chart-card">
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                        <strong style={{ fontSize: 16 }}>{series.displayName}</strong>
-                        <span style={{ fontSize: 13, color: 'var(--warm-600)' }}>
-                          {series.points.length} 次记录
-                        </span>
-                      </div>
-                      <ReferenceRangeGauge series={series} />
-                      <TrendLineChart
-                        series={series}
-                        canSelectPoint={(pt) => Boolean(findSourceLabForPoint(pt, series))}
-                        onSelectPoint={(pt) => {
-                          const linked = findSourceLabForPoint(pt, series);
-                          if (linked) onOpenEditDrawer({ kind: 'lab_result', item: linked });
-                        }}
-                      />
-                    </article>
-                  ))}
+                  <article key={series.seriesKey} className="v4-chart-card">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                      <strong style={{ fontSize: 16 }}>{series.displayName}</strong>
+                      <span style={{ fontSize: 13, color: 'var(--warm-600)' }}>
+                        {series.points.length} 次记录
+                      </span>
+                    </div>
+                    <ReferenceRangeGauge series={series} />
+                    <TrendLineChart
+                      series={series}
+                      canSelectPoint={(pt) => Boolean(findSourceLabForPoint(pt, series))}
+                      onSelectPoint={(pt) => {
+                        const linked = findSourceLabForPoint(pt, series);
+                        if (linked) onOpenEditDrawer({ kind: 'lab_result', item: linked });
+                      }}
+                    />
+                  </article>
+                ))}
               </div>
             </section>
           )}
 
-          {/* 第三屏：轻量化身体系统速览矩阵（每张只留 1 句结论 + 1-2 个要点胶囊） */}
+          {/* 第三屏：轻量化身体系统速览矩阵 */}
           {sortedSystems.length > 0 && (
             <section className="panel" style={{ display: 'grid', gap: 14 }}>
               <div className="panel__heading">
@@ -602,79 +801,135 @@ export function OverviewPage({
 
           {/* 第四屏：原始检查档案与个人补充记录 */}
           <section className="panel" style={{ display: 'grid', gap: 16 }}>
-            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-              <div className="button-row">
-                <button
-                  type="button"
-                  className={factTab === 'findings' ? 'primary-button' : 'secondary-button'}
-                  onClick={() => setFactTab('findings')}
+            {hasAnyClinicalData ? (
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                <div
+                  className="button-row"
+                  role="tablist"
+                  aria-label="原始档案分类"
+                  onKeyDown={(e) => {
+                    const order: Array<'findings' | 'labs' | 'notes'> = ['findings', 'labs', 'notes'];
+                    const curIdx = order.indexOf(factTab);
+                    let nextIdx = -1;
+                    if (e.key === 'ArrowRight') nextIdx = (curIdx + 1) % order.length;
+                    else if (e.key === 'ArrowLeft') nextIdx = (curIdx - 1 + order.length) % order.length;
+                    else if (e.key === 'Home') nextIdx = 0;
+                    else if (e.key === 'End') nextIdx = order.length - 1;
+                    if (nextIdx === -1) return;
+                    e.preventDefault();
+                    const nextTab = order[nextIdx]!;
+                    setFactTab(nextTab);
+                    const btn = e.currentTarget.querySelector<HTMLButtonElement>(`#v4-archive-tab-${nextTab}`);
+                    btn?.focus();
+                  }}
                 >
-                  临床检查与病历记录 ({overview.clinicalFindings.length})
-                </button>
-                <button
-                  type="button"
-                  className={factTab === 'labs' ? 'primary-button' : 'secondary-button'}
-                  onClick={() => setFactTab('labs')}
-                >
-                  检验指标与趋势 ({overview.labResults.length})
-                </button>
-                <button
-                  type="button"
-                  className={factTab === 'notes' ? 'primary-button' : 'secondary-button'}
-                  onClick={() => setFactTab('notes')}
-                >
-                  个人补充与自测 ({overview.notes.length})
-                </button>
-              </div>
-            </div>
-
-            {factTab === 'findings' && (
-              overview.clinicalFindings.length === 0 ? (
-                <p style={{ color: 'var(--warm-600)', margin: 0 }}>
-                  暂无影像、病理、出院小结或总检结论等非化验记录。
-                </p>
-              ) : (
-                <div className="v4-cards-grid">
-                  {overview.clinicalFindings.slice(0, 12).map((f) => (
-                    <article key={f.id} className="v4-soft-surface" style={{ display: 'grid', gap: 8 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                        <span className="v4-pill v4-pill--info">{FINDING_KIND_LABELS[f.kind] ?? '临床记录'}</span>
-                        <span className={`v4-pill ${f.severityHint === 'urgent' ? 'v4-pill--urgent' : f.severityHint === 'attention' ? 'v4-pill--attention' : 'v4-pill--normal'}`}>
-                          {f.severityHint === 'urgent' ? '建议就医' : f.severityHint === 'attention' ? '需关注' : f.severityHint === 'normal' ? '正常' : '待核'}
-                        </span>
-                      </div>
-                      <strong style={{ fontSize: 16 }}>{f.title}</strong>
-                      <div style={{ fontSize: 13, color: 'var(--warm-600)' }}>
-                        {f.examDate ?? '日期未标'}{f.bodyPart ? ` · ${f.bodyPart}` : ''}
-                      </div>
-                      <p style={{ margin: 0, fontSize: 14, color: 'var(--warm-700)', lineHeight: 1.55 }}>
-                        {f.impression || f.findings}
-                      </p>
-                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                        <button
-                          type="button"
-                          className="secondary-button"
-                          style={{ minHeight: 38, fontSize: 13 }}
-                          onClick={() => onOpenEditDrawer({ kind: 'clinical_finding', item: f })}
-                        >
-                          <Edit3 size={14} /> 对照原图微调
-                        </button>
-                      </div>
-                    </article>
-                  ))}
+                  <button
+                    id="v4-archive-tab-findings"
+                    type="button"
+                    role="tab"
+                    tabIndex={factTab === 'findings' ? 0 : -1}
+                    aria-selected={factTab === 'findings'}
+                    aria-controls="v4-archive-panel-findings"
+                    className={`v4-filter-chip ${factTab === 'findings' ? 'is-active' : ''}`}
+                    onClick={() => setFactTab('findings')}
+                  >
+                    临床检查与病历记录 ({overview.clinicalFindings.length})
+                  </button>
+                  <button
+                    id="v4-archive-tab-labs"
+                    type="button"
+                    role="tab"
+                    tabIndex={factTab === 'labs' ? 0 : -1}
+                    aria-selected={factTab === 'labs'}
+                    aria-controls="v4-archive-panel-labs"
+                    className={`v4-filter-chip ${factTab === 'labs' ? 'is-active' : ''}`}
+                    onClick={() => setFactTab('labs')}
+                  >
+                    检验指标与趋势 ({overview.labResults.length})
+                  </button>
+                  <button
+                    id="v4-archive-tab-notes"
+                    type="button"
+                    role="tab"
+                    tabIndex={factTab === 'notes' ? 0 : -1}
+                    aria-selected={factTab === 'notes'}
+                    aria-controls="v4-archive-panel-notes"
+                    className={`v4-filter-chip ${factTab === 'notes' ? 'is-active' : ''}`}
+                    onClick={() => setFactTab('notes')}
+                  >
+                    个人补充与自测 ({overview.notes.length})
+                  </button>
                 </div>
-              )
+              </div>
+            ) : (
+              <div className="panel__heading">
+                <h3>个人补充与自测记录</h3>
+                <span style={{ fontSize: 14, color: 'var(--warm-600)' }}>可先记下居家血压、过敏史或近期症状，上传报告后会自动一并参考</span>
+              </div>
             )}
 
-            {factTab === 'labs' && (
-              overview.labResults.length === 0 ? (
-                <p style={{ color: 'var(--warm-600)', margin: 0 }}>暂无结构化检验指标。</p>
-              ) : (
-                <div style={{ display: 'grid', gap: 18 }}>
-                  {visibleTrends.length > 0 && (
-                    <div style={{ display: 'grid', gap: 12 }}>
-                      <div className="v4-cards-grid">
-                        {visibleTrends.map((series) => (
+            {hasAnyClinicalData && factTab === 'findings' && (
+              <div
+                key="fact-findings"
+                id="v4-archive-panel-findings"
+                role="tabpanel"
+                aria-labelledby="v4-archive-tab-findings"
+                className="v4-panel-enter"
+              >
+                {overview.clinicalFindings.length === 0 ? (
+                  <p style={{ color: 'var(--warm-600)', margin: 0 }}>
+                    暂无 B 超、CT、胃肠镜或门诊病历记录。
+                  </p>
+                ) : (
+                  <div className="v4-cards-grid">
+                    {overview.clinicalFindings.slice(0, 12).map((f) => (
+                      <article key={f.id} className="v4-soft-surface" style={{ display: 'grid', gap: 8 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                          <span className="v4-pill v4-pill--info">{FINDING_KIND_LABELS[f.kind] ?? '临床记录'}</span>
+                          <span className={`v4-pill ${f.severityHint === 'urgent' ? 'v4-pill--urgent' : f.needsAttention || f.severityHint === 'attention' || f.severityHint === 'unknown' ? 'v4-pill--attention' : 'v4-pill--normal'}`}>
+                            {findingSeverityText(f)}
+                          </span>
+                        </div>
+                        <strong style={{ fontSize: 16 }}>{f.title}</strong>
+                        <div style={{ fontSize: 13, color: 'var(--warm-600)' }}>
+                          {f.examDate ?? '日期未标'}{f.bodyPart ? ` · ${f.bodyPart}` : ''}
+                        </div>
+                        <p style={{ margin: 0, fontSize: 16, color: 'var(--warm-700)', lineHeight: 1.6 }}>
+                          {f.impression || f.findings}
+                        </p>
+                        <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            style={{ fontSize: 13.5 }}
+                            onClick={() => onOpenEditDrawer({ kind: 'clinical_finding', item: f })}
+                          >
+                            <Edit3 size={14} /> {f.needsAttention ? '核对原图' : '查看/修改'}
+                          </button>
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {hasAnyClinicalData && factTab === 'labs' && (
+              <div
+                key="fact-labs"
+                id="v4-archive-panel-labs"
+                role="tabpanel"
+                aria-labelledby="v4-archive-tab-labs"
+                className="v4-panel-enter"
+              >
+                {overview.labResults.length === 0 ? (
+                  <p style={{ color: 'var(--warm-600)', margin: 0 }}>暂无结构化检验指标。</p>
+                ) : (
+                  <div style={{ display: 'grid', gap: 18 }}>
+                    {visibleTrends.length > 0 && (
+                      <div style={{ display: 'grid', gap: 12 }}>
+                        <div className="v4-cards-grid">
+                          {visibleTrends.map((series) => (
                             <article key={series.seriesKey} className="v4-chart-card">
                               <strong>{series.displayName}</strong>
                               <ReferenceRangeGauge series={series} />
@@ -688,88 +943,96 @@ export function OverviewPage({
                               />
                             </article>
                           ))}
-                      </div>
-                      {multiPointTrends.length > 6 && (
-                        <div style={{ display: 'flex', justifyContent: 'center' }}>
-                          <button
-                            type="button"
-                            className="secondary-button"
-                            onClick={() => setTrendsExpandedMemberId((prev) => (prev === overview.member.id ? null : overview.member.id))}
-                          >
-                            {showAllTrends ? '收起部分趋势图' : `展开全部 ${multiPointTrends.length} 项趋势图`}
-                          </button>
                         </div>
-                      )}
-                    </div>
-                  )}
+                        {multiPointTrends.length > 6 && (
+                          <div style={{ display: 'flex', justifyContent: 'center' }}>
+                            <button
+                              type="button"
+                              className="secondary-button"
+                              onClick={() => setTrendsExpandedMemberId((prev) => (prev === overview.member.id ? null : overview.member.id))}
+                            >
+                              {showAllTrends ? '收起部分趋势图' : `展开全部 ${multiPointTrends.length} 项趋势图`}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
 
-                  <div style={{ overflowX: 'auto' }}>
-                    <table className="v4-lab-table">
-                      <thead>
-                        <tr>
-                          <th>检验项目</th>
-                          <th>实测值</th>
-                          <th>参考范围</th>
-                          <th>检查日期</th>
-                          <th>状态</th>
-                          <th>操作</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {overview.labResults.map((lab) => (
-                          <tr key={lab.id}>
-                            <td>
-                              <strong>{lab.displayName}</strong>
-                              {lab.displayName !== lab.rawName && (
-                                <div style={{ fontSize: 12, color: 'var(--warm-400)' }}>原名：{lab.rawName}</div>
-                              )}
-                            </td>
-                            <td>
-                              <strong>{lab.valueText}</strong> {lab.unit ?? ''}
-                              {lab.convertedFromUnit && lab.normalizedValue !== null && (
-                                <div style={{ fontSize: 12, color: 'var(--warm-600)' }}>
-                                  换算 {lab.normalizedValue} {lab.normalizedUnit}
-                                </div>
-                              )}
-                            </td>
-                            <td>{lab.refText ?? (lab.refLow !== null || lab.refHigh !== null ? `${lab.refLow ?? ''}～${lab.refHigh ?? ''}` : '—')}</td>
-                            <td>{lab.examDate ?? '未标日期'}</td>
-                            <td>
-                              {lab.needsAttention ? (
-                                <span className="v4-pill v4-pill--attention">待对照核对</span>
-                              ) : lab.abnormalFlag === 'high' || lab.abnormalFlag === 'low' || lab.abnormalFlag === 'positive' || lab.abnormalFlag === 'abnormal' ? (
-                                <span className="v4-pill v4-pill--urgent">
-                                  {lab.abnormalFlag === 'high' ? '偏高' : lab.abnormalFlag === 'low' ? '偏低' : lab.abnormalFlag === 'positive' ? '阳性' : '异常'}
-                                </span>
-                              ) : (
-                                <span className="v4-pill v4-pill--normal">正常</span>
-                              )}
-                            </td>
-                            <td>
-                              <button
-                                type="button"
-                                className="secondary-button"
-                                style={{ minHeight: 38, fontSize: 14 }}
-                                onClick={() => onOpenEditDrawer({ kind: 'lab_result', item: lab })}
-                              >
-                                <Edit3 size={15} /> {lab.needsAttention ? '核对原图' : '微调'}
-                              </button>
-                            </td>
+                    <div style={{ overflowX: 'auto' }}>
+                      <table className="v4-lab-table">
+                        <thead>
+                          <tr>
+                            <th>检验项目</th>
+                            <th>实测值</th>
+                            <th>参考范围</th>
+                            <th>检查日期</th>
+                            <th>状态</th>
+                            <th>操作</th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                        </thead>
+                        <tbody>
+                          {overview.labResults.map((lab) => (
+                            <tr key={lab.id}>
+                              <td>
+                                <strong>{lab.displayName}</strong>
+                                {lab.displayName !== lab.rawName && (
+                                  <div style={{ fontSize: 12, color: 'var(--warm-600)' }}>原名：{lab.rawName}</div>
+                                )}
+                              </td>
+                              <td>
+                                <strong>{lab.valueText}</strong> {lab.unit ?? ''}
+                                {lab.convertedFromUnit && lab.normalizedValue !== null && (
+                                  <div style={{ fontSize: 12, color: 'var(--warm-600)' }}>
+                                    换算 {lab.normalizedValue} {lab.normalizedUnit}
+                                  </div>
+                                )}
+                              </td>
+                              <td>{lab.refText ?? (lab.refLow !== null || lab.refHigh !== null ? `${lab.refLow ?? ''}～${lab.refHigh ?? ''}` : '—')}</td>
+                              <td>{lab.examDate ?? '未标日期'}</td>
+                              <td>
+                                <span className={`v4-pill ${abnormalFlagPillClass(lab.abnormalFlag, lab.needsAttention)}`}>
+                                  {abnormalFlagLabel(lab.abnormalFlag, lab.needsAttention)}
+                                </span>
+                              </td>
+                              <td>
+                                <button
+                                  type="button"
+                                  className="secondary-button"
+                                  style={{ fontSize: 14 }}
+                                  onClick={() => onOpenEditDrawer({ kind: 'lab_result', item: lab })}
+                                >
+                                  <Edit3 size={15} /> {lab.needsAttention ? '核对原图' : '查看/修改'}
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
                   </div>
-                </div>
-              )
+                )}
+              </div>
             )}
 
-            {factTab === 'notes' && (
-              <div style={{ display: 'grid', gap: 14 }}>
-                <div style={{ display: 'grid', gridTemplateColumns: '150px 150px 1fr auto', gap: 10, alignItems: 'end' }}>
+            {(!hasAnyClinicalData || factTab === 'notes') && (
+              <div
+                key="fact-notes"
+                id={hasAnyClinicalData ? 'v4-archive-panel-notes' : undefined}
+                role={hasAnyClinicalData ? 'tabpanel' : undefined}
+                aria-labelledby={hasAnyClinicalData ? 'v4-archive-tab-notes' : undefined}
+                className="v4-panel-enter"
+                style={{ display: 'grid', gap: 14 }}
+              >
+                <form
+                  className="v4-note-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleAddNote();
+                  }}
+                >
                   <div className="v4-field">
                     <label htmlFor="v4-note-kind">类型</label>
-                    <select id="v4-note-kind" value={noteKind} onChange={(e) => setNoteKind(e.target.value)}>
+                    <select id="v4-note-kind" value={currentDraft.kind} onChange={(e) => updateDraft({ kind: e.target.value })}>
                       <option value="居家自测">居家自测</option>
                       <option value="当前用药">当前用药</option>
                       <option value="既往史">既往史</option>
@@ -778,42 +1041,90 @@ export function OverviewPage({
                     </select>
                   </div>
                   <div className="v4-field">
-                    <label htmlFor="v4-note-date">日期（可选）</label>
-                    <input id="v4-note-date" value={noteDate} onChange={(e) => setNoteDate(e.target.value)} placeholder="YYYY-MM-DD" />
+                    <label htmlFor="v4-note-date">日期</label>
+                    <input
+                      id="v4-note-date"
+                      type="date"
+                      value={currentDraft.date}
+                      onChange={(e) => updateDraft({ date: e.target.value })}
+                    />
                   </div>
-                  <div className="v4-field">
+                  <div className="v4-field v4-note-form__content">
                     <label htmlFor="v4-note-content">记录内容</label>
-                    <input id="v4-note-content" value={noteContent} onChange={(e) => setNoteContent(e.target.value)} placeholder="例如：清晨血压 128/80，或对青霉素过敏" />
+                    <input
+                      id="v4-note-content"
+                      value={currentDraft.content}
+                      onChange={(e) => updateDraft({ content: e.target.value })}
+                      placeholder="例如：清晨血压 128/80，或对青霉素过敏"
+                    />
                   </div>
-                  <button type="button" className="primary-button" disabled={savingNote || !noteContent.trim()} onClick={() => void handleAddNote()}>
+                  <button
+                    type="submit"
+                    className="primary-button"
+                    style={{ alignSelf: 'end' }}
+                    disabled={savingNote || !currentDraft.content.trim()}
+                  >
                     <Plus size={18} /> 添加记录
                   </button>
-                </div>
+                </form>
 
                 {overview.notes.length === 0 ? (
                   <p style={{ color: 'var(--warm-600)', margin: 0 }}>暂无个人补充记录。</p>
                 ) : (
                   <div style={{ display: 'grid', gap: 10 }}>
-                    {overview.notes.map((n) => (
-                      <div key={n.id} className="v4-soft-surface" style={{ display: 'grid', gap: 6 }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
-                          <div className="button-row" style={{ alignItems: 'center' }}>
-                            <span className="v4-pill v4-pill--info">{n.kind}</span>
-                            <span style={{ fontSize: 13, color: 'var(--warm-400)' }}>{n.effectiveDate ?? n.createdAt.slice(0, 10)}</span>
+                    {overview.notes.map((n) => {
+                      const confirmOpen = pendingDeleteNoteId === n.id;
+                      const isDeletingThis = deletingNoteId === n.id;
+                      return (
+                        <div key={n.id} className="v4-soft-surface" style={{ display: 'grid', gap: 8 }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+                            <div className="button-row" style={{ alignItems: 'center' }}>
+                              <span className="v4-pill v4-pill--info">{n.kind}</span>
+                              <span style={{ fontSize: 13, color: 'var(--warm-600)' }}>{n.effectiveDate ?? n.createdAt.slice(0, 10)}</span>
+                            </div>
+                            <button
+                              type="button"
+                              className="icon-button"
+                              aria-label="删除此条个人记录"
+                              aria-expanded={confirmOpen}
+                              onClick={() => setPendingDeleteNoteId(pendingDeleteNoteId === n.id ? null : n.id)}
+                            >
+                              <Trash2 size={16} />
+                            </button>
                           </div>
-                          <button type="button" className="icon-button" aria-label="删除此条个人记录" onClick={() => void handleDeleteNote(n.id)}>
-                            <Trash2 size={16} />
-                          </button>
+                          <p style={{ margin: 0 }}>{n.content}</p>
+                          <SmoothDisclosure open={confirmOpen}>
+                            <div className="v4-delete-confirm">
+                              <p>确认删除这条个人记录吗？删除后将不再参与后续综合解读。</p>
+                              <div className="button-row">
+                                <button
+                                  type="button"
+                                  className="secondary-button danger-text"
+                                  disabled={isDeletingThis}
+                                  onClick={() => void handleConfirmDeleteNote(n.id)}
+                                >
+                                  <Trash2 size={15} /> {isDeletingThis ? '正在删除…' : '确认删除'}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="secondary-button"
+                                  disabled={isDeletingThis}
+                                  onClick={() => setPendingDeleteNoteId(null)}
+                                >
+                                  取消
+                                </button>
+                              </div>
+                            </div>
+                          </SmoothDisclosure>
                         </div>
-                        <p style={{ margin: 0 }}>{n.content}</p>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
             )}
           </section>
-        </>
+        </div>
       )}
     </div>
   );

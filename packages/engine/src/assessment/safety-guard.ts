@@ -181,6 +181,24 @@ export function applySafetyGuard(
       removedCount += advRes.removed;
       safeAdvice = advRes.text || null;
     }
+    const hasUncitedContentOnNoData = sys.status === 'no_data' && (safeFacts.length > 0 || Boolean(safeAdvice));
+    if (
+      refRes.strippedCount > 0
+      || (sys.status !== 'no_data' && refRes.kept.length === 0)
+      || (hasUncitedContentOnNoData && refRes.kept.length === 0)
+    ) {
+      removedCount += 1;
+      removedReasons.push('本系统包含越界或缺失的原件引用，已拦截未核实要点');
+      return {
+        ...sys,
+        status: 'no_data' as const,
+        headline: '本系统健康关注点',
+        summary: '本系统引用的原件页码未通过校验，暂不展示未核实要点，请查阅原始报告。',
+        keyFacts: [],
+        advice: null,
+        sourceRefs: []
+      };
+    }
     return {
       ...sys,
       // 严禁回退 sys.headline（整句违规被删除时必须给安全固定文案）
@@ -203,6 +221,11 @@ export function applySafetyGuard(
     }
     const refRes = filterValidRefs(insight.sourceRefs, pageCountMap, validNoteRefs);
     strippedInvalidRefs += refRes.strippedCount;
+    if (refRes.strippedCount > 0 || refRes.kept.length === 0) {
+      removedCount += 1;
+      removedReasons.push('关联洞察包含越界或缺失原件引用，已拦截发布');
+      continue;
+    }
     crossSystemInsights.push({
       ...insight,
       title: cleanInternalArtifacts(insight.title),
@@ -222,6 +245,11 @@ export function applySafetyGuard(
     }
     const refRes = filterValidRefs(action.sourceRefs, pageCountMap, validNoteRefs);
     strippedInvalidRefs += refRes.strippedCount;
+    if (refRes.strippedCount > 0 || refRes.kept.length === 0) {
+      removedCount += 1;
+      removedReasons.push('行动建议包含越界或缺失原件引用，已拦截发布');
+      continue;
+    }
     const cleanedDept = action.department ? cleanInternalArtifacts(action.department) : null;
     const cleanedCaution = action.caution ? cleanInternalArtifacts(action.caution) : null;
     actions.push({
@@ -268,6 +296,11 @@ export function applySafetyGuard(
       }
       const refRes = filterValidRefs(item.sourceRefs, pageCountMap, validNoteRefs);
       strippedInvalidRefs += refRes.strippedCount;
+      if (refRes.strippedCount > 0 || refRes.kept.length === 0) {
+        removedCount += 1;
+        removedReasons.push('生活建议包含越界或缺失原件引用，已拦截发布');
+        continue;
+      }
       const cleanedWhy = item.why ? cleanInternalArtifacts(item.why) : null;
       const cleanedCaution = item.caution ? cleanInternalArtifacts(item.caution) : null;
       safeGuideItems.push({
@@ -280,11 +313,19 @@ export function applySafetyGuard(
       });
     }
 
-    safeLifestyleGuide = {
-      ...(guideSummary ? { summary: guideSummary } : {}),
-      topPriorities: safePriorities,
-      items: safeGuideItems
-    };
+    if (safeGuideItems.length === 0) {
+      if (guideSummary || safePriorities.length > 0) {
+        removedCount += 1;
+        removedReasons.push('生活指南条目已全部被拦截，同步隐藏未被引用的总述与置顶要点');
+      }
+      safeLifestyleGuide = null;
+    } else {
+      safeLifestyleGuide = {
+        ...(guideSummary ? { summary: guideSummary } : {}),
+        topPriorities: safePriorities,
+        items: safeGuideItems
+      };
+    }
   }
 
   return {

@@ -15,11 +15,13 @@ import {
   Wind,
   type LucideIcon
 } from 'lucide-react';
-import type {
-  V4AssessmentSystemView,
-  V4ClinicalFindingView,
-  V4DocType,
-  V4MemberDocumentSummaryView
+import {
+  evaluateLabAbnormalFlag,
+  parseLabValueWithComparator,
+  type V4AssessmentSystemView,
+  type V4ClinicalFindingView,
+  type V4DocType,
+  type V4MemberDocumentSummaryView
 } from '@contracts';
 
 export const SYSTEM_LABELS: Record<string, string> = {
@@ -199,8 +201,71 @@ export function mergeAssessmentSystems(
 export function systemStatusLabel(status: string): string {
   if (status === 'urgent') return '建议就医';
   if (status === 'attention') return '需关注';
-  if (status === 'no_data') return '暂无近期资料';
+  if (status === 'no_data') return '暂无资料';
   return '平稳';
+}
+
+export function abnormalFlagLabel(flag: string, needsAttention = false): string {
+  if (needsAttention || flag === 'unknown') return '待核对';
+  if (flag === 'high') return '偏高';
+  if (flag === 'low') return '偏低';
+  if (flag === 'positive') return '阳性';
+  if (flag === 'negative') return '阴性';
+  if (flag === 'abnormal') return '异常';
+  return '正常';
+}
+
+export function isAbnormalFlag(flag: string): boolean {
+  return flag !== 'normal' && flag !== 'negative' && flag !== 'unknown';
+}
+
+export function abnormalFlagPillClass(flag: string, needsAttention = false): string {
+  if (needsAttention || flag === 'unknown' || isAbnormalFlag(flag)) return 'v4-pill--attention';
+  return 'v4-pill--normal';
+}
+
+/** 解析单语/区间参考范围文本，如 "3.9 - 6.1"、"3.9～6.1"、"< 3.4"、"≤ 3.4"、"> 1.0"、"≥ 1.0" */
+export function parseRefBoundsFromText(
+  raw: string | null | undefined
+): { refLow: number | null; refHigh: number | null } | null {
+  const clean = (raw ?? '').trim().replace(/,/g, '');
+  if (!clean) return null;
+  const rangeMatch = /([+-]?\d+(?:\.\d+)?)\s*(?:[-–—~～至]|to)\s*([+-]?\d+(?:\.\d+)?)/i.exec(clean);
+  if (rangeMatch) {
+    const low = Number(rangeMatch[1]);
+    const high = Number(rangeMatch[2]);
+    if (Number.isFinite(low) && Number.isFinite(high)) {
+      return low <= high ? { refLow: low, refHigh: high } : { refLow: high, refHigh: low };
+    }
+  }
+  const upperMatch = /^(?:<=|≤|<|＜|不超过|小于)\s*([+-]?\d+(?:\.\d+)?)/.exec(clean);
+  if (upperMatch) {
+    const high = Number(upperMatch[1]);
+    if (Number.isFinite(high)) return { refLow: null, refHigh: high };
+  }
+  const lowerMatch = /^(?:>=|≥|>|＞|不少于|大于)\s*([+-]?\d+(?:\.\d+)?)/.exec(clean);
+  if (lowerMatch) {
+    const low = Number(lowerMatch[1]);
+    if (Number.isFinite(low)) return { refLow: low, refHigh: null };
+  }
+  return null;
+}
+
+/** 根据参考上下限与比较符区间估算异常标记；无法比较时返回 null 交由人工保持 */
+export function inferAbnormalFlagFromValue(
+  rawValue: string,
+  refLow: number | null,
+  refHigh: number | null,
+  refText?: string | null
+): 'normal' | 'high' | 'low' | 'unknown' | null {
+  const parsed = parseLabValueWithComparator(rawValue);
+  return evaluateLabAbnormalFlag({
+    value: parsed.numericValue,
+    comparator: parsed.comparator,
+    refLow,
+    refHigh,
+    ...(refText !== undefined ? { refText } : {})
+  });
 }
 
 export function systemStatusPillClass(status: string): string {
@@ -222,22 +287,23 @@ export function resolveSourceRefLabels(
 
   for (const raw of refs) {
     const trimmed = raw.trim();
-    const match = /^(D\d+)(?:#p(\d+))?$/i.exec(trimmed);
-    if (match && sourceRefMap) {
-      const docKey = match[1]!.toUpperCase();
-      const docId = sourceRefMap[docKey];
-      const doc = docId ? docById.get(docId) : undefined;
-      if (doc) {
-        const title = doc.title || DOC_TYPE_LABELS[doc.docType] || doc.displayName;
-        const datePrefix = doc.examDate ? `${doc.examDate} ` : '';
-        const pageSuffix = match[2] ? ` 第${match[2]}页` : '';
-        const text = `${datePrefix}${title}${pageSuffix}`;
-        if (!seen.has(text)) {
-          seen.add(text);
-          labels.push(text);
-        }
-        continue;
+    const aliasMatch = /^(D\d+)(?:#p(\d+))?$/i.exec(trimmed);
+    const directDocMatch = /^doc:([^#]+?)(?:#p(\d+))?$/i.exec(trimmed);
+    const docId = aliasMatch && sourceRefMap
+      ? sourceRefMap[aliasMatch[1]!.toUpperCase()]
+      : directDocMatch?.[1];
+    const pageNum = aliasMatch?.[2] ?? directDocMatch?.[2];
+    const doc = docId ? docById.get(docId) : undefined;
+    if (doc) {
+      const title = doc.title || DOC_TYPE_LABELS[doc.docType] || doc.displayName;
+      const datePrefix = doc.examDate ? `${doc.examDate} ` : '';
+      const pageSuffix = pageNum ? ` 第${pageNum}页` : '';
+      const text = `${datePrefix}${title}${pageSuffix}`;
+      if (!seen.has(text)) {
+        seen.add(text);
+        labels.push(text);
       }
+      continue;
     }
     if (!seen.has(trimmed)) {
       seen.add(trimmed);

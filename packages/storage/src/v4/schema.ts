@@ -334,6 +334,7 @@ export function openV4Database(dbPath: string): Database.Database {
   tightenFilePermissions(dbPath);
 
   db.pragma('foreign_keys = ON');
+  db.pragma('secure_delete = ON');
   db.pragma('journal_mode = WAL');
   db.pragma('synchronous = NORMAL');
   db.pragma('busy_timeout = 5000');

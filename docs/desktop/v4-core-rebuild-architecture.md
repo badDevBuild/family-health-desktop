@@ -1,7 +1,9 @@
 # 家庭健康桌面端 V4（方案 B：保壳换核）架构定稿与实施蓝图
 
-> **状态**：已拍板定稿（2026-12-01）  
-> **实施分支**：`v4-core-rebuild`  
+> **状态**：已拍板定稿（2026-12-01）
+
+> **实施分支**：`v4-core-rebuild`
+
 > **核心策略**：保留 Electron 安全外壳、基础转码工具与温暖卡片视觉，大刀阔斧拆除中间层形式化证明门禁、补丁山脉与三代叠加存储，重建可收敛的通用多模态健康资料处理内核。
 
 ---
@@ -35,18 +37,18 @@
 
 所有模块（提取、存储、评估、IPC、前端）严格共享以下唯一枚举与状态定义：
 
-1. **文档类型 `doc_type`（9 值）**：  
+1. **文档类型 `doc_type`（9 值）**：
    `checkup | lab | imaging | pathology | discharge | outpatient | prescription | vaccination | other`
-2. **一等临床叙事分类 `clinical_findings.kind`（9 值）**：  
+2. **一等临床叙事分类 `clinical_findings.kind`（9 值）**：
    `imaging | pathology | discharge_summary | outpatient_note | checkup_summary | ecg_or_function | medication_record | procedure_or_vaccine | other`
-3. **检验异常标志 `abnormal_flag`（7 值）**：  
+3. **检验异常标志 `abnormal_flag`（7 值）**：
    `normal | high | low | positive | negative | abnormal | unknown`
-4. **叙事严重度 `severity_hint`（4 值）**：  
+4. **叙事严重度 `severity_hint`（4 值）**：
    `normal | attention | urgent | unknown`
 5. **文档状态与任务状态严格分离**：
    - `documents.status`（8 态）：`unassigned | queued | extracting | needs_member | ready | ready_with_attention | failed | non_medical`（`excluded` 为独立布尔列）
    - `extraction_jobs.status` & `assessment_jobs.status`（7 态）：`queued | running | retry_wait | waiting_auth | succeeded | failed | cancelled`
-6. **低置信度与定位统一字段**：  
+6. **低置信度与定位统一字段**：
    `needs_attention`（布尔）+ `attention_reason`（文本）+ `region_hint`（页内区域提示文本，彻底废除逐字偏移树）
 7. **成员综合复核状态与过期判定**：
    - `review_status`（4 值）：`verified_passed | verified_revised | unverified_fallback | legacy_imported`

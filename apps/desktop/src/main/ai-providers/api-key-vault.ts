@@ -132,7 +132,7 @@ export class ApiKeyVault {
 
   private normalizeProviderKey(providerKey: string): string {
     const normalized = providerKey.trim();
-    if (!normalized || normalized.length > 120) {
+    if (!normalized || normalized.length > 512) {
       throw new Error('AI_VAULT_PROVIDER_INVALID');
     }
     return normalized;

@@ -1,6 +1,8 @@
-import { useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { ArrowDownRight, ArrowRight, ArrowUpRight } from 'lucide-react';
 import type { V4AssessmentSystemView, V4LabTrendPointView, V4LabTrendSeriesView } from '@contracts';
+import { isAbnormalFlag } from './system-meta.js';
+import { SmoothDisclosure } from './v4-motion.js';
 
 export function SystemStatusDistributionBar({
   systems,
@@ -18,9 +20,9 @@ export function SystemStatusDistributionBar({
 
   const segments = [
     { key: 'urgent', count: urgent.length, label: '建议就医', cls: 'is-urgent', firstId: urgent[0]?.systemId },
-    { key: 'attention', count: attention.length, label: '需温和关注', cls: 'is-attention', firstId: attention[0]?.systemId },
-    { key: 'normal', count: normal.length, label: '整体平稳', cls: 'is-normal', firstId: normal[0]?.systemId },
-    { key: 'no_data', count: noData.length, label: '待补资料', cls: 'is-neutral', firstId: noData[0]?.systemId }
+    { key: 'attention', count: attention.length, label: '需关注', cls: 'is-attention', firstId: attention[0]?.systemId },
+    { key: 'normal', count: normal.length, label: '平稳', cls: 'is-normal', firstId: normal[0]?.systemId },
+    { key: 'no_data', count: noData.length, label: '暂无资料', cls: 'is-neutral', firstId: noData[0]?.systemId }
   ].filter((seg) => seg.count > 0);
 
   return (
@@ -147,9 +149,11 @@ export function ReferenceRangeGauge({ series }: { series: V4LabTrendSeriesView }
           {lowTickPct !== null && <span className="v4-gauge__tick" style={{ left: `${lowTickPct}%` }} aria-hidden="true" />}
           {highTickPct !== null && <span className="v4-gauge__tick" style={{ left: `${highTickPct}%` }} aria-hidden="true" />}
           <div
-            className={`v4-gauge__marker ${valueToneClass}`}
-            style={{ left: `${markerPct}%` }}
-          />
+            className="v4-gauge__marker-wrap"
+            style={{ transform: `translate3d(${markerPct}%, 0, 0)` }}
+          >
+            <div className={`v4-gauge__marker ${valueToneClass}`} />
+          </div>
         </div>
       )}
 
@@ -253,11 +257,30 @@ export function TrendLineChart({
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [expandedBeadGroupIdx, setExpandedBeadGroupIdx] = useState<number | null>(null);
-  if (series.points.length === 0) return null;
-
+  const [lastExpandedBeadIdx, setLastExpandedBeadIdx] = useState<number | null>(null);
+  const scrollWrapRef = useRef<HTMLDivElement | null>(null);
+  const pointRefs = useRef<Array<SVGGElement | null>>([]);
   const numericPoints = series.points
     .map((p, idx) => ({ p, idx }))
     .filter((entry): entry is { p: typeof series.points[number]; idx: number } => entry.p.numericValue !== null);
+  const minStepPx = 44;
+  const pad = { left: 42, right: 24, top: 20, bottom: 30 };
+  const width = numericPoints.length >= 2
+    ? Math.max(420, pad.left + pad.right + (numericPoints.length - 1) * minStepPx)
+    : 420;
+  const plotWidthForStep = width - pad.left - pad.right;
+  const svgMinWidth = numericPoints.length >= 2
+    ? Math.ceil(width * (minStepPx / (plotWidthForStep / (numericPoints.length - 1))))
+    : 0;
+
+  useEffect(() => {
+    const el = scrollWrapRef.current;
+    if (el && (width > 420 || svgMinWidth > el.clientWidth) && el.scrollWidth > el.clientWidth) {
+      el.scrollLeft = el.scrollWidth;
+    }
+  }, [width, svgMinWidth, series.seriesKey]);
+
+  if (series.points.length === 0) return null;
 
   // 非数值型（例如 阴性 → 阳性 → 阴性）：仅对有效年月且相邻同值同标志折叠，并保留组内全部记录入口
   if (numericPoints.length < 2) {
@@ -282,6 +305,7 @@ export function TrendLineChart({
     }
 
     const activeGroup = expandedBeadGroupIdx !== null ? collapsedBeads[expandedBeadGroupIdx] ?? null : null;
+    const pickerGroup = activeGroup ?? (lastExpandedBeadIdx !== null ? collapsedBeads[lastExpandedBeadIdx] ?? null : null);
 
     return (
       <div style={{ display: 'grid', gap: 8 }}>
@@ -305,6 +329,7 @@ export function TrendLineChart({
                       : `${firstSelectable!.date} ${bead.label}，查看原件`}
                     onClick={() => {
                       if (isMulti) {
+                        setLastExpandedBeadIdx(idx);
                         setExpandedBeadGroupIdx((cur) => (cur === idx ? null : idx));
                       } else if (firstSelectable) {
                         onSelectPoint?.(firstSelectable);
@@ -326,32 +351,32 @@ export function TrendLineChart({
           })}
         </div>
 
-        {activeGroup && onSelectPoint && (
-          <div className="v4-bead-picker" role="region" aria-label={`${activeGroup.shortDate} 组内检查原件`}>
-            {activeGroup.pts.map((pt, i) => {
-              const canOpen = !canSelectPoint || canSelectPoint(pt);
-              return (
-                <button
-                  key={`${pt.date}-${i}`}
-                  type="button"
-                  className="secondary-button"
-                  style={{ minHeight: 44, fontSize: 13 }}
-                  disabled={!canOpen}
-                  onClick={() => onSelectPoint(pt)}
-                >
-                  {pt.date} · {pt.valueText}（对照原图）
-                </button>
-              );
-            })}
-          </div>
-        )}
+        <SmoothDisclosure open={Boolean(activeGroup && onSelectPoint)}>
+          {pickerGroup && onSelectPoint && (
+            <div className="v4-bead-picker" role="region" aria-label={`${pickerGroup.shortDate} 组内检查原件`}>
+              {pickerGroup.pts.map((pt, i) => {
+                const canOpen = !canSelectPoint || canSelectPoint(pt);
+                return (
+                  <button
+                    key={`${pt.date}-${i}`}
+                    type="button"
+                    className="secondary-button"
+                    style={{ fontSize: 13 }}
+                    disabled={!canOpen}
+                    onClick={() => onSelectPoint(pt)}
+                  >
+                    {pt.date} · {pt.valueText}（查看/修改）
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </SmoothDisclosure>
       </div>
     );
   }
 
-  const width = 420;
   const height = 160;
-  const pad = { left: 42, right: 20, top: 20, bottom: 30 };
   const plotW = width - pad.left - pad.right;
   const plotH = height - pad.top - pad.bottom;
 
@@ -394,12 +419,18 @@ export function TrendLineChart({
 
   return (
     <div className="v4-trend-svg-wrap">
-      <svg
-        viewBox={`0 0 ${width} ${height}`}
-        className="v4-trend-svg"
-        role="img"
-        aria-label={`${series.displayName}历次变化趋势图`}
-      >
+      <div ref={scrollWrapRef} className="v4-trend-svg-scroll">
+        <svg
+          viewBox={`0 0 ${width} ${height}`}
+          className="v4-trend-svg"
+          style={{
+            ...(svgMinWidth > 0 ? { minWidth: `${svgMinWidth}px` } : {}),
+            width: width > 420 ? `${width}px` : '100%',
+            maxWidth: 'none'
+          }}
+          role="img"
+          aria-label={`${series.displayName}历次变化趋势图`}
+        >
         <defs>
           <linearGradient id={fillId} x1="0" y1="0" x2="0" y2="1">
             <stop offset="0%" stopColor={strokeColor} stopOpacity="0.2" />
@@ -472,21 +503,32 @@ export function TrendLineChart({
           strokeWidth="2.5"
           strokeLinecap="round"
           strokeLinejoin="round"
-          className="v4-trend-line-anim"
+          className="v4-trend-fade-anim"
         />
 
         {coords.map((c, idx) => {
-          const isAbn = c.pt.abnormalFlag !== 'normal' && c.pt.abnormalFlag !== 'negative' && c.pt.abnormalFlag !== 'unknown';
+          const isAbn = isAbnormalFlag(c.pt.abnormalFlag);
           const isHovered = activeIndex === idx;
           const dotStroke = isAbn ? '#C75C3A' : '#3B9B6F';
           const pointSelectable = Boolean(onSelectPoint && (!canSelectPoint || canSelectPoint(c.pt)));
+          const leftBound = idx === 0 ? 0 : (coords[idx - 1]!.x + c.x) / 2;
+          const rightBound = idx === coords.length - 1 ? width : (c.x + coords[idx + 1]!.x) / 2;
+          const colW = Math.max(44, rightBound - leftBound);
+          const moveFocusToPoint = (nextIdx: number) => {
+            const bounded = Math.max(0, Math.min(coords.length - 1, nextIdx));
+            setSelectedIdx(bounded);
+            pointRefs.current[bounded]?.focus();
+          };
           return (
             <g
               key={`${c.pt.date}-${idx}`}
+              ref={(el) => {
+                pointRefs.current[idx] = el;
+              }}
               className="v4-trend-point"
               role={pointSelectable ? 'button' : undefined}
               tabIndex={0}
-              aria-label={`${c.pt.date} 数值 ${c.pt.valueText}${series.unit ? ` ${series.unit}` : ''}${pointSelectable ? '，点击对照该次原图' : ''}`}
+              aria-label={`${c.pt.date} 数值 ${c.pt.valueText}${series.unit ? ` ${series.unit}` : ''}${pointSelectable ? '，点击查看或修改该次原图' : ''}`}
               style={{ cursor: pointSelectable ? 'pointer' : 'default' }}
               onMouseEnter={() => setHoverIdx(idx)}
               onMouseLeave={() => setHoverIdx(null)}
@@ -496,6 +538,26 @@ export function TrendLineChart({
                 if (pointSelectable) onSelectPoint?.(c.pt);
               }}
               onKeyDown={(e) => {
+                if (e.key === 'ArrowLeft') {
+                  e.preventDefault();
+                  moveFocusToPoint(idx - 1);
+                  return;
+                }
+                if (e.key === 'ArrowRight') {
+                  e.preventDefault();
+                  moveFocusToPoint(idx + 1);
+                  return;
+                }
+                if (e.key === 'Home') {
+                  e.preventDefault();
+                  moveFocusToPoint(0);
+                  return;
+                }
+                if (e.key === 'End') {
+                  e.preventDefault();
+                  moveFocusToPoint(coords.length - 1);
+                  return;
+                }
                 if ((e.key === 'Enter' || e.key === ' ') && pointSelectable) {
                   e.preventDefault();
                   setSelectedIdx(idx);
@@ -511,12 +573,13 @@ export function TrendLineChart({
                   fill={isAbn ? 'rgba(199, 92, 58, 0.16)' : 'rgba(59, 155, 111, 0.18)'}
                 />
               )}
-              <circle
-                cx={c.x}
-                cy={c.y}
-                r="14"
+              <rect
+                x={leftBound}
+                y={pad.top - 8}
+                width={colW}
+                height={plotH + 16}
                 fill="transparent"
-                className="v4-trend-point-ring"
+                className="v4-trend-point-hit"
               />
               <circle
                 cx={c.x}
@@ -525,6 +588,7 @@ export function TrendLineChart({
                 fill="#FFFFFF"
                 stroke={dotStroke}
                 strokeWidth="2.5"
+                className="v4-trend-point-core"
               />
               {labelIndices.has(idx) && (
                 <text
@@ -540,7 +604,8 @@ export function TrendLineChart({
             </g>
           );
         })}
-      </svg>
+        </svg>
+      </div>
 
       {activeCoord && selectedCoord && (
         <div className="v4-trend-svg-foot">
@@ -549,7 +614,12 @@ export function TrendLineChart({
               {activeCoord.pt.date}：<strong>{activeCoord.pt.valueText}</strong> {series.unit ?? ''}
             </span>
             {hasRefBand && (
-              <span style={{ color: '#2B7A55' }}>绿区为参考正常范围</span>
+              <span style={{ color: '#2B7A55' }}>
+                绿区为参考正常范围{onSelectPoint ? ' · 点击圆点可切看该次原图' : ''}
+              </span>
+            )}
+            {!hasRefBand && onSelectPoint && (
+              <span>点击圆点可切看该次数值与原图</span>
             )}
           </div>
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>

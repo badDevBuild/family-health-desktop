@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCanvas, loadImage } from '@napi-rs/canvas';
+import { parseLabValueWithComparator } from '@contracts';
 import {
   ChunkExtractionOutputSchema,
   hasSubstantiveClinicalContent,
@@ -13,7 +14,7 @@ import {
 } from '../contracts.js';
 import { ModelError, type ModelClient, type ModelImageInput } from '../ai/model-client.js';
 import type { PageBatch, PreparedDocument, PreparedPage } from '../ingestion/prepare-document.js';
-import { buildExtractionUserPrompt, EXTRACTION_PROMPT_VERSION, EXTRACTION_SYSTEM_PROMPT } from './prompts.js';
+import { buildExtractionUserPrompt, buildSeamFusionUserPrompt, EXTRACTION_PROMPT_VERSION, EXTRACTION_SYSTEM_PROMPT } from './prompts.js';
 
 export interface MemberIdentityProfile {
   id: string;
@@ -315,7 +316,7 @@ function alignChunkPageNumbers(chunk: ChunkExtractionOutput, batch: PageBatch): 
   ];
   const looksRelative = minP > 1
     && allNumbers.length > 0
-    && allNumbers.every((n) => n >= 1 && n <= batchLen);
+    && allNumbers.every((n) => n >= 1 && n <= batchLen && n < minP);
   const offset = looksRelative ? minP - 1 : 0;
 
   const clampPage = (rawPage: number): { page: number; clamped: boolean } => {
@@ -433,6 +434,32 @@ function normalizeTitleStem(text: string): string {
     .replace(/[\s()（）【】[\]·•・\-—:：,，、]/g, '');
 }
 
+function extractLateralityToken(text: string): 'left' | 'right' | 'bilateral' | null {
+  const clean = text.normalize('NFKC');
+  const hasBilateral = /双侧|双眼|双肺|双肾|双膝|两侧/.test(clean);
+  if (hasBilateral) return 'bilateral';
+  const hasLeft = /左侧|左眼|左肺|左肾|左乳|左叶/.test(clean) || /^左/.test(clean.trim());
+  const hasRight = /右侧|右眼|右肺|右肾|右乳|右叶/.test(clean) || /^右/.test(clean.trim());
+  if (hasLeft && !hasRight) return 'left';
+  if (hasRight && !hasLeft) return 'right';
+  return null;
+}
+
+function hasLateralityOrDateConflict(
+  a: { examDate: string | null; title: string; bodyPart: string | null; findings?: string },
+  b: { examDate: string | null; title: string; bodyPart: string | null; findings?: string }
+): boolean {
+  if (a.examDate && b.examDate && a.examDate.trim() !== b.examDate.trim()) {
+    return true;
+  }
+  const latA = extractLateralityToken(`${a.title} ${a.bodyPart ?? ''} ${a.findings?.slice(0, 60) ?? ''}`);
+  const latB = extractLateralityToken(`${b.title} ${b.bodyPart ?? ''} ${b.findings?.slice(0, 60) ?? ''}`);
+  if ((latA === 'left' && latB === 'right') || (latA === 'right' && latB === 'left')) {
+    return true;
+  }
+  return false;
+}
+
 function hasSharedTitleStem(titleA: string, titleB: string): boolean {
   const normA = normalizeTitleStem(titleA);
   const normB = normalizeTitleStem(titleB);
@@ -449,6 +476,66 @@ function hasSharedTitleStem(titleA: string, titleB: string): boolean {
   return hasCjk ? prefixLen >= 2 : prefixLen >= 4;
 }
 
+const CONTINUATION_TITLE_RE = /(?:接上页|续上页|续页|（续）|\(续\)|^临床记录（待核对）)/;
+const MID_SENTENCE_START_RE = /^(?:[，。、；：）)】]|[（(][2-9]\)|[2-9][.、）)])/;
+const TRUNCATION_REASON_RE = /(?:截断|未完|后续页面|下一页|结构不完整)/;
+const SENTENCE_END_RE = /[。！？.!?；;）)\]]$/;
+const LAB_SEAM_REASON_RE = /(?:截断|不完整|跨页|切片)/;
+
+const SEVERITY_RANK: Record<ExtractedClinicalFinding['severityHint'], number> = {
+  unknown: 0,
+  normal: 1,
+  attention: 2,
+  urgent: 3
+};
+
+function stripContinuationTag(title: string): string {
+  return title
+    .replace(/（(?:接上页|续上页|续页|续)）|\((?:接上页|续上页|续页|续)\)/g, '')
+    .replace(/^(?:接上页|续上页|续页)[:：\s-]*/g, '')
+    .trim();
+}
+
+function hasSharedBodyToken(a: string, b: string): boolean {
+  const normA = normalizeTitleStem(a);
+  const normB = normalizeTitleStem(b);
+  if (normA.length < 3 || normB.length < 3) return false;
+  for (let i = 0; i <= normA.length - 3; i += 1) {
+    const gram = normA.slice(i, i + 3);
+    if (/^[\u4e00-\u9fff]{3}$/.test(gram) && normB.includes(gram)) return true;
+  }
+  return false;
+}
+
+/** 无损拼接跨页两段正文：若前段末尾与后段开头存在 >=4 字符重叠（常见于长图重叠切片），先去重再衔接 */
+export function joinCrossPageTextLossless(first: string, second: string): string {
+  const left = first.trim();
+  const right = second.trim();
+  if (!left) return right;
+  if (!right) return left;
+
+  const maxOverlap = Math.min(80, left.length, right.length);
+  for (let len = maxOverlap; len >= 4; len -= 1) {
+    if (left.endsWith(right.slice(0, len))) {
+      return `${left}${right.slice(len)}`.trim();
+    }
+  }
+  if (!SENTENCE_END_RE.test(left)) {
+    return `${left}${right}`;
+  }
+  return `${left}\n${right}`;
+}
+
+function mergeNarrativeTextField(a: string | null, b: string | null): string | null {
+  const cleanA = a?.trim() || null;
+  const cleanB = b?.trim() || null;
+  if (!cleanA) return cleanB;
+  if (!cleanB) return cleanA;
+  if (cleanA.includes(cleanB)) return cleanA;
+  if (cleanB.includes(cleanA)) return cleanB;
+  return `${cleanA}\n${cleanB}`;
+}
+
 /** 过滤空内容、未检/弃检占位项或仅重复标题的无内容临床条目 */
 export function filterEmptyOrUnperformedFindings(
   items: readonly ExtractedClinicalFinding[]
@@ -456,50 +543,804 @@ export function filterEmptyOrUnperformedFindings(
   return items.filter((item) => hasSubstantiveClinicalContent(item));
 }
 
-/** 将跨页表头截断残留（上一页末尾仅有简短标题片段、下一页存在完整同名或同科室检查）并入完整条目 */
-export function reconcileCrossPageClinicalStubs(
-  items: readonly ExtractedClinicalFinding[]
-): ExtractedClinicalFinding[] {
-  const result = items.map((item) => ({ ...item }));
-  const mergedStubIndices = new Set<number>();
+function hasCollidingKeyMetrics(
+  a: ExtractedClinicalFinding,
+  b: ExtractedClinicalFinding
+): boolean {
+  const keysA = Object.keys(a.keyMetrics);
+  if (keysA.length === 0) return false;
+  for (const key of keysA) {
+    const valA = a.keyMetrics[key]?.trim();
+    const valB = b.keyMetrics[key]?.trim();
+    if (valA && valB && valA !== valB) {
+      return true;
+    }
+  }
+  return false;
+}
 
-  for (let i = 0; i < result.length; i += 1) {
-    const stub = result[i]!;
-    const isDanglingStub =
-      stub.needsAttention === true
-      && !stub.impression
-      && !stub.recommendations
-      && Object.keys(stub.keyMetrics).length === 0
-      && stub.findings.trim().length <= 24;
-    if (!isDanglingStub) continue;
+function canMergeSubstantiveCrossPage(
+  left: ExtractedClinicalFinding,
+  right: ExtractedClinicalFinding
+): boolean {
+  const leftEnd = left.endPage ?? left.startPage;
+  if (right.startPage !== leftEnd + 1) return false;
+  if (hasLateralityOrDateConflict(left, right)) return false;
+  if (hasCollidingKeyMetrics(left, right)) return false;
 
-    const stubEndPage = stub.endPage ?? stub.startPage;
-    const matchIdx = result.findIndex((candidate, j) => {
-      if (j === i || mergedStubIndices.has(j)) return false;
-      if (candidate.startPage !== stubEndPage + 1) return false;
-      const candidateSubstantive =
-        !candidate.needsAttention
-        && (candidate.findings.trim().length >= 24 || Boolean(candidate.impression));
-      if (!candidateSubstantive) return false;
+  const leftExplicitTruncation =
+    left.needsAttention === true && (!left.attentionReason || TRUNCATION_REASON_RE.test(left.attentionReason));
+  const leftTruncated =
+    leftExplicitTruncation
+    || (!left.impression && !SENTENCE_END_RE.test(left.findings.trim()));
+  if (!leftTruncated) return false;
 
-      const deptA = stub.department ? normalizeTitleStem(stub.department) : '';
-      const deptB = candidate.department ? normalizeTitleStem(candidate.department) : '';
-      const sameDept = Boolean(deptA && deptB && deptA === deptB);
-      return sameDept || hasSharedTitleStem(stub.title, candidate.title);
-    });
+  const rightTitleClean = stripContinuationTag(right.title);
+  const hasContTag = CONTINUATION_TITLE_RE.test(right.title.trim());
+  const rightStartsMidSentence = MID_SENTENCE_START_RE.test(right.findings.trim());
 
-    if (matchIdx !== -1) {
-      const target = result[matchIdx]!;
-      result[matchIdx] = {
-        ...target,
-        startPage: Math.min(stub.startPage, target.startPage),
-        endPage: target.endPage ?? target.startPage
-      };
-      mergedStubIndices.add(i);
+  const deptA = left.department ? normalizeTitleStem(left.department) : '';
+  const deptB = right.department ? normalizeTitleStem(right.department) : '';
+  const partA = left.bodyPart ? normalizeTitleStem(left.bodyPart) : '';
+  const partB = right.bodyPart ? normalizeTitleStem(right.bodyPart) : '';
+  const sameDept = Boolean(deptA && deptB && deptA === deptB);
+  const sameBodyPart = Boolean(partA && partB && (partA === partB || partA.includes(partB) || partB.includes(partA)));
+  if (partA && partB && !sameBodyPart) return false;
+  if (left.kind !== right.kind && left.kind !== 'other' && right.kind !== 'other' && !hasContTag) return false;
+
+  const leftF = left.findings.trim();
+  const rightF = right.findings.trim();
+  const maxOverlap = Math.min(80, leftF.length, rightF.length);
+  let hasTextOverlap = false;
+  for (let len = maxOverlap; len >= 4; len -= 1) {
+    if (leftF.endsWith(rightF.slice(0, len))) {
+      hasTextOverlap = true;
+      break;
     }
   }
 
-  return result.filter((_, idx) => !mergedStubIndices.has(idx));
+  // 若前后两条均已有独立完整诊断印象，除非显式续页或文本拼接重叠，否则视为两次独立检查
+  if (left.impression?.trim() && right.impression?.trim() && !hasContTag && !hasTextOverlap) {
+    return false;
+  }
+
+  if (hasContTag && (sameBodyPart || sameDept || right.kind === left.kind || hasSharedTitleStem(left.title, rightTitleClean) || !SENTENCE_END_RE.test(leftF))) {
+    return true;
+  }
+
+  if (hasTextOverlap) return true;
+
+  if (rightStartsMidSentence && (sameBodyPart || sameDept || right.kind === left.kind)) {
+    return true;
+  }
+
+  return (
+    leftExplicitTruncation
+    && !left.impression
+    && Object.keys(left.keyMetrics).length === 0
+    && !SENTENCE_END_RE.test(leftF)
+    && (hasSharedTitleStem(left.title, rightTitleClean) || hasSharedBodyToken(left.title, rightTitleClean) || (sameDept && sameBodyPart))
+  );
+}
+
+/** 将跨页表头截断残片与跨页正文劈裂条目无损合并成完整跨页记录（支撑链式跨 3 页合并） */
+export function reconcileCrossPageClinicalFindings(
+  items: readonly ExtractedClinicalFinding[]
+): ExtractedClinicalFinding[] {
+  let result = items.map((item) => ({ ...item }));
+  let changed = true;
+
+  while (changed) {
+    changed = false;
+    const mergedIndices = new Set<number>();
+
+    for (let i = 0; i < result.length; i += 1) {
+      if (mergedIndices.has(i)) continue;
+      const left = result[i]!;
+      const leftEnd = left.endPage ?? left.startPage;
+
+      // Case A: 页底短表头残片 + 下一页完整条目
+      const isDanglingStub =
+        left.needsAttention === true
+        && !left.impression
+        && !left.recommendations
+        && Object.keys(left.keyMetrics).length === 0
+        && left.findings.trim().length <= 24;
+
+      if (isDanglingStub) {
+        const matchIdx = result.findIndex((candidate, j) => {
+          if (j === i || mergedIndices.has(j)) return false;
+          if (candidate.startPage !== leftEnd + 1) return false;
+          if (hasLateralityOrDateConflict(left, candidate)) return false;
+          const candidateSubstantive =
+            !candidate.needsAttention
+            && (candidate.findings.trim().length >= 24 || Boolean(candidate.impression));
+          if (!candidateSubstantive) return false;
+          const deptA = left.department ? normalizeTitleStem(left.department) : '';
+          const deptB = candidate.department ? normalizeTitleStem(candidate.department) : '';
+          const sameDept = Boolean(deptA && deptB && deptA === deptB);
+          return sameDept || hasSharedTitleStem(left.title, candidate.title);
+        });
+
+        if (matchIdx !== -1) {
+          const target = result[matchIdx]!;
+          result[matchIdx] = {
+            ...target,
+            startPage: Math.min(left.startPage, target.startPage),
+            endPage: target.endPage ?? target.startPage
+          };
+          mergedIndices.add(i);
+          changed = true;
+          continue;
+        }
+      }
+
+      // Case B: 前页末尾带完整核心所见但句末截断/缺小结 + 后页接续条目
+      const contIdx = result.findIndex(
+        (candidate, j) => j !== i && !mergedIndices.has(j) && canMergeSubstantiveCrossPage(left, candidate)
+      );
+      if (contIdx !== -1) {
+        const right = result[contIdx]!;
+        const leftIsFallbackTitle = left.title.trim() === '临床记录（待核对）';
+        const rightIsContTitle = CONTINUATION_TITLE_RE.test(right.title.trim());
+        const mergedTitle = leftIsFallbackTitle && !rightIsContTitle ? right.title : left.title;
+        const leftHasOtherAttention =
+          left.needsAttention === true
+          && Boolean(left.attentionReason)
+          && !TRUNCATION_REASON_RE.test(left.attentionReason!);
+        const rightHasOtherAttention =
+          right.needsAttention === true
+          && Boolean(right.attentionReason)
+          && !TRUNCATION_REASON_RE.test(right.attentionReason!);
+        const preservedAttentionReason = leftHasOtherAttention && rightHasOtherAttention
+          ? `${left.attentionReason}；${right.attentionReason}`
+          : (leftHasOtherAttention ? left.attentionReason : (rightHasOtherAttention ? right.attentionReason : null));
+
+        result[i] = {
+          ...left,
+          title: mergedTitle,
+          department: left.department ?? right.department,
+          bodyPart: left.bodyPart ?? right.bodyPart,
+          examDate: left.examDate ?? right.examDate,
+          startPage: Math.min(left.startPage, right.startPage),
+          endPage: Math.max(leftEnd, right.endPage ?? right.startPage),
+          findings: joinCrossPageTextLossless(left.findings, right.findings),
+          impression: mergeNarrativeTextField(left.impression, right.impression),
+          recommendations: mergeNarrativeTextField(left.recommendations, right.recommendations),
+          keyMetrics: { ...left.keyMetrics, ...right.keyMetrics },
+          severityHint: SEVERITY_RANK[right.severityHint] > SEVERITY_RANK[left.severityHint] ? right.severityHint : left.severityHint,
+          needsAttention: leftHasOtherAttention || rightHasOtherAttention,
+          attentionReason: preservedAttentionReason
+        };
+        mergedIndices.add(contIdx);
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      result = result.filter((_, idx) => !mergedIndices.has(idx));
+    }
+  }
+
+  return result;
+}
+
+export const reconcileCrossPageClinicalStubs = reconcileCrossPageClinicalFindings;
+
+/** 识别相邻提取批次边界处（仅针对跨批衔接处）存在截断/待核信号的页缝对 */
+export function findBrokenBatchSeams(
+  batches: readonly PageBatch[],
+  batchOutputs: ReadonlyArray<readonly ChunkExtractionOutput[]>
+): Array<{ leftPage: number; rightPage: number }> {
+  const seams: Array<{ leftPage: number; rightPage: number }> = [];
+  const seen = new Set<string>();
+
+  for (let i = 0; i < batches.length - 1; i += 1) {
+    const leftBatch = batches[i]!;
+    const rightBatch = batches[i + 1]!;
+    if (leftBatch.nativeTextOnly || rightBatch.nativeTextOnly) continue;
+    const leftPage = leftBatch.endPage;
+    const rightPage = rightBatch.startPage;
+    if (rightPage !== leftPage + 1) continue;
+
+    const leftFindings = (batchOutputs[i] ?? []).flatMap((c) => c.clinicalFindings);
+    const rightFindings = (batchOutputs[i + 1] ?? []).flatMap((c) => c.clinicalFindings);
+    const leftLabs = (batchOutputs[i] ?? []).flatMap((c) => c.labResults);
+    const rightLabs = (batchOutputs[i + 1] ?? []).flatMap((c) => c.labResults);
+
+    const leftBroken = leftFindings.some((f) => {
+      const fEnd = f.endPage ?? f.startPage;
+      if (fEnd !== leftPage) return false;
+      return f.needsAttention === true || (!f.impression && !SENTENCE_END_RE.test(f.findings.trim()));
+    });
+
+    const rightBroken = rightFindings.some((f) => {
+      if (f.startPage !== rightPage) return false;
+      return f.needsAttention === true
+        || CONTINUATION_TITLE_RE.test(f.title.trim())
+        || MID_SENTENCE_START_RE.test(f.findings.trim());
+    });
+
+    const labBroken = [...leftLabs, ...rightLabs].some(
+      (l) =>
+        (l.pageNumber === leftPage || l.pageNumber === rightPage)
+        && l.needsAttention === true
+        && (l.valueText.trim() === '待核对' || LAB_SEAM_REASON_RE.test(l.attentionReason ?? ''))
+    );
+
+    if (leftBroken || rightBroken || labBroken) {
+      const key = `${leftPage}-${rightPage}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        seams.push({ leftPage, rightPage });
+      }
+    }
+  }
+
+  return seams;
+}
+
+function findingsPagesOverlap(a: ExtractedClinicalFinding, b: ExtractedClinicalFinding): boolean {
+  const aEnd = a.endPage ?? a.startPage;
+  const bEnd = b.endPage ?? b.startPage;
+  return a.startPage <= bEnd && aEnd >= b.startPage;
+}
+
+function normalizeMetricVal(value: string): string {
+  return value.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, '');
+}
+
+function normalizeClauseForContainment(text: string): string {
+  return text.normalize('NFKC').trim().toLowerCase().replace(/[\s，。；、：！？,.!?;:（）()[\]【】]/g, '');
+}
+
+const PROSE_MEASUREMENT_RE =
+  /(?<![0-9.])\d+(?:\.\d+)?(?:\s*[×xX*/]\s*\d+(?:\.\d+)?){0,2}\s*(?:mmhg|mmol|umol|μmol|nmol|pmol|fmol|miu|uiu|kpa|bpm|mm|cm|ml|dl|mg|ug|μg|ng|pg|kg|iu|ku|hu|ms|hz|fl|meq|u|g|l|%|次\/分|毫米|厘米|毫升|微克|毫克|度)(?:\s*\/\s*(?:dl|ml|l|min|s|h|kg|m2|m²|mm3|mm³|ul|μl|分|秒|天|日))?(?![a-zA-Z/μµ%])/gi;
+
+function normalizeProseMeasurement(raw: string): string {
+  return raw
+    .normalize('NFKC')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '')
+    .replace(/[×*]/g, 'x');
+}
+
+function extractProseMeasurementList(text: string): string[] {
+  const matches = text.normalize('NFKC').match(PROSE_MEASUREMENT_RE) ?? [];
+  return matches.map(normalizeProseMeasurement).filter(Boolean);
+}
+
+function isOrderedSubsequence(needles: readonly string[], haystack: readonly string[]): boolean {
+  if (needles.length === 0) return true;
+  let idx = 0;
+  for (const item of haystack) {
+    if (item === needles[idx]) {
+      idx += 1;
+      if (idx === needles.length) return true;
+    }
+  }
+  return false;
+}
+
+/** 分句级主数值锁：候选分句须以原主数值序列开头，允许后补（如“既往 3 mm”），禁止前插改写主值 */
+function startsWithMeasurements(needles: readonly string[], haystack: readonly string[]): boolean {
+  if (needles.length === 0) return true;
+  if (haystack.length < needles.length) return false;
+  for (let i = 0; i < needles.length; i += 1) {
+    if (haystack[i] !== needles[i]) return false;
+  }
+  return true;
+}
+
+const CLAUSE_ANCHOR_STOPWORDS = new Set([
+  'the', 'and', 'with', 'for', 'from', 'that', 'this', 'into', 'diameter', 'size', 'about', 'around', 'page',
+  '可见', '显示', '提示', '考虑', '建议', '复查', '随访', '边界', '清晰', '大小', '直径', '约', '左右', '双侧'
+]);
+
+function extractClauseAnchors(clauseText: string): string[] {
+  const stripped = clauseText.normalize('NFKC').replace(PROSE_MEASUREMENT_RE, ' ');
+  const cjkParts = stripped
+    .split(/[^\u4e00-\u9fff]+/)
+    .flatMap((seg) => seg.split(/[见呈伴有系为约]/))
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2 && !CLAUSE_ANCHOR_STOPWORDS.has(s));
+  const enParts = (stripped.toLowerCase().match(/[a-z]{3,}/g) ?? [])
+    .filter((w) => !CLAUSE_ANCHOR_STOPWORDS.has(w));
+  return [...new Set([...cjkParts, ...enParts])];
+}
+
+const LESION_CONJUNCTION_RE = /(?:以及|同时|伴有|合并|另见|余见|与|和|及|并|伴|、|\band\b|&)/gi;
+const CONTINUATION_AFTER_MEASUREMENT_RE =
+  /^(?:[（([【]|(?:既往|较前|上次|此前|原|去年|前年|约|×|x|X|\*|-|~|～|至|到|\/|mm|cm))/i;
+
+function computePairedBracketDepths(text: string): number[] {
+  const depths = new Array<number>(text.length).fill(0);
+  const diff = new Array<number>(text.length + 1).fill(0);
+  const stack: Array<{ closeChar: string; openIdx: number }> = [];
+  const pairs: Record<string, string> = { '(': ')', '（': '）', '[': ']', '【': '】' };
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (ch in pairs) {
+      stack.push({ closeChar: pairs[ch]!, openIdx: i });
+    } else if (ch === ')' || ch === '）' || ch === ']' || ch === '】') {
+      for (let k = stack.length - 1; k >= 0; k -= 1) {
+        if (stack[k]!.closeChar === ch) {
+          const { openIdx } = stack[k]!;
+          stack.splice(k, 1);
+          if (i > openIdx + 1) {
+            diff[openIdx + 1] = (diff[openIdx + 1] ?? 0) + 1;
+            diff[i] = (diff[i] ?? 0) - 1;
+          }
+          break;
+        }
+      }
+    }
+  }
+  let running = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    running += diff[i]!;
+    depths[i] = Math.max(0, running);
+  }
+  return depths;
+}
+
+const OUTER_CLAUSE_PUNCTUATION_RE = /[，,。；;！!？?\n]/;
+
+function splitOuterPunctuation(text: string): string[] {
+  const depths = computePairedBracketDepths(text);
+  const parts: string[] = [];
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if ((depths[i] ?? 0) !== 0) continue;
+    const ch = text[i]!;
+    const isNonDecimalDot =
+      ch === '.'
+      && !(i > 0 && /\d/.test(text[i - 1]!) && i + 1 < text.length && /\d/.test(text[i + 1]!));
+    if (OUTER_CLAUSE_PUNCTUATION_RE.test(ch) || isNonDecimalDot) {
+      const piece = text.slice(start, i).trim();
+      if (piece) parts.push(piece);
+      start = i + 1;
+    }
+  }
+  const tail = text.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function advancePastTrailingBrackets(text: string, pos: number): number {
+  let i = pos;
+  while (i < text.length && /\s/.test(text[i]!)) i += 1;
+  const open = text[i];
+  if (open !== '(' && open !== '（' && open !== '[' && open !== '【') {
+    return pos;
+  }
+  let depth = 0;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === '(' || ch === '（' || ch === '[' || ch === '【') {
+      depth += 1;
+    } else if (ch === ')' || ch === '）' || ch === ']' || ch === '】') {
+      depth -= 1;
+      if (depth <= 0) {
+        return i + 1;
+      }
+    }
+    i += 1;
+  }
+  return pos;
+}
+
+function splitByOuterConjunction(segment: string): string[] {
+  if (extractProseMeasurementList(segment).length < 2) return [segment];
+  const depths = computePairedBracketDepths(segment);
+  LESION_CONJUNCTION_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = LESION_CONJUNCTION_RE.exec(segment)) !== null) {
+    if ((depths[match.index] ?? 0) !== 0) continue;
+    const left = segment.slice(0, match.index).trim();
+    const right = segment.slice(match.index + match[0].length).trim();
+    if (!left || !right) continue;
+    if (
+      extractProseMeasurementList(left).length > 0
+      && extractClauseAnchors(left).length > 0
+      && extractProseMeasurementList(right).length > 0
+      && extractClauseAnchors(right).length > 0
+    ) {
+      return [left, ...splitByOuterConjunction(right)];
+    }
+  }
+  return [segment];
+}
+
+function splitByMeasurementBoundary(segment: string): string[] {
+  if (extractProseMeasurementList(segment).length < 2) return [segment];
+  const depths = computePairedBracketDepths(segment);
+  const measRe = new RegExp(PROSE_MEASUREMENT_RE.source, 'gi');
+  let match: RegExpExecArray | null;
+  while ((match = measRe.exec(segment)) !== null) {
+    if ((depths[match.index] ?? 0) !== 0) continue;
+    const cutPos = advancePastTrailingBrackets(segment, match.index + match[0].length);
+    const left = segment.slice(0, cutPos).trim();
+    const right = segment.slice(cutPos).trim();
+    if (!left || !right) continue;
+    if (CONTINUATION_AFTER_MEASUREMENT_RE.test(right)) continue;
+    if (
+      extractProseMeasurementList(left).length > 0
+      && extractClauseAnchors(left).length > 0
+      && extractProseMeasurementList(right).length > 0
+      && extractClauseAnchors(right).length > 0
+    ) {
+      return [left, ...splitByMeasurementBoundary(right)];
+    }
+  }
+  return [segment];
+}
+
+/** 把同句内“右肺上叶结节 4 mm 与左肺下叶结节 9 mm”拆分为独立病灶子句；共有数值合并表述因单侧缺值或缺锚点而保持整句不拆 */
+function splitMultiLesionClause(clause: string): string[] {
+  return splitByOuterConjunction(clause).flatMap((part) => splitByMeasurementBoundary(part));
+}
+
+function groupClinicalClausesWithMeasurements(text: string): Array<{
+  normText: string;
+  anchors: string[];
+  measurements: string[];
+}> {
+  const rawClauses = splitOuterPunctuation(text.normalize('NFKC'))
+    .flatMap((c) => splitMultiLesionClause(c));
+  const groups: Array<{ raw: string; anchors: string[]; measurements: string[] }> = [];
+  for (const raw of rawClauses) {
+    const anchors = extractClauseAnchors(raw);
+    const measurements = extractProseMeasurementList(raw);
+    // 无独立解剖/病灶锚点的修饰分句（如“，约 4 mm”）并入前一条有锚点分句
+    if (anchors.length === 0 && measurements.length > 0 && groups.length > 0) {
+      const prev = groups[groups.length - 1]!;
+      prev.raw = `${prev.raw} ${raw}`;
+      prev.measurements.push(...measurements);
+    } else {
+      groups.push({ raw, anchors, measurements });
+    }
+  }
+  return groups.map((g) => ({
+    normText: g.raw.toLowerCase().replace(/\s+/g, ''),
+    anchors: g.anchors,
+    measurements: g.measurements
+  }));
+}
+
+function recommendationPreserved(origRec: string | null, candRec: string | null): boolean {
+  const origClean = origRec?.trim() ?? '';
+  if (!origClean) return true;
+  const candClean = candRec?.trim() ?? '';
+  if (!candClean) return false;
+  return normalizeClauseForContainment(candClean).includes(normalizeClauseForContainment(origClean));
+}
+
+const ANON_FRAGMENT_TITLE_RE = /^(?:临床记录（待核对）|接上页|续上页|续页)$/;
+
+function isValidClinicalReplacement(
+  orig: ExtractedClinicalFinding,
+  cand: ExtractedClinicalFinding
+): boolean {
+  const isFragment =
+    ANON_FRAGMENT_TITLE_RE.test(orig.title.trim())
+    || CONTINUATION_TITLE_RE.test(orig.title.trim())
+    || MID_SENTENCE_START_RE.test(orig.findings.trim());
+  const origComplete = !isFragment && !orig.needsAttention && hasSubstantiveClinicalContent(orig);
+  if (!origComplete) return true;
+  if (cand.needsAttention === true) return false;
+  if (orig.impression?.trim()) {
+    if (!cand.impression?.trim()) return false;
+    if (!normalizeClauseForContainment(cand.impression).includes(normalizeClauseForContainment(orig.impression))) {
+      return false;
+    }
+  }
+  if (!recommendationPreserved(orig.recommendations, cand.recommendations)) return false;
+  const origMetricEntries = Object.entries(orig.keyMetrics).filter(([, v]) => Boolean(v?.trim()));
+  if (origMetricEntries.length > 0) {
+    const candMetricsByStem = new Map<string, string>();
+    for (const [k, v] of Object.entries(cand.keyMetrics)) {
+      if (v?.trim()) {
+        candMetricsByStem.set(normalizeTitleStem(k), normalizeMetricVal(v));
+      }
+    }
+    for (const [k, v] of origMetricEntries) {
+      const stem = normalizeTitleStem(k);
+      const candVal = candMetricsByStem.get(stem);
+      if (!candVal || candVal !== normalizeMetricVal(v)) return false;
+    }
+  }
+  // 即使原记录未单独填入 keyMetrics，所见/印象中的带单位测量数值（含复合单位 mg/dL 与多病灶对应关系）也不得被跨页候选改写、丢失或张冠李戴
+  const origProseText = `${orig.findings} ${orig.impression ?? ''}`;
+  const origMeasurements = extractProseMeasurementList(origProseText);
+  if (origMeasurements.length > 0) {
+    const candProseAndMetrics = `${cand.findings} ${cand.impression ?? ''} ${Object.values(cand.keyMetrics).filter(Boolean).join(' ')}`;
+    const candMeasurements = extractProseMeasurementList(candProseAndMetrics);
+    if (!isOrderedSubsequence(origMeasurements, candMeasurements)) {
+      return false;
+    }
+    const origGroups = groupClinicalClausesWithMeasurements(orig.findings).filter((g) => g.measurements.length > 0 && g.anchors.length > 0);
+    if (origGroups.length > 0) {
+      const candFindingsGroups = groupClinicalClausesWithMeasurements(cand.findings);
+      const candFindingsNorm = cand.findings.normalize('NFKC').toLowerCase().replace(/\s+/g, '');
+      const anchorGroupCount = new Map<string, number>();
+      for (const og of origGroups) {
+        for (const a of og.anchors) {
+          anchorGroupCount.set(a, (anchorGroupCount.get(a) ?? 0) + 1);
+        }
+      }
+      const requiredAnchorsList = origGroups.map((og) => {
+        const distinct = og.anchors.filter((a) => anchorGroupCount.get(a) === 1);
+        return distinct.length > 0 ? distinct : og.anchors;
+      });
+
+      // 统一按原文病灶顺序 1-对-1 对齐，并锁定首现带数值分句的主值前缀（既支持同部位共锚点多病灶，也阻止主值被改写后借后文或括号内旧值蒙混通过）
+      let prevCandIdx = -1;
+      for (let i = 0; i < origGroups.length; i += 1) {
+        const origGroup = origGroups[i]!;
+        const requiredAnchors = requiredAnchorsList[i]!;
+        const presentRequired = requiredAnchors.filter((a) => candFindingsNorm.includes(a));
+        if (presentRequired.length === 0) {
+          return false;
+        }
+        const otherDistinctAnchors = requiredAnchorsList.flatMap((list, idx) =>
+          idx === i ? [] : list.filter((a) => !origGroup.anchors.includes(a))
+        );
+
+        let matchedIdx = -1;
+        for (let j = prevCandIdx + 1; j < candFindingsGroups.length; j += 1) {
+          const cg = candFindingsGroups[j]!;
+          if (cg.measurements.length === 0) continue;
+          const mixesOtherLesion = otherDistinctAnchors.some((oa) => cg.normText.includes(oa));
+          if (mixesOtherLesion) continue;
+          const hasAllPresent = presentRequired.every((a) => cg.normText.includes(a));
+          if (!hasAllPresent) continue;
+          if (startsWithMeasurements(origGroup.measurements, cg.measurements)) {
+            matchedIdx = j;
+            break;
+          }
+          // 命中同病灶锚点的首个带数值分句主值已遭篡改（如“右肺上叶结节 9 mm。对照前片，右肺上叶结节原为 4 mm。”），直接拒绝
+          return false;
+        }
+        if (matchedIdx < 0) {
+          return false;
+        }
+        prevCandIdx = matchedIdx;
+      }
+    }
+  }
+  if (cand.findings.trim().length < Math.floor(orig.findings.trim().length * 0.6)) return false;
+  const origEnd = orig.endPage ?? orig.startPage;
+  const candEnd = cand.endPage ?? cand.startPage;
+  // 完整记录只允许被“真正向跨页扩展页码跨度”的融合结果替换，禁止同页候选覆盖已完整记录
+  if ((candEnd - cand.startPage) <= (origEnd - orig.startPage)) return false;
+  if (cand.startPage > orig.startPage || candEnd < origEnd) return false;
+  return true;
+}
+
+function clinicalMatchesForSeam(a: ExtractedClinicalFinding, b: ExtractedClinicalFinding): boolean {
+  if (hasLateralityOrDateConflict(a, b)) return false;
+  // 已完整提取的条目只允许与存在物理页重叠的候选结果匹配，防止后页残片误顶前页完整记录
+  const aComplete = !a.needsAttention && hasSubstantiveClinicalContent(a);
+  const bComplete = !b.needsAttention && hasSubstantiveClinicalContent(b);
+  if ((aComplete || bComplete) && !findingsPagesOverlap(a, b)) {
+    return false;
+  }
+  const partA = a.bodyPart ? normalizeTitleStem(a.bodyPart) : '';
+  const partB = b.bodyPart ? normalizeTitleStem(b.bodyPart) : '';
+  if (partA && partB && !(partA === partB || partA.includes(partB) || partB.includes(partA))) {
+    return false;
+  }
+  const deptMatch = Boolean(
+    a.department && b.department
+    && normalizeTitleStem(a.department) === normalizeTitleStem(b.department)
+    && partA && partB
+  );
+  const stripLeadPunct = (s: string) => s.trim().replace(/^[；，。、：\s]+/, '');
+  const aSnippet = stripLeadPunct(a.findings).slice(0, 20);
+  const bSnippet = stripLeadPunct(b.findings).slice(0, 20);
+  const aCleanBody = stripLeadPunct(a.findings);
+  const bCleanBody = stripLeadPunct(b.findings);
+  const snippetOverlap =
+    (aSnippet.length >= 6 && bCleanBody.includes(aSnippet))
+    || (bSnippet.length >= 6 && aCleanBody.includes(bSnippet));
+  const anonContRe = /^(?:临床记录（待核对）|接上页|续上页|续页)$/;
+  const aAnonOrMid =
+    anonContRe.test(a.title.trim())
+    || MID_SENTENCE_START_RE.test(a.findings.trim());
+  const bAnonOrMid =
+    anonContRe.test(b.title.trim())
+    || MID_SENTENCE_START_RE.test(b.findings.trim());
+  const sameSpanContinuation =
+    (aAnonOrMid || bAnonOrMid)
+    && findingsPagesOverlap(a, b)
+    && (a.kind === b.kind || a.kind === 'other' || b.kind === 'other');
+  return hasSharedTitleStem(stripContinuationTag(a.title), stripContinuationTag(b.title))
+    || deptMatch
+    || snippetOverlap
+    || sameSpanContinuation;
+}
+
+function labMatchesForSeamReplacement(
+  orig: ExtractedLabResult,
+  candidate: ExtractedLabResult,
+  requireExactDateMatch: boolean
+): boolean {
+  if (normalizeTitleStem(orig.rawName) !== normalizeTitleStem(candidate.rawName)) return false;
+  const origSpec = (orig.specimen ?? '').trim();
+  const candSpec = (candidate.specimen ?? '').trim();
+  // 有明确标本的待核记录绝不允许被缺标本或异标本的候选顶掉删除
+  if (origSpec && !candSpec) return false;
+  if (origSpec && candSpec && origSpec !== candSpec) return false;
+  const origDate = (orig.examDate ?? '').trim();
+  const candDate = (candidate.examDate ?? '').trim();
+  // 有明确日期的待核项绝不允许被缺日期的候选顶掉删除
+  if (origDate && !candDate) return false;
+  if (requireExactDateMatch) {
+    return origDate === candDate;
+  }
+  if (origDate && candDate && origDate !== candDate) return false;
+  return true;
+}
+
+function makeLabDedupeKey(lab: ExtractedLabResult): string {
+  return `${lab.pageNumber}:${normalizeTitleStem(lab.rawName)}:${(lab.specimen ?? '').trim()}:${(lab.examDate ?? '').trim()}`;
+}
+
+function normalizeLabValueForCleanMatch(raw: string): string {
+  const parsed = parseLabValueWithComparator(raw);
+  if (parsed.numericValue !== null && Number.isFinite(parsed.numericValue)) {
+    return `${parsed.comparator ?? ''}:${parsed.numericValue}`;
+  }
+  return normalizeMetricVal(raw);
+}
+
+/** 将两页定点融合结果无损回填至 chunkOutputs，仅精确替换匹配上的不完整条目，保留未重读到或无替代品的既有完整条目 */
+export function mergeSeamFusionChunk(params: {
+  chunkOutputs: readonly ChunkExtractionOutput[];
+  seamLeftPage: number;
+  seamRightPage: number;
+  seamOutput: ChunkExtractionOutput;
+}): ChunkExtractionOutput[] {
+  const { chunkOutputs, seamLeftPage, seamRightPage, seamOutput } = params;
+  const seamPageSet = new Set([seamLeftPage, seamRightPage]);
+  const isInsideSeamFinding = (f: ExtractedClinicalFinding): boolean =>
+    f.startPage >= seamLeftPage && (f.endPage ?? f.startPage) <= seamRightPage;
+
+  const outerPreservedFindings = chunkOutputs
+    .flatMap((c) => c.clinicalFindings)
+    .filter((f) => !isInsideSeamFinding(f) && (f.endPage ?? f.startPage) >= seamLeftPage && f.startPage <= seamRightPage);
+
+  const insideOriginalFindings = chunkOutputs
+    .flatMap((c) => c.clinicalFindings)
+    .filter((f) => isInsideSeamFinding(f));
+
+  const filteredSeamFindings = seamOutput.clinicalFindings.filter((sf) => {
+    if (!isInsideSeamFinding(sf)) return false;
+    if (!hasSubstantiveClinicalContent(sf) && !sf.needsAttention) return false;
+    const duplicatesOuter = outerPreservedFindings.some((outer) => clinicalMatchesForSeam(sf, outer));
+    if (duplicatesOuter) return false;
+
+    const looksLikeOuterLeftEdgeTail =
+      sf.startPage === seamLeftPage
+      && (MID_SENTENCE_START_RE.test(sf.findings.trim()) || CONTINUATION_TITLE_RE.test(sf.title.trim()))
+      && outerPreservedFindings.some((outer) => outer.startPage < seamLeftPage);
+    if (looksLikeOuterLeftEdgeTail) return false;
+
+    const looksLikeOuterRightEdgeHead =
+      (sf.endPage ?? sf.startPage) === seamRightPage
+      && sf.needsAttention === true
+      && outerPreservedFindings.some((outer) => (outer.endPage ?? outer.startPage) > seamRightPage);
+    if (looksLikeOuterRightEdgeHead) return false;
+
+    // 若 seam 候选同页撞上既有完整记录但信息反而退化/标待核，丢弃劣化副本保留原完整记录
+    const conflictsWithKeptOrig = insideOriginalFindings.some(
+      (orig) => clinicalMatchesForSeam(orig, sf) && !isValidClinicalReplacement(orig, sf)
+    );
+    if (conflictsWithKeptOrig) return false;
+
+    return true;
+  });
+
+  // 统计接缝两页内同名同标本是否存在多日期，并登记已有非待核记录多重集，防止已有干净副本被拿去顶删同页另一条待核记录
+  const dateVariantsBySeamItem = new Map<string, Set<string>>();
+  const nonPendingExistingKeys = new Set<string>();
+  const cleanExactCounts = new Map<string, number>();
+  for (const l of [...chunkOutputs.flatMap((c) => c.labResults), ...seamOutput.labResults]) {
+    if (!seamPageSet.has(l.pageNumber)) continue;
+    const seamItemKey = `${normalizeTitleStem(l.rawName)}:${(l.specimen ?? '').trim()}`;
+    const set = dateVariantsBySeamItem.get(seamItemKey) ?? new Set<string>();
+    const d = (l.examDate ?? '').trim();
+    if (d) set.add(d);
+    dateVariantsBySeamItem.set(seamItemKey, set);
+  }
+  for (const l of chunkOutputs.flatMap((c) => c.labResults)) {
+    if (!seamPageSet.has(l.pageNumber)) continue;
+    const isPending = l.needsAttention === true && (l.valueText.trim() === '待核对' || LAB_SEAM_REASON_RE.test(l.attentionReason ?? ''));
+    if (!isPending) {
+      const baseKey = makeLabDedupeKey(l);
+      nonPendingExistingKeys.add(baseKey);
+      const exactKey = `${baseKey}::${normalizeLabValueForCleanMatch(l.valueText)}`;
+      cleanExactCounts.set(exactKey, (cleanExactCounts.get(exactKey) ?? 0) + 1);
+    }
+  }
+
+  // 预配对仅属于重读已有干净行的 seam 候选，禁止其用来消耗同页待核行
+  const alreadyPresentCleanIndices = new Set<number>();
+  seamOutput.labResults.forEach((sl, sIdx) => {
+    if (!seamPageSet.has(sl.pageNumber) || sl.needsAttention) return;
+    const exactKey = `${makeLabDedupeKey(sl)}::${normalizeLabValueForCleanMatch(sl.valueText)}`;
+    const avail = cleanExactCounts.get(exactKey) ?? 0;
+    if (avail > 0) {
+      cleanExactCounts.set(exactKey, avail - 1);
+      alreadyPresentCleanIndices.add(sIdx);
+    }
+  });
+
+  // 检验指标：保留原批次内非待核指标；仅当替代项不是既有干净行回显、确能保留入库且按 1 对 1 匹配时才删除旧待核行
+  const consumedSeamLabIndices = new Set<number>();
+  const existingCleanLabKeys = new Set<string>();
+  const keptCleanLabsByChunk = chunkOutputs.map((chunk) =>
+    chunk.labResults.filter((l) => {
+      if (!seamPageSet.has(l.pageNumber)) return true;
+      const seamItemKey = `${normalizeTitleStem(l.rawName)}:${(l.specimen ?? '').trim()}`;
+      const hasMultipleDates = (dateVariantsBySeamItem.get(seamItemKey)?.size ?? 0) > 1;
+      const shouldReplace = l.needsAttention === true && (l.valueText.trim() === '待核对' || LAB_SEAM_REASON_RE.test(l.attentionReason ?? ''));
+      if (shouldReplace) {
+        const matchIdx = seamOutput.labResults.findIndex(
+          (sl, sIdx) =>
+            !alreadyPresentCleanIndices.has(sIdx)
+            && !consumedSeamLabIndices.has(sIdx)
+            && seamPageSet.has(sl.pageNumber)
+            && !sl.needsAttention
+            && labMatchesForSeamReplacement(l, sl, hasMultipleDates)
+            && (sl.pageNumber === l.pageNumber || !nonPendingExistingKeys.has(makeLabDedupeKey(sl)))
+        );
+        if (matchIdx >= 0) {
+          consumedSeamLabIndices.add(matchIdx);
+          return false;
+        }
+      }
+      existingCleanLabKeys.add(makeLabDedupeKey(l));
+      return true;
+    })
+  );
+
+  const extraSeamLabs = seamOutput.labResults.filter(
+    (sl, sIdx) =>
+      seamPageSet.has(sl.pageNumber)
+      && (
+        consumedSeamLabIndices.has(sIdx)
+        || (!alreadyPresentCleanIndices.has(sIdx) && !existingCleanLabKeys.has(makeLabDedupeKey(sl)))
+      )
+  );
+
+  // 仅替换能与 filteredSeamFindings 精准匹配且未劣化既有完整内容的内部临床条目
+  const updatedOriginals = chunkOutputs.map((chunk, idx) => ({
+    ...chunk,
+    clinicalFindings: chunk.clinicalFindings.filter((f) => {
+      if (!isInsideSeamFinding(f)) return true;
+      const hasReplacement = filteredSeamFindings.some(
+        (sf) => clinicalMatchesForSeam(f, sf) && isValidClinicalReplacement(f, sf)
+      );
+      return !hasReplacement;
+    }),
+    labResults: keptCleanLabsByChunk[idx]!
+  }));
+
+  if (filteredSeamFindings.length === 0 && extraSeamLabs.length === 0) {
+    return updatedOriginals;
+  }
+
+  return [
+    ...updatedOriginals,
+    {
+      ...seamOutput,
+      clinicalFindings: filteredSeamFindings,
+      labResults: extraSeamLabs
+    }
+  ];
 }
 
 /** 提取上一页最后若干行文本，帮助跨批首页识别“续表”归属 */
@@ -517,25 +1358,28 @@ export function extractPreviousPageTailHint(prepared: PreparedDocument, startPag
   return joined.length <= 220 ? joined : `${joined.slice(0, 219)}…`;
 }
 
-/** 尝试用先前拆分缓存的子区间无缝覆盖当前页组（避免拆页后重启重复超时） */
+/** 尝试用先前拆分缓存的互不重叠子区间严格覆盖 [startPage..endPage]，拒绝交叠区间以免重复入账 */
 function findCoveringCachedChunks(
   startPage: number,
   endPage: number,
   cachedList: ReadonlyArray<{ startPage: number; endPage: number; output: ChunkExtractionOutput }>
 ): ChunkExtractionOutput[] | null {
-  const relevant = cachedList
-    .filter((c) => c.startPage >= startPage && c.endPage <= endPage)
-    .sort((a, b) => a.startPage - b.startPage || b.endPage - a.endPage);
-  let cursor = startPage;
-  const picked: ChunkExtractionOutput[] = [];
-  for (const item of relevant) {
-    if (item.startPage > cursor) return null;
-    if (item.endPage < cursor) continue;
-    picked.push(item.output);
-    cursor = item.endPage + 1;
-    if (cursor > endPage) return picked;
+  const relevant = cachedList.filter((c) => c.startPage >= startPage && c.endPage <= endPage && c.endPage >= c.startPage);
+  const dp = new Map<number, ChunkExtractionOutput[]>();
+  dp.set(startPage - 1, []);
+  for (let p = startPage - 1; p < endPage; p += 1) {
+    const base = dp.get(p);
+    if (!base) continue;
+    for (const item of relevant) {
+      if (item.startPage !== p + 1) continue;
+      const next = [...base, item.output];
+      const existing = dp.get(item.endPage);
+      if (!existing || next.length < existing.length) {
+        dp.set(item.endPage, next);
+      }
+    }
   }
-  return cursor > endPage ? picked : null;
+  return dp.get(endPage) ?? null;
 }
 
 function countCallsFromError(err: unknown): number {
@@ -638,6 +1482,11 @@ export async function buildHeaderFooterCrops(
   return crops;
 }
 
+function buildExtractionModelCacheKey(client: ModelClient, modelOverride?: string): string {
+  const modelName = modelOverride?.trim() || client.modelId?.trim();
+  return modelName ? `${client.channelKey}::${modelName}` : client.channelKey;
+}
+
 async function maybeVerifyPhotoBatch(params: {
   prepared: PreparedDocument;
   documentRef: string;
@@ -657,13 +1506,14 @@ async function maybeVerifyPhotoBatch(params: {
 }): Promise<{ output: ChunkExtractionOutput; callsMade: number; maxAttempts: number }> {
   let { trackedCalls, trackedAttempts } = params;
   let finalOutput = params.primaryAligned;
+  const vClient = params.verifyClient ?? params.client;
+  const vBaseKey = buildExtractionModelCacheKey(vClient, params.verifyModelOverride);
   const canVerifyWithPro = Boolean(params.verifyClient || params.verifyModelOverride)
-    && params.verifyModelOverride !== params.modelIdKey
+    && vBaseKey !== params.modelIdKey
     && shouldProVerifyPhotoBatch(params.batch, params.primaryAligned, params.expectedBirthYear);
 
   if (canVerifyWithPro && !params.abortController.signal.aborted) {
-    const vClient = params.verifyClient ?? params.client;
-    const vModelKey = `${params.verifyModelOverride?.trim() || vClient.channelKey}::verify-hf`;
+    const vModelKey = `${vBaseKey}::verify-hf`;
     let verifiedChunk: ChunkExtractionOutput | null = null;
     if (params.getCachedChunk) {
       verifiedChunk = await params.getCachedChunk({
@@ -975,7 +1825,7 @@ export async function extractDocument(params: {
 }): Promise<ExtractedDocumentResult> {
   const schedule: ExtractionTaskRunner = params.schedule
     ?? (async (fn) => ({ value: await fn(), attempts: 1 }));
-  const modelIdKey = params.modelOverride?.trim() || params.client.channelKey;
+  const modelIdKey = buildExtractionModelCacheKey(params.client, params.modelOverride);
   const documentRef = params.documentRef ?? `DOC-${params.prepared.documentId}`;
   const abortController = new AbortController();
 
@@ -986,7 +1836,7 @@ export async function extractDocument(params: {
     params.signal.addEventListener('abort', () => abortController.abort(), { once: true });
   }
 
-  const cachedChunksList = params.listCachedChunks
+  const rawCachedChunks = params.listCachedChunks
     ? await params.listCachedChunks({
       documentId: params.prepared.documentId,
       sourceSha256: params.prepared.sha256,
@@ -994,6 +1844,10 @@ export async function extractDocument(params: {
       promptVersion: EXTRACTION_PROMPT_VERSION
     })
     : undefined;
+  const cachedChunksList = rawCachedChunks?.filter((c) => {
+    const meta = c as { modelId?: string };
+    return !(typeof meta.modelId === 'string' && meta.modelId.includes('::seam-fuse'));
+  });
 
   // 并行启动各页组，但任一页组不可恢复失败时立刻 abort 并等待所有兄弟结算后统一上抛
   const settled = await Promise.allSettled(
@@ -1035,8 +1889,125 @@ export async function extractDocument(params: {
   }
 
   const batchResults = settled.map((s) => (s as PromiseFulfilledResult<{ outputs: ChunkExtractionOutput[]; callsMade: number }>).value);
-  const chunkOutputs = batchResults.flatMap((r) => r.outputs);
-  const callsMade = batchResults.reduce((sum, r) => sum + r.callsMade, 0);
+  let chunkOutputs = batchResults.flatMap((r) => r.outputs);
+  let callsMade = batchResults.reduce((sum, r) => sum + r.callsMade, 0);
+
+  // Layer 1：若相邻批边界页存在截断/待核信号，仅对该 2 页跨批接缝触发一次定点联合重读，避免整份重抽开销
+  const brokenSeams = findBrokenBatchSeams(
+    params.prepared.batches,
+    batchResults.map((r) => r.outputs)
+  );
+  const seamModelKey = `${modelIdKey}::seam-fuse`;
+  for (const seam of brokenSeams) {
+    if (abortController.signal.aborted) {
+      throw new ExtractionRunError('ABORTED', '文档提取被取消', callsMade);
+    }
+    const leftPage = params.prepared.pages.find((p) => p.pageNumber === seam.leftPage);
+    const rightPage = params.prepared.pages.find((p) => p.pageNumber === seam.rightPage);
+    if (!leftPage || !rightPage) continue;
+
+    const seamBatch: PageBatch = {
+      batchIndex: -1,
+      startPage: seam.leftPage,
+      endPage: seam.rightPage,
+      pages: [leftPage, rightPage]
+    };
+
+    try {
+      let seamOutput: ChunkExtractionOutput | null = null;
+      if (params.getCachedChunk) {
+        seamOutput = await params.getCachedChunk({
+          documentId: params.prepared.documentId,
+          sourceSha256: params.prepared.sha256,
+          modelId: seamModelKey,
+          startPage: seam.leftPage,
+          endPage: seam.rightPage,
+          promptVersion: EXTRACTION_PROMPT_VERSION
+        });
+      }
+      if (!seamOutput) {
+        const images: ModelImageInput[] = [leftPage, rightPage].map((p) => ({
+          path: p.imagePath,
+          mimeType: p.mediaType,
+          pageNumber: p.pageNumber
+        }));
+        let seamAttemptCalls = 0;
+        try {
+          const seamRes = await schedule(async () => {
+            try {
+              const r = await params.client.generateStructured({
+                purpose: 'extract',
+                systemPrompt: EXTRACTION_SYSTEM_PROMPT,
+                userPrompt: buildSeamFusionUserPrompt({
+                  documentRef,
+                  batch: seamBatch,
+                  totalPages: params.prepared.pageCount,
+                  seamLeftPage: seam.leftPage,
+                  seamRightPage: seam.rightPage
+                }),
+                images,
+                schema: ChunkExtractionOutputSchema,
+                maxOutputTokens: 32_768,
+                signal: abortController.signal,
+                ...(params.modelOverride ? { modelOverride: params.modelOverride } : {})
+              });
+              seamAttemptCalls += r.httpCallsMade;
+              return r;
+            } catch (e) {
+              seamAttemptCalls += countCallsFromError(e);
+              throw e;
+            }
+          });
+          seamOutput = alignChunkPageNumbers(seamRes.value.data, seamBatch);
+        } finally {
+          callsMade += seamAttemptCalls;
+        }
+        if (params.saveCachedChunk) {
+          await params.saveCachedChunk({
+            documentId: params.prepared.documentId,
+            sourceSha256: params.prepared.sha256,
+            modelId: seamModelKey,
+            startPage: seam.leftPage,
+            endPage: seam.rightPage,
+            promptVersion: EXTRACTION_PROMPT_VERSION,
+            output: seamOutput
+          });
+        }
+      } else {
+        seamOutput = alignChunkPageNumbers(seamOutput, seamBatch);
+      }
+
+      chunkOutputs = mergeSeamFusionChunk({
+        chunkOutputs,
+        seamLeftPage: seam.leftPage,
+        seamRightPage: seam.rightPage,
+        seamOutput
+      });
+    } catch (err) {
+      const isCancelled = abortController.signal.aborted
+        || (err instanceof Error && err.name === 'AbortError')
+        || (err instanceof ExtractionRunError && err.code === 'ABORTED');
+      if (
+        isCancelled
+        || (err instanceof ExtractionRunError && err.code === 'auth_failed')
+        || (err instanceof ModelError && err.code === 'auth_failed')
+      ) {
+        const code = isCancelled
+          ? 'ABORTED'
+          : (err instanceof ExtractionRunError || err instanceof ModelError ? err.code : 'ABORTED');
+        const msg = isCancelled
+          ? '文档提取被取消'
+          : (err instanceof ExtractionRunError || err instanceof ModelError ? err.safeMessage : '文档提取被取消');
+        throw new ExtractionRunError(code, msg, callsMade, err);
+      }
+      // 非取消/非鉴权类定点融合瞬态异常时降级保留既有页组提取与 Layer 2 汇总拼接能力
+    }
+  }
+
+  if (abortController.signal.aborted) {
+    throw new ExtractionRunError('ABORTED', '文档提取被取消', callsMade);
+  }
+
   const overlapPages = new Set(params.prepared.pages.filter((p) => p.isOverlapSlice).map((p) => p.pageNumber));
 
   return finalizeChunkOutputs({
@@ -1108,7 +2079,7 @@ export function finalizeChunkOutputs(params: {
     overlapPages
   );
 
-  const mergedFindings = reconcileCrossPageClinicalStubs(
+  const mergedFindings = reconcileCrossPageClinicalFindings(
     filterEmptyOrUnperformedFindings(
       deduplicateFindings(
         medicalChunks.flatMap((c) => {
