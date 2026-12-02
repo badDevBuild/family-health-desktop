@@ -17,6 +17,7 @@ export const bodySystemIdSchema = z.enum([
 
 export type BodySystemId = z.infer<typeof bodySystemIdSchema>;
 
+export * from './ai-providers-catalog.js';
 export * from './v4-ipc.js';
 export * from './unit-conversions.js';
 
@@ -60,6 +61,11 @@ export function sanitizeEndpointUrlForDisplay(rawUrl: string): string {
       }
     }
     const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    if (parsed.protocol === 'cli:') {
+      const cliHost = parsed.host || parsed.pathname.replace(/^\/+/, '').replace(/\/+$/, '');
+      const cliPath = parsed.host ? cleanPath : '';
+      return `cli://${cliHost}${cliPath}${parsed.search || ''}`;
+    }
     return `${parsed.origin}${cleanPath}${parsed.search || ''}`;
   } catch {
     return trimmed;

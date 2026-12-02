@@ -1,11 +1,20 @@
 import { z } from 'zod';
+import type { AiHttpProtocol, V4CliProviderId } from './ai-providers-catalog.js';
 export { V4_EVENT_CHANNELS, V4_IPC_CHANNELS } from './v4-channels.js';
+
+export const V4_HTTP_API_PROTOCOLS: readonly AiHttpProtocol[] = [
+  'openai_compatible',
+  'openai_responses',
+  'gemini',
+  'anthropic'
+] as const;
 
 export const v4ApiProtocolSchema = z.enum([
   'openai_compatible',
   'openai_responses',
   'gemini',
-  'anthropic'
+  'anthropic',
+  'cli_agent'
 ]);
 export type V4ApiProtocol = z.infer<typeof v4ApiProtocolSchema>;
 
@@ -208,18 +217,29 @@ export const v4QueueProcessAllInputSchema = z.object({
 });
 export type V4QueueProcessAllInput = z.infer<typeof v4QueueProcessAllInputSchema>;
 
-export const v4AiSaveAndTestInputSchema = z.object({
-  protocol: v4ApiProtocolSchema,
-  baseUrl: z.string().trim().min(1).max(400),
-  model: z.string().trim().min(1).max(160),
-  assessModel: z.string().trim().max(160).nullable().optional(),
-  reviewModel: z.string().trim().max(160).nullable().optional(),
-  concurrency: z.number().int().min(1).max(8).default(2),
-  recipientLabel: z.string().trim().max(120).optional(),
-  apiKey: z.string().max(512).optional(),
-  clearStoredKey: z.boolean().optional(),
-  runConnectionTest: z.boolean().optional()
-});
+export const v4AiSaveAndTestInputSchema = z
+  .object({
+    protocol: v4ApiProtocolSchema,
+    baseUrl: z.string().trim().min(1).max(400),
+    model: z.string().trim().max(160),
+    assessModel: z.string().trim().max(160).nullable().optional(),
+    reviewModel: z.string().trim().max(160).nullable().optional(),
+    concurrency: z.number().int().min(1).max(8).default(2),
+    recipientLabel: z.string().trim().max(120).optional(),
+    apiKey: z.string().max(512).optional(),
+    clearStoredKey: z.boolean().optional(),
+    cliExecutablePath: z.string().trim().max(400).nullable().optional(),
+    runConnectionTest: z.boolean().optional()
+  })
+  .superRefine((val, ctx) => {
+    if (val.protocol !== 'cli_agent' && val.model.length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: '请填写模型名称',
+        path: ['model']
+      });
+    }
+  });
 export type V4AiSaveAndTestInput = z.infer<typeof v4AiSaveAndTestInputSchema>;
 
 export interface V4MemberSummary {
@@ -486,6 +506,15 @@ export interface V4PagePreviewPayload {
   nativeText: string | null;
 }
 
+export interface V4DetectedCliView {
+  id: V4CliProviderId;
+  label: string;
+  installed: boolean;
+  executablePath: string | null;
+  version: string | null;
+  diagnostic?: string | null;
+}
+
 export interface V4AiSettingsView {
   configured: boolean;
   protocol: V4ApiProtocol;
@@ -500,6 +529,8 @@ export interface V4AiSettingsView {
   lastTestOk: boolean | null;
   lastTestMessage: string | null;
   lastTestLatencyMs: number | null;
+  cliExecutablePath?: string | null;
+  detectedClis?: V4DetectedCliView[];
 }
 
 export interface V4ImportFilesResult {
