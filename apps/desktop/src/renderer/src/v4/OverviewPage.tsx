@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import type {
   V4ActionItemView,
+  V4AttentionItemView,
   V4LabResultView,
   V4LabTrendPointView,
   V4LabTrendSeriesView,
@@ -73,6 +74,13 @@ function shortenFactChip(raw: string): string {
   return clean.length <= 24 ? clean : `${clean.slice(0, 23)}…`;
 }
 
+const ATTENTION_KIND_LABELS: Record<V4AttentionItemView['itemType'], string> = {
+  lab_result: '检验指标',
+  clinical_finding: '临床检查',
+  needs_member: '确认归属',
+  document_meta: '报告信息'
+};
+
 export function OverviewPage({
   overview,
   onRefresh,
@@ -84,6 +92,7 @@ export function OverviewPage({
   const [viewTab, setViewTab] = useState<OverviewSubTab>('overview');
   const [selectedSystem, setSelectedSystem] = useState<{ memberId: string; systemId: string } | null>(null);
   const [pendingDetailFocus, setPendingDetailFocus] = useState(false);
+  const [attentionListMemberId, setAttentionListMemberId] = useState<string | null>(null);
   const [showSummaryDetail, setShowSummaryDetail] = useState(false);
   const [expandedActionIds, setExpandedActionIds] = useState<Record<string, boolean>>({});
   const [factTab, setFactTab] = useState<'findings' | 'labs' | 'notes'>('findings');
@@ -94,7 +103,35 @@ export function OverviewPage({
   const [savingNote, setSavingNote] = useState(false);
 
   const selectedSystemId = selectedSystem?.memberId === overview.member.id ? selectedSystem.systemId : null;
+  const showAttentionList = attentionListMemberId === overview.member.id && overview.openAttentions.length > 0;
   const showAllTrends = trendsExpandedMemberId === overview.member.id;
+
+  const openAttentionItem = (att: V4AttentionItemView) => {
+    if (att.itemType === 'needs_member') {
+      onOpenDocuments();
+      return;
+    }
+    if (att.itemType === 'lab_result' && att.targetId) {
+      const lab = overview.labResults.find((l) => l.id === att.targetId);
+      if (lab) {
+        onOpenEditDrawer({ kind: 'lab_result', item: lab });
+        return;
+      }
+    }
+    if (att.itemType === 'clinical_finding' && att.targetId) {
+      const finding = overview.clinicalFindings.find((f) => f.id === att.targetId);
+      if (finding) {
+        onOpenEditDrawer({ kind: 'clinical_finding', item: finding });
+        return;
+      }
+    }
+    onOpenEditDrawer({
+      kind: 'document_only',
+      documentId: att.documentId,
+      title: att.title,
+      pageNumber: att.pageNumber
+    });
+  };
 
   const toggleAction = async (act: V4ActionItemView) => {
     const nextStatus = act.status === 'completed' ? 'open' : 'completed';
@@ -253,15 +290,71 @@ export function OverviewPage({
           <button
             type="button"
             className="text-button"
+            aria-expanded={showAttentionList}
             onClick={() => {
-              setViewTab('overview');
-              setFactTab('labs');
+              setAttentionListMemberId((prev) => (prev === overview.member.id ? null : overview.member.id));
             }}
           >
-            <AlertCircle size={16} /> {overview.openAttentions.length} 项建议对照原图核对
+            <AlertCircle size={16} />
+            <span>
+              {showAttentionList ? '收起待核对清单' : `${overview.openAttentions.length} 项建议对照原图核对`}
+            </span>
+            {showAttentionList ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
           </button>
         )}
       </div>
+
+      {showAttentionList && (
+        <section className="v4-attention-panel" aria-label="待对照原图核对清单">
+          <div className="v4-attention-panel__head">
+            <div>
+              <strong>待对照原图核对（{overview.openAttentions.length} 项）</strong>
+              <p>点击右侧按钮可左图右表核对原件，确认无误或微调后点“保存并标记已核对”即完成该项。</p>
+            </div>
+            <button
+              type="button"
+              className="secondary-button"
+              style={{ minHeight: 40, fontSize: 14 }}
+              onClick={() => setAttentionListMemberId(null)}
+            >
+              收起
+            </button>
+          </div>
+          <div className="v4-attention-list">
+            {overview.openAttentions.map((att) => {
+              const sourceDoc = overview.documents?.find((d) => d.id === att.documentId);
+              const sourceLabel = sourceDoc?.title ?? sourceDoc?.displayName ?? '原件报告';
+              return (
+                <div key={att.id} className="v4-attention-row">
+                  <div className="v4-attention-row__info">
+                    <div className="button-row" style={{ alignItems: 'center' }}>
+                      <span className="v4-pill v4-pill--attention">
+                        {ATTENTION_KIND_LABELS[att.itemType]}
+                      </span>
+                      <strong style={{ fontSize: 16, color: 'var(--warm-900)' }}>{att.title}</strong>
+                      <span style={{ fontSize: 13, color: 'var(--warm-600)' }}>
+                        {sourceLabel} · 第 {att.pageNumber} 页{att.regionHint ? `（${att.regionHint}）` : ''}
+                      </span>
+                    </div>
+                    <p style={{ margin: 0, fontSize: 14.5, color: 'var(--warm-700)', lineHeight: 1.55 }}>
+                      {att.reason}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="primary-button"
+                    style={{ minHeight: 44, fontSize: 14.5, flexShrink: 0 }}
+                    onClick={() => openAttentionItem(att)}
+                  >
+                    <Edit3 size={16} />
+                    {att.itemType === 'needs_member' ? '前往确认归属' : '对照原图核对'}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {snap?.isOutdated && (
         <div className="v4-outdated-banner">

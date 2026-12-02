@@ -177,6 +177,30 @@ describe('V4AppService 主进程薄服务：加密存 Key、知情同意门禁�
       }
       expect(svc.getMemberOverview(m2Res.data.id).ok && (svc.getMemberOverview(m2Res.data.id) as { ok: true; data: { labResults: unknown[] } }).data.labResults).toHaveLength(1);
 
+      // 行内作废单条临床发现（如未检占位项），同步清除待核并递增成员数据版本
+      const ov2Before = svc.getMemberOverview(m2Res.data.id);
+      expect(ov2Before.ok).toBe(true);
+      if (ov2Before.ok) {
+        const prevOpenCount = ov2Before.data.openAttentions.length;
+        const findingId = ov2Before.data.clinicalFindings[0]!.id;
+        svc.store.facts.insertAttentionItem({
+          memberId: m2Res.data.id,
+          documentId: docId,
+          itemType: 'clinical_finding',
+          targetId: findingId,
+          pageNumber: 1,
+          regionHint: null,
+          title: '甲状腺彩超',
+          reason: '未检空项测试'
+        });
+        const delRes = svc.updateFact({ kind: 'clinical_finding', id: findingId, delete: true });
+        expect(delRes).toEqual({ ok: true, data: { updated: true } });
+        const ov2After = svc.getMemberOverview(m2Res.data.id);
+        expect(ov2After.ok && ov2After.data.clinicalFindings).toHaveLength(0);
+        expect(ov2After.ok && ov2After.data.openAttentions).toHaveLength(prevOpenCount);
+        expect(ov2After.ok && ov2After.data.member.dataVersion).toBe(ov2Before.data.member.dataVersion + 1);
+      }
+
       // 删除文档联动清空事实
       expect(svc.deleteDocument(docId)).toEqual({ ok: true, data: { deleted: true } });
       const docsAfterDelete = svc.listDocuments(null);

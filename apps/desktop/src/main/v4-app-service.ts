@@ -771,6 +771,18 @@ export class V4AppService {
     if (!parsed.success) return fail('INVALID_INPUT', '请检查录入内容格式');
     const input = parsed.data;
     try {
+      if (input.delete === true) {
+        const removed = input.kind === 'lab_result'
+          ? this.store.facts.deleteLabResult(input.id)
+          : this.store.facts.deleteClinicalFinding(input.id);
+        if (!removed) return fail('FACT_NOT_FOUND', '未找到对应记录');
+        const doc = this.store.documents.getDocument(removed.documentId);
+        if (doc) {
+          this.onEvent?.('documentUpdated', { documentId: doc.id, memberId: doc.memberId, status: doc.status });
+        }
+        return { ok: true, data: { updated: true } };
+      }
+
       if (input.kind === 'lab_result') {
         const updated = this.store.facts.updateLabResult(input.id, {
           ...(input.rawName !== undefined ? { rawName: input.rawName } : {}),

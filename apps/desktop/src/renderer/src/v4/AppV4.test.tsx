@@ -190,8 +190,8 @@ function installMockV4Bridge() {
         recommendations: '6-12个月复查',
         keyMetrics: { 分类: 'TI-RADS 3类' },
         severityHint: 'attention',
-        needsAttention: false,
-        attentionReason: null,
+        needsAttention: true,
+        attentionReason: '页面底部截断，结节描述需对照原图确认',
         userEdited: false
       }
     ],
@@ -212,7 +212,34 @@ function installMockV4Bridge() {
         userScheduleText: null
       }
     ],
-    openAttentions: []
+    openAttentions: [
+      {
+        id: 'att-lab-1',
+        memberId: 'm1',
+        documentId: 'doc-1',
+        itemType: 'lab_result',
+        targetId: 'lab-1',
+        pageNumber: 1,
+        regionHint: '第1页血脂栏',
+        title: '低密度脂蛋白胆固醇',
+        reason: '末位反光建议核对',
+        suggestedMemberId: null,
+        status: 'open'
+      },
+      {
+        id: 'att-find-1',
+        memberId: 'm1',
+        documentId: 'doc-1',
+        itemType: 'clinical_finding',
+        targetId: 'find-1',
+        pageNumber: 1,
+        regionHint: null,
+        title: '甲状腺彩超',
+        reason: '页面底部截断，结节描述需对照原图确认',
+        suggestedMemberId: null,
+        status: 'open'
+      }
+    ]
   };
 
   const updateFact = vi.fn<HealthDesktopV4Bridge['updateFact']>(async (input) => {
@@ -388,5 +415,47 @@ describe('AppV4 温暖卡片壳层、临床叙事、原图对照微调与知情�
     fireEvent.click(screen.getByRole('button', { name: /日常生活指南/ }));
     expect(await screen.findByText('温软清淡护胃饮食')).toBeTruthy();
     expect(screen.getByText('饭后温和快走')).toBeTruthy();
+  });
+
+  it('点击待核对入口可展开行内待核清单，并一键打开检验或临床原图对照抽屉', async () => {
+    installMockV4Bridge();
+    render(<AppV4 />);
+
+    const toggleBtn = await screen.findByRole('button', { name: /2 项建议对照原图核对/ });
+    fireEvent.click(toggleBtn);
+
+    expect(await screen.findByRole('region', { name: '待对照原图核对清单' })).toBeTruthy();
+    expect(screen.getByText('末位反光建议核对')).toBeTruthy();
+    expect(screen.getByText('页面底部截断，结节描述需对照原图确认')).toBeTruthy();
+
+    const inspectButtons = screen.getAllByRole('button', { name: '对照原图核对' });
+    expect(inspectButtons.length).toBe(2);
+    fireEvent.click(inspectButtons[1]!);
+
+    expect(await screen.findByRole('dialog', { name: '原图对照与微调' })).toBeTruthy();
+    expect(screen.getByText(/系统提示：页面底部截断，结节描述需对照原图确认/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: /保存并标记已核对/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /删除此条目/ })).toBeTruthy();
+  });
+
+  it('在原图对照抽屉中支持两步确认删除未检或跨页重复条目', async () => {
+    const { updateFact } = installMockV4Bridge();
+    render(<AppV4 />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /2 项建议对照原图核对/ }));
+    const inspectButtons = await screen.findAllByRole('button', { name: '对照原图核对' });
+    fireEvent.click(inspectButtons[1]!);
+
+    fireEvent.click(await screen.findByRole('button', { name: /删除此条目/ }));
+    expect(await screen.findByText(/确认删除这条记录吗/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '确认删除' }));
+
+    await waitFor(() =>
+      expect(updateFact).toHaveBeenCalledWith({
+        kind: 'clinical_finding',
+        id: 'find-1',
+        delete: true
+      })
+    );
   });
 });

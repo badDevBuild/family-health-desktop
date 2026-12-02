@@ -116,6 +116,7 @@ export const v4FactsUpdateInputSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('lab_result'),
     id: z.string().min(1).max(120),
+    delete: z.boolean().optional(),
     rawName: z.string().trim().min(1).max(120).optional(),
     valueText: z.string().trim().min(1).max(120).optional(),
     numericValue: z.number().finite().nullable().optional(),
@@ -129,6 +130,7 @@ export const v4FactsUpdateInputSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('clinical_finding'),
     id: z.string().min(1).max(120),
+    delete: z.boolean().optional(),
     title: z.string().trim().min(1).max(160).optional(),
     examDate: z.string().trim().max(20).nullable().optional(),
     findings: z.string().trim().min(1).max(4_000).optional(),

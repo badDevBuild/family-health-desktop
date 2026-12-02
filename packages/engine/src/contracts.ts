@@ -331,26 +331,55 @@ const DEFAULT_DOCUMENT_META: DocumentMeta = {
   patientAge: null
 };
 
-/** 逐条容错解析：单条畸形时尽量降级为带 needsAttention 占位，不拖死整批其余条目 */
+const UNPERFORMED_PLACEHOLDER_RE = /^(?:未检|未检查|未查|弃检|不检|未做|暂未检查|无结果|无数据|暂无|暂无数据|待查|略|-|—|--|\/|null|none|n\/a)$/i;
+const UNPERFORMED_LAB_VALUE_RE = /^(?:未检|未检查|未查|弃检|不检|未做|暂未检查)$/i;
+
+/** 判断提取字段是否仅为空白或“未检/弃检/无数据”等无实质医疗内容的占位词 */
+export function isUnperformedPlaceholderText(text: string | null | undefined): boolean {
+  if (typeof text !== 'string') return true;
+  const trimmed = text.trim();
+  return trimmed.length === 0 || UNPERFORMED_PLACEHOLDER_RE.test(trimmed);
+}
+
+/** 判断临床条目是否包含实质内容（所见、印象、建议或关键指标任一非空且非占位，且所见不能仅重复标题） */
+export function hasSubstantiveClinicalContent(item: {
+  title: string;
+  findings: string;
+  impression: string | null;
+  recommendations: string | null;
+  keyMetrics: Record<string, string>;
+}): boolean {
+  if (!isUnperformedPlaceholderText(item.impression)) return true;
+  if (!isUnperformedPlaceholderText(item.recommendations)) return true;
+  if (Object.values(item.keyMetrics).some((v) => !isUnperformedPlaceholderText(v))) return true;
+  const cleanFindings = item.findings.trim();
+  const cleanTitle = item.title.trim();
+  return !isUnperformedPlaceholderText(cleanFindings) && cleanFindings !== cleanTitle;
+}
+
+/** 逐条容错解析：单条畸形时尽量降级为带 needsAttention 占位，不拖死整批其余条目；明确未检项直接跳过 */
 function parseLabResultsTolerant(raw: unknown): ExtractedLabResult[] {
   if (!Array.isArray(raw)) return [];
   const out: ExtractedLabResult[] = [];
   for (const item of raw) {
     const parsed = ExtractedLabResultSchema.safeParse(item);
     if (parsed.success) {
+      if (UNPERFORMED_LAB_VALUE_RE.test(parsed.data.valueText.trim())) continue;
       out.push(parsed.data);
       continue;
     }
     if (item && typeof item === 'object' && !Array.isArray(item)) {
       const obj = item as Record<string, unknown>;
       const rawName = typeof obj.rawName === 'string' ? obj.rawName.trim() : '';
+      const rawVal = typeof obj.valueText === 'string' ? obj.valueText.trim() : '';
+      if (rawVal && UNPERFORMED_LAB_VALUE_RE.test(rawVal)) continue;
       if (rawName) {
         const pageNum = typeof obj.pageNumber === 'number' && Number.isFinite(obj.pageNumber) && obj.pageNumber >= 1
           ? Math.trunc(obj.pageNumber)
           : 1;
         out.push({
           rawName,
-          valueText: typeof obj.valueText === 'string' && obj.valueText.trim() ? obj.valueText.trim() : '待核对',
+          valueText: rawVal || '待核对',
           numericValue: null,
           comparator: null,
           unit: null,
@@ -378,6 +407,7 @@ function parseClinicalFindingsTolerant(raw: unknown): ExtractedClinicalFinding[]
   for (const item of raw) {
     const parsed = ExtractedClinicalFindingSchema.safeParse(item);
     if (parsed.success) {
+      if (!hasSubstantiveClinicalContent(parsed.data)) continue;
       out.push(parsed.data);
       continue;
     }
@@ -394,26 +424,35 @@ function parseClinicalFindingsTolerant(raw: unknown): ExtractedClinicalFinding[]
       const kindParsed = z.enum(CLINICAL_FINDING_KINDS).safeParse(typeof obj.kind === 'string' ? obj.kind.trim().toLowerCase() : obj.kind);
       const sevParsed = z.enum(SEVERITY_HINTS).safeParse(typeof obj.severityHint === 'string' ? obj.severityHint.trim().toLowerCase() : obj.severityHint);
       const keyMetricsParsed = safeKeyMetricsSchema.safeParse(obj.keyMetrics);
-      const resolvedFindings = findings || impression || recommendations || title;
+      const keyMetrics = keyMetricsParsed.success ? keyMetricsParsed.data : {};
+      const resolvedFindings = findings || impression || recommendations || '';
 
-      if (title || resolvedFindings) {
-        out.push({
-          kind: kindParsed.success ? kindParsed.data : 'other',
-          title: title || '临床记录（待核对）',
-          department,
-          bodyPart,
-          examDate,
-          startPage: startPage.success ? startPage.data : 1,
-          endPage: null,
-          findings: resolvedFindings,
-          impression,
-          recommendations,
-          keyMetrics: keyMetricsParsed.success ? keyMetricsParsed.data : {},
-          severityHint: sevParsed.success ? sevParsed.data : 'unknown',
-          needsAttention: true,
-          attentionReason: '该临床条目结构不完整，请对照原图核对'
-        });
+      if (!hasSubstantiveClinicalContent({
+        title: title || '临床记录',
+        findings: resolvedFindings,
+        impression,
+        recommendations,
+        keyMetrics
+      })) {
+        continue;
       }
+
+      out.push({
+        kind: kindParsed.success ? kindParsed.data : 'other',
+        title: title || '临床记录（待核对）',
+        department,
+        bodyPart,
+        examDate,
+        startPage: startPage.success ? startPage.data : 1,
+        endPage: null,
+        findings: resolvedFindings,
+        impression,
+        recommendations,
+        keyMetrics,
+        severityHint: sevParsed.success ? sevParsed.data : 'unknown',
+        needsAttention: true,
+        attentionReason: '该临床条目结构不完整，请对照原图核对'
+      });
     }
   }
   return out;

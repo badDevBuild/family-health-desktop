@@ -134,4 +134,29 @@ describe('V4 Contracts 容错解析与结构化提取', () => {
     expect(parsed.clinicalFindings[1]!.findings).toBe('所见结肠粘膜未见明显异常');
     expect(parsed.clinicalFindings[1]!.impression).toBe('所见结肠粘膜未见明显异常');
   });
+
+  it('过滤未检/弃检/纯空临床表头占位与明确未检化验行，保留正常待核残缺数值', () => {
+    const raw = JSON.stringify({
+      isMedicalDocument: true,
+      documentMeta: { docType: 'checkup', title: '年度体检' },
+      labResults: [
+        { rawName: '丙氨酸氨基转移酶', valueText: '22', unit: 'U/L', pageNumber: 2 },
+        { rawName: '尿酮体', valueText: '未检', pageNumber: 3 },
+        { rawName: '肌酸激酶', valueText: '弃检', pageNumber: 3 },
+        { rawName: '反光项', valueText: null, pageNumber: 3 }
+      ],
+      clinicalFindings: [
+        { kind: 'ecg_or_function', title: '肺功能检查', startPage: 4, findings: '', impression: null },
+        { kind: 'imaging', title: 'DR检查', startPage: 5, findings: '弃检', impression: null },
+        { kind: 'imaging', title: '骨密度', startPage: 5, findings: '骨密度', impression: null },
+        { kind: 'imaging', title: '肝胆脾胰彩超', startPage: 6, findings: '肝脏形态大小正常，实质回声均匀', impression: '未见异常' }
+      ]
+    });
+
+    const parsed = parseStructuredJson(raw, ChunkExtractionOutputSchema);
+    expect(parsed.labResults.map((l) => l.rawName)).toEqual(['丙氨酸氨基转移酶', '反光项']);
+    expect(parsed.labResults[1]!.needsAttention).toBe(true);
+    expect(parsed.clinicalFindings).toHaveLength(1);
+    expect(parsed.clinicalFindings[0]!.title).toBe('肝胆脾胰彩超');
+  });
 });

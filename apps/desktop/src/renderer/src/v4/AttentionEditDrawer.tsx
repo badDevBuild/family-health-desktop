@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, ChevronLeft, ChevronRight, X, ZoomIn, ZoomOut } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, Trash2, X, ZoomIn, ZoomOut } from 'lucide-react';
 import type {
   V4AbnormalFlag,
   V4ClinicalFindingView,
@@ -40,6 +40,7 @@ function AttentionEditDrawerInner({
 }) {
   const bridge = getDesktopV4Bridge();
   const drawerRef = useRef<HTMLDivElement | null>(null);
+  const deleteConfirmRef = useRef<HTMLDivElement | null>(null);
   const [preview, setPreview] = useState<V4PagePreviewPayload | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [pageNumber, setPageNumber] = useState(
@@ -51,6 +52,8 @@ function AttentionEditDrawerInner({
   );
   const [zoom, setZoom] = useState(1);
   const [saving, setSaving] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
   // 检验指标行内编辑态
@@ -111,6 +114,12 @@ function AttentionEditDrawerInner({
     };
   }, [bridge, docId, pageNumber]);
 
+  useEffect(() => {
+    if (confirmDelete) {
+      deleteConfirmRef.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+    }
+  }, [confirmDelete]);
+
   const handleSave = async () => {
     if (target.kind === 'document_only') {
       onClose();
@@ -156,6 +165,27 @@ function AttentionEditDrawerInner({
       onClose();
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (target.kind === 'document_only') return;
+    setDeleting(true);
+    setSaveError(null);
+    try {
+      const res = await bridge.updateFact({
+        kind: target.kind,
+        id: target.item.id,
+        delete: true
+      });
+      if (!res.ok) {
+        setSaveError(res.error.message);
+        return;
+      }
+      onSaved();
+      onClose();
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -278,6 +308,11 @@ function AttentionEditDrawerInner({
 
             {target.kind === 'clinical_finding' && (
               <>
+                {target.item.attentionReason && (
+                  <div className="v4-pill v4-pill--attention">
+                    系统提示：{target.item.attentionReason}
+                  </div>
+                )}
                 <div className="v4-field">
                   <label htmlFor="v4-edit-find-title">检查或病历标题</label>
                   <input id="v4-edit-find-title" value={findingTitle} onChange={(e) => setFindingTitle(e.target.value)} />
@@ -321,9 +356,51 @@ function AttentionEditDrawerInner({
             )}
 
             {target.kind !== 'document_only' && (
-              <button type="button" className="primary-button" disabled={saving} onClick={() => void handleSave()}>
-                <Check size={18} /> {saving ? '正在保存…' : '保存并标记已核对'}
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="primary-button"
+                  disabled={saving || deleting}
+                  onClick={() => void handleSave()}
+                >
+                  <Check size={18} /> {saving ? '正在保存…' : '保存并标记已核对'}
+                </button>
+
+                {!confirmDelete ? (
+                  <button
+                    type="button"
+                    className="secondary-button danger-text"
+                    disabled={saving || deleting}
+                    onClick={() => setConfirmDelete(true)}
+                  >
+                    <Trash2 size={16} /> 删除此条目（未检 / 跨页重复）
+                  </button>
+                ) : (
+                  <div ref={deleteConfirmRef} className="v4-delete-confirm">
+                    <p>确认删除这条记录吗？删除后会移出健康档案并清除对应待核提醒（原件报告与原图仍完整保留）。</p>
+                    <div className="button-row">
+                      <button
+                        type="button"
+                        className="secondary-button danger-text"
+                        style={{ minHeight: 44 }}
+                        disabled={deleting}
+                        onClick={() => void handleDelete()}
+                      >
+                        <Trash2 size={16} /> {deleting ? '正在删除…' : '确认删除'}
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        style={{ minHeight: 44 }}
+                        disabled={deleting}
+                        onClick={() => setConfirmDelete(false)}
+                      >
+                        取消
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
             )}
           </aside>
         </div>

@@ -5,7 +5,8 @@ import { createCanvas } from '@napi-rs/canvas';
 import { describe, expect, it } from 'vitest';
 import { type ChunkExtractionOutput } from '../contracts.js';
 import { ModelError, type ModelClient, type StructuredRequest } from '../ai/model-client.js';
-import { extractDocument, resolveDocumentIdentity } from './extract-document.js';
+import { extractDocument, finalizeChunkOutputs, resolveDocumentIdentity } from './extract-document.js';
+import { buildExtractionUserPrompt } from './prompts.js';
 import type { PreparedDocument } from '../ingestion/prepare-document.js';
 
 function makeChunk(overrides: Partial<ChunkExtractionOutput>): ChunkExtractionOutput {
@@ -420,5 +421,92 @@ describe('extractDocument 多页身份冲突、页码对齐、去重与子区间
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it('过滤空白仅重复标题条目、自动合并跨页表头残片并生成跨批衔接末尾提示', () => {
+    const merged = finalizeChunkOutputs({
+      documentId: 'doc-cross-page',
+      pageCount: 6,
+      expectedMember: { id: 'm1', displayName: '张三' },
+      allMembers: [{ id: 'm1', displayName: '张三' }],
+      chunkOutputs: [
+        makeChunk({
+          clinicalFindings: [
+            {
+              kind: 'imaging',
+              title: '腹部超声',
+              department: '超声医学科',
+              bodyPart: null,
+              examDate: '2026-04-01',
+              startPage: 5,
+              endPage: 5,
+              findings: '肝胆脾胰',
+              impression: null,
+              recommendations: null,
+              keyMetrics: {},
+              severityHint: 'unknown',
+              needsAttention: true,
+              attentionReason: '页面底部截断'
+            },
+            {
+              kind: 'other',
+              title: '骨密度检测',
+              department: null,
+              bodyPart: null,
+              examDate: '2026-04-01',
+              startPage: 5,
+              endPage: 5,
+              findings: '骨密度检测',
+              impression: null,
+              recommendations: null,
+              keyMetrics: {},
+              severityHint: 'unknown',
+              needsAttention: true,
+              attentionReason: '该临床条目结构不完整，请对照原图核对'
+            }
+          ]
+        }),
+        makeChunk({
+          clinicalFindings: [
+            {
+              kind: 'imaging',
+              title: '腹部超声检查（肝胆脾胰）',
+              department: '超声医学科',
+              bodyPart: '肝胆脾胰',
+              examDate: '2026-04-01',
+              startPage: 6,
+              endPage: 6,
+              findings: '肝脏形态大小正常，肝实质回声均匀，胆囊大小形态正常。',
+              impression: '腹部超声未见明显异常',
+              recommendations: null,
+              keyMetrics: {},
+              severityHint: 'normal',
+              needsAttention: false,
+              attentionReason: null
+            }
+          ]
+        })
+      ]
+    });
+
+    expect(merged.clinicalFindings).toHaveLength(1);
+    expect(merged.clinicalFindings[0]!.title).toBe('腹部超声检查（肝胆脾胰）');
+    expect(merged.clinicalFindings[0]!.startPage).toBe(5);
+    expect(merged.clinicalFindings[0]!.endPage).toBe(6);
+    expect(merged.needsAttentionCount).toBe(0);
+
+    const promptWithTail = buildExtractionUserPrompt({
+      documentRef: 'DOC-X',
+      totalPages: 6,
+      batch: {
+        batchIndex: 1,
+        startPage: 6,
+        endPage: 6,
+        pages: [{ pageNumber: 6, sourcePageNumber: 6, imagePath: '/tmp/p6.jpg', mediaType: 'image/jpeg', width: 100, height: 100, byteSize: 100, isOverlapSlice: false }]
+      },
+      previousPageTailHint: '腹部超声 | 检查医生：李明'
+    });
+    expect(promptWithTail).toContain('跨页衔接参考：第 5 页末尾文字');
+    expect(promptWithTail).toContain('腹部超声 | 检查医生：李明');
   });
 });

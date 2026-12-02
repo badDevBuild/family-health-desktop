@@ -1,6 +1,6 @@
 import type { PageBatch } from '../ingestion/prepare-document.js';
 
-export const EXTRACTION_PROMPT_VERSION = 'v4-bimodal-extract-3';
+export const EXTRACTION_PROMPT_VERSION = 'v4-bimodal-extract-4';
 
 export const EXTRACTION_SYSTEM_PROMPT = `你是家庭健康资料结构化提取助手。请严格依据提供的原件页面图像（以及可选辅助文本）提取信息，只输出一个合法 JSON 对象，不要包含 Markdown 代码围栏或额外说明。
 
@@ -25,6 +25,7 @@ export const EXTRACTION_SYSTEM_PROMPT = `你是家庭健康资料结构化提取
    - 日期尽量归一为 YYYY-MM-DD（仅年月写 YYYY-MM），未印写 null。
    - patientName / organization / department 未印在画面上时必须填 null，不得自行猜测。
 7. 长图重叠切片去重：若同一页因长图重叠切片在连续两张图中重复出现同一行完整项目，只保留最完整清晰的那一条。
+8. 未检/弃检与跨页续表：若报告某项目明确标注“未检/弃检/不检/未做”或结果区完全空白且没有任何实测值与所见，直接跳过不要输出空条目；若本页最底部仅露出下一个检查模块的标题或空白表头、实质结果在下一页展开，不要为该半截无结果表头单独建立待核条目，若当前批次同时包含上下两页请合并为一条完整记录并正确标注 startPage 与 endPage。
 
 输出 JSON 结构如下：
 {
@@ -86,8 +87,9 @@ export function buildExtractionUserPrompt(params: {
   documentRef: string;
   batch: PageBatch;
   totalPages: number;
+  previousPageTailHint?: string | null;
 }): string {
-  const { documentRef, batch, totalPages } = params;
+  const { documentRef, batch, totalPages, previousPageTailHint } = params;
   if (batch.nativeTextOnly) {
     return `文档编号：${documentRef}（纯文本医疗资料片段 ${batch.startPage}/${totalPages}）。请提取其中所有医疗信息：\n\n--- 原文开始 ---\n${batch.nativeTextOnly.slice(0, 28_000)}\n--- 原文结束 ---`;
   }
@@ -95,6 +97,12 @@ export function buildExtractionUserPrompt(params: {
   const lines: string[] = [
     `文档编号：${documentRef}（全份共 ${totalPages} 页，当前发送第 ${batch.startPage}～${batch.endPage} 页，请把下方对应的绝对页码填入 pageNumber / startPage / endPage）。`
   ];
+
+  if (batch.startPage > 1 && previousPageTailHint?.trim()) {
+    lines.push(
+      `[跨页衔接参考：第 ${batch.startPage - 1} 页末尾文字如下，仅用于识别本批首页续表的所属科室或检查标题，切勿重复提取上一页已完成项目]：${previousPageTailHint.trim()}`
+    );
+  }
 
   const hasOverlap = batch.pages.some((p) => p.isOverlapSlice);
   if (hasOverlap) {

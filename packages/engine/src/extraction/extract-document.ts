@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { createCanvas, loadImage } from '@napi-rs/canvas';
 import {
   ChunkExtractionOutputSchema,
+  hasSubstantiveClinicalContent,
   type ChunkExtractionOutput,
   type DocumentMeta,
   type ExtractedClinicalFinding,
@@ -425,6 +426,97 @@ function deduplicateFindings(
   return kept;
 }
 
+function normalizeTitleStem(text: string): string {
+  return text
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[\s()（）【】[\]·•・\-—:：,，、]/g, '');
+}
+
+function hasSharedTitleStem(titleA: string, titleB: string): boolean {
+  const normA = normalizeTitleStem(titleA);
+  const normB = normalizeTitleStem(titleB);
+  if (normA.length < 2 || normB.length < 2) return false;
+  if (normB.includes(normA) || normA.includes(normB)) return true;
+
+  let prefixLen = 0;
+  const maxCheck = Math.min(normA.length, normB.length);
+  while (prefixLen < maxCheck && normA[prefixLen] === normB[prefixLen]) {
+    prefixLen += 1;
+  }
+  const sharedPrefix = normA.slice(0, prefixLen);
+  const hasCjk = /[\u4e00-\u9fff]/.test(sharedPrefix);
+  return hasCjk ? prefixLen >= 2 : prefixLen >= 4;
+}
+
+/** 过滤空内容、未检/弃检占位项或仅重复标题的无内容临床条目 */
+export function filterEmptyOrUnperformedFindings(
+  items: readonly ExtractedClinicalFinding[]
+): ExtractedClinicalFinding[] {
+  return items.filter((item) => hasSubstantiveClinicalContent(item));
+}
+
+/** 将跨页表头截断残留（上一页末尾仅有简短标题片段、下一页存在完整同名或同科室检查）并入完整条目 */
+export function reconcileCrossPageClinicalStubs(
+  items: readonly ExtractedClinicalFinding[]
+): ExtractedClinicalFinding[] {
+  const result = items.map((item) => ({ ...item }));
+  const mergedStubIndices = new Set<number>();
+
+  for (let i = 0; i < result.length; i += 1) {
+    const stub = result[i]!;
+    const isDanglingStub =
+      stub.needsAttention === true
+      && !stub.impression
+      && !stub.recommendations
+      && Object.keys(stub.keyMetrics).length === 0
+      && stub.findings.trim().length <= 24;
+    if (!isDanglingStub) continue;
+
+    const stubEndPage = stub.endPage ?? stub.startPage;
+    const matchIdx = result.findIndex((candidate, j) => {
+      if (j === i || mergedStubIndices.has(j)) return false;
+      if (candidate.startPage !== stubEndPage + 1) return false;
+      const candidateSubstantive =
+        !candidate.needsAttention
+        && (candidate.findings.trim().length >= 24 || Boolean(candidate.impression));
+      if (!candidateSubstantive) return false;
+
+      const deptA = stub.department ? normalizeTitleStem(stub.department) : '';
+      const deptB = candidate.department ? normalizeTitleStem(candidate.department) : '';
+      const sameDept = Boolean(deptA && deptB && deptA === deptB);
+      return sameDept || hasSharedTitleStem(stub.title, candidate.title);
+    });
+
+    if (matchIdx !== -1) {
+      const target = result[matchIdx]!;
+      result[matchIdx] = {
+        ...target,
+        startPage: Math.min(stub.startPage, target.startPage),
+        endPage: target.endPage ?? target.startPage
+      };
+      mergedStubIndices.add(i);
+    }
+  }
+
+  return result.filter((_, idx) => !mergedStubIndices.has(idx));
+}
+
+/** 提取上一页最后若干行文本，帮助跨批首页识别“续表”归属 */
+export function extractPreviousPageTailHint(prepared: PreparedDocument, startPage: number): string | null {
+  if (startPage <= 1) return null;
+  const prevPage = prepared.pages.find((p) => p.pageNumber === startPage - 1);
+  if (!prevPage?.nativeText) return null;
+  const tailLines = prevPage.nativeText
+    .split(/\r?\n/)
+    .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+    .filter(Boolean)
+    .slice(-4);
+  if (tailLines.length === 0) return null;
+  const joined = tailLines.join(' | ');
+  return joined.length <= 220 ? joined : `${joined.slice(0, 219)}…`;
+}
+
 /** 尝试用先前拆分缓存的子区间无缝覆盖当前页组（避免拆页后重启重复超时） */
 function findCoveringCachedChunks(
   startPage: number,
@@ -593,10 +685,12 @@ async function maybeVerifyPhotoBatch(params: {
         }));
         const cropImages = await buildHeaderFooterCrops(params.batch.pages, tempDir);
         const verifyImages = [...fullImages, ...cropImages];
+        const previousPageTailHint = extractPreviousPageTailHint(params.prepared, params.batch.startPage);
         const baseUserPrompt = buildExtractionUserPrompt({
           documentRef: params.documentRef,
           batch: params.batch,
-          totalPages: params.prepared.pageCount
+          totalPages: params.prepared.pageCount,
+          previousPageTailHint
         });
         const cropNote = cropImages.length > 0
           ? '随整页原图附带的局部横条为同一页的顶部页眉放大图与底部页脚放大图（仅用于看清页眉页脚小字日期与姓名年龄，不是新增页码，pageNumber/startPage 仍填原页码）。请以放大图中清晰可见的四位年份数字为准，逐位核对检查日期/报告日期及全部临床结论/病理印象。'
@@ -737,6 +831,8 @@ async function extractSingleBatchWithSplit(params: {
   let trackedCalls = 0;
   let trackedAttempts = 1;
 
+  const previousPageTailHint = extractPreviousPageTailHint(prepared, batch.startPage);
+
   try {
     const { value: response, attempts } = await schedule(
       () =>
@@ -746,7 +842,8 @@ async function extractSingleBatchWithSplit(params: {
           userPrompt: buildExtractionUserPrompt({
             documentRef,
             batch,
-            totalPages: prepared.pageCount
+            totalPages: prepared.pageCount,
+            previousPageTailHint
           }),
           images,
           schema: ChunkExtractionOutputSchema,
@@ -1011,15 +1108,19 @@ export function finalizeChunkOutputs(params: {
     overlapPages
   );
 
-  const mergedFindings = deduplicateFindings(
-    medicalChunks.flatMap((c) => {
-      const chunkDate = c.documentMeta.examDate ?? c.documentMeta.reportDate ?? globalFallbackDate;
-      return c.clinicalFindings.map((f) => ({
-        ...f,
-        examDate: f.examDate ?? chunkDate
-      }));
-    }),
-    overlapPages
+  const mergedFindings = reconcileCrossPageClinicalStubs(
+    filterEmptyOrUnperformedFindings(
+      deduplicateFindings(
+        medicalChunks.flatMap((c) => {
+          const chunkDate = c.documentMeta.examDate ?? c.documentMeta.reportDate ?? globalFallbackDate;
+          return c.clinicalFindings.map((f) => ({
+            ...f,
+            examDate: f.examDate ?? chunkDate
+          }));
+        }),
+        overlapPages
+      )
+    )
   );
 
   const allReportedNames = medicalChunks.map((c) => c.documentMeta.patientName);

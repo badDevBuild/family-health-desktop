@@ -373,7 +373,7 @@
 }
 
 .v4-field textarea {
-  min-height: 92px;
+  min-height: 76px;
   resize: vertical;
 }
 
@@ -1351,4 +1351,74 @@
     animation: none;
     stroke-dashoffset: 0;
   }
+}
+
+/* 待对照原图核对清单面板 */
+.v4-attention-panel {
+  padding: 16px 20px;
+  border: 1px solid #f0d7a7;
+  border-radius: 16px;
+  background: #fffcf5;
+  box-shadow: var(--shadow);
+  display: grid;
+  gap: 12px;
+}
+
+.v4-attention-panel__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.v4-attention-panel__head strong {
+  font-size: 16.5px;
+  color: var(--warm-900);
+}
+
+.v4-attention-panel__head p {
+  margin: 4px 0 0;
+  font-size: 14px;
+  color: var(--warm-600);
+}
+
+.v4-attention-list {
+  display: grid;
+  gap: 10px;
+}
+
+.v4-attention-row {
+  padding: 12px 14px;
+  border: 1px solid var(--warm-200);
+  border-radius: 12px;
+  background: #fff;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.v4-attention-row__info {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+.v4-delete-confirm {
+  padding: 12px 14px;
+  border: 1px solid #f0c2b4;
+  border-radius: 12px;
+  background: #fff7f5;
+  display: grid;
+  gap: 10px;
+}
+
+.v4-delete-confirm p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--warm-800);
 }

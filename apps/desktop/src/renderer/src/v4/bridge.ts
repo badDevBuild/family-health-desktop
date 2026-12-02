@@ -505,6 +505,14 @@ function createPreviewBridge(): HealthDesktopV4Bridge {
       };
     },
     async updateFact(input) {
+      if (input.delete) {
+        if (input.kind === 'lab_result') {
+          labs = labs.filter((l) => l.id !== input.id);
+        } else {
+          findings = findings.filter((f) => f.id !== input.id);
+        }
+        return { ok: true, data: { updated: true } };
+      }
       if (input.kind === 'lab_result') {
         labs = labs.map((l) => (l.id === input.id
           ? {

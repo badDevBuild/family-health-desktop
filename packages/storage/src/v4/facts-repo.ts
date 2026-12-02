@@ -461,6 +461,41 @@ export class FactsRepositoryV4 {
     return mapFindingRow(updated);
   }
 
+  private deleteFactByTable(
+    table: 'lab_results' | 'clinical_findings',
+    itemType: 'lab_result' | 'clinical_finding',
+    factId: string
+  ): { documentId: string; memberId: string } | null {
+    const existing = this.db
+      .prepare(`SELECT document_id, member_id FROM ${table} WHERE id = ?`)
+      .get(factId) as { document_id: string; member_id: string } | undefined;
+    if (!existing) return null;
+
+    const now = new Date().toISOString();
+    const tx = this.db.transaction(() => {
+      this.db.prepare(`DELETE FROM ${table} WHERE id = ?`).run(factId);
+      this.db
+        .prepare("UPDATE attention_items SET status = 'dismissed', resolved_at = ? WHERE target_id = ? AND item_type = ? AND status = 'open'")
+        .run(now, factId, itemType);
+      this.syncDocumentAttentionStatus(existing.document_id, now);
+      this.db
+        .prepare('UPDATE members SET data_version = data_version + 1, updated_at = ? WHERE id = ?')
+        .run(now, existing.member_id);
+    });
+    tx();
+    return { documentId: existing.document_id, memberId: existing.member_id };
+  }
+
+  /** 原图对照抽屉行内作废误提或未检化验项（同步清待核、同步文档状态并递增成员版本号） */
+  deleteLabResult(labId: string): { documentId: string; memberId: string } | null {
+    return this.deleteFactByTable('lab_results', 'lab_result', labId);
+  }
+
+  /** 原图对照抽屉行内作废未检或跨页残缺临床条目（同步清待核、同步文档状态并递增成员版本号） */
+  deleteClinicalFinding(findingId: string): { documentId: string; memberId: string } | null {
+    return this.deleteFactByTable('clinical_findings', 'clinical_finding', findingId);
+  }
+
   /** 直接插入规范化待核项（供仓储提交/迁移共用） */
   insertAttentionItem(input: {
     memberId: string | null;
