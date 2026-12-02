@@ -940,8 +940,9 @@
 
 .v4-body-atlas {
   position: relative;
+  isolation: isolate;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(176px, 212px) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) minmax(174px, 206px) minmax(0, 1fr);
   grid-template-areas:
     "left figure right"
     "systemic systemic systemic";
@@ -958,8 +959,18 @@
   inset: 0;
   width: 100%;
   height: 100%;
+  overflow: visible;
   pointer-events: none;
-  z-index: 1;
+  z-index: 3;
+}
+
+.v4-body-atlas__connector-group {
+  animation: v4-connector-in 160ms var(--ease-out) both;
+}
+
+@keyframes v4-connector-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 .v4-body-atlas__col {
@@ -977,24 +988,23 @@
 .v4-body-atlas__figure-stage {
   grid-area: figure;
   position: relative;
-  z-index: 2;
   display: grid;
   place-items: center;
-  padding: 8px 4px;
-  border-radius: 14px;
-  background: radial-gradient(circle at 50% 46%, #ffffff 0%, #f7f5f0 80%);
+  padding: 4px 0;
+  background: transparent;
 }
 
 .v4-body-atlas__figure {
   position: relative;
   width: 100%;
-  max-width: 204px;
+  max-width: 212px;
   aspect-ratio: 716 / 960;
 }
 
 .v4-body-atlas__img {
-  position: absolute;
-  inset: 0;
+  position: relative;
+  z-index: 1;
+  display: block;
   width: 100%;
   height: 100%;
   object-fit: contain;
@@ -1009,25 +1019,40 @@
   width: 100%;
   height: 100%;
   overflow: visible;
+  pointer-events: none;
+  z-index: 4;
 }
 
 .v4-body-dot {
+  pointer-events: auto;
   cursor: pointer;
   transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+.v4-body-dot__visual {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: v4-dot-pop 180ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)) both;
+}
+
+@keyframes v4-dot-pop {
+  from { opacity: 0; transform: scale(0.65); }
+  to { opacity: 1; transform: scale(1); }
 }
 
 .v4-organ-card {
   width: 100%;
   min-height: 44px;
-  padding: 9px 12px;
+  padding: 10px 11px;
   border-radius: 12px;
-  border: 1px solid var(--warm-200);
+  border: 1px solid rgba(44, 40, 36, 0.08);
   background: #ffffff;
   color: var(--warm-900);
   text-align: left;
   cursor: pointer;
   display: grid;
-  gap: 4px;
+  gap: 5px;
+  box-shadow: 0 1px 2px rgba(44, 40, 36, 0.03);
   transition:
     transform var(--dur-fast) var(--ease-out),
     opacity var(--dur-fast) var(--ease-out),
@@ -1040,8 +1065,8 @@
 .v4-organ-card:focus-visible,
 .v4-organ-card.is-active {
   transform: translateY(-1px);
-  border-color: var(--primary);
-  box-shadow: 0 3px 10px rgba(44, 40, 36, 0.08);
+  border-color: rgba(59, 155, 111, 0.55);
+  box-shadow: 0 6px 16px rgba(59, 155, 111, 0.1);
   outline: none;
 }
 
@@ -1050,33 +1075,35 @@
 }
 
 .v4-organ-card.is-dimmed {
-  opacity: 0.72;
+  opacity: 0.62;
 }
 
 .v4-organ-card--attention {
-  background: #FFFBF2;
-  border-color: #E8CC90;
-  box-shadow: inset 3px 0 0 var(--warning);
+  background: #FFFDF7;
+  border-color: rgba(212, 145, 10, 0.34);
+  box-shadow: 0 1px 2px rgba(212, 145, 10, 0.06);
 }
 
 .v4-organ-card--attention:hover,
 .v4-organ-card--attention:focus-visible,
 .v4-organ-card--attention.is-active {
+  background: #FFFBF0;
   border-color: var(--warning);
-  box-shadow: inset 3px 0 0 var(--warning), 0 4px 12px rgba(212, 145, 10, 0.14);
+  box-shadow: 0 6px 16px rgba(212, 145, 10, 0.14);
 }
 
 .v4-organ-card--urgent {
-  background: #FDF6F2;
-  border-color: #E4A894;
-  box-shadow: inset 3px 0 0 var(--alert);
+  background: #FEF9F7;
+  border-color: rgba(199, 92, 58, 0.36);
+  box-shadow: 0 1px 2px rgba(199, 92, 58, 0.06);
 }
 
 .v4-organ-card--urgent:hover,
 .v4-organ-card--urgent:focus-visible,
 .v4-organ-card--urgent.is-active {
+  background: #FDF3EE;
   border-color: var(--alert);
-  box-shadow: inset 3px 0 0 var(--alert), 0 4px 12px rgba(199, 92, 58, 0.16);
+  box-shadow: 0 6px 16px rgba(199, 92, 58, 0.16);
 }
 
 .v4-organ-card--no_data {
@@ -1162,8 +1189,9 @@
   flex-wrap: wrap;
   justify-content: center;
   gap: 8px;
-  padding-top: 4px;
-  border-top: 1px dashed var(--warm-200);
+  padding-top: 10px;
+  margin-top: 2px;
+  border-top: 1px dashed rgba(44, 40, 36, 0.1);
 }
 
 .v4-side-organ-btn {
@@ -1846,12 +1874,16 @@
 }
 
 :root[data-reduce-motion="true"] .v4-hotspot-pulse,
+:root[data-reduce-motion="true"] .v4-body-atlas__connector-group,
+:root[data-reduce-motion="true"] .v4-body-dot__visual,
 :root[data-reduce-motion="true"] .v4-trend-fade-anim,
 :root[data-reduce-motion="true"] .v4-panel-enter,
 :root[data-reduce-motion="true"] .v4-dist-seg,
 :root[data-reduce-motion="true"] .v4-toast,
 :root[data-reduce-motion="true"] .v4-spin,
 .app-shell.reduce-motion .v4-hotspot-pulse,
+.app-shell.reduce-motion .v4-body-atlas__connector-group,
+.app-shell.reduce-motion .v4-body-dot__visual,
 .app-shell.reduce-motion .v4-trend-fade-anim,
 .app-shell.reduce-motion .v4-panel-enter,
 .app-shell.reduce-motion .v4-dist-seg,
@@ -1886,6 +1918,8 @@
 
 @media (prefers-reduced-motion: reduce) {
   .v4-hotspot-pulse,
+  .v4-body-atlas__connector-group,
+  .v4-body-dot__visual,
   .v4-trend-fade-anim,
   .v4-panel-enter,
   .v4-dist-seg,

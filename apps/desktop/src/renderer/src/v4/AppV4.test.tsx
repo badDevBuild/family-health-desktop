@@ -1369,7 +1369,17 @@ describe('AppV4 温暖卡片壳层、临床叙事、原图对照微调与知情�
     expect(screen.getByAltText('成年女性人体器官分布示意图')).toBeTruthy();
     expect(screen.getByText('低密度脂蛋白偏高需饮食配合复查')).toBeTruthy();
     expect(screen.queryByText('双肺纹理清晰平稳')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: /心血管与血脂血压，需关注：低密度脂蛋白偏高需饮食配合复查/ }));
+    // 默认静止态不渲染器官点与连接线，悬停或聚焦对应器官后才显示单点
+    expect(document.querySelectorAll('.v4-body-dot.is-visible').length).toBe(0);
+    expect(document.querySelectorAll('.v4-body-atlas__connectors path').length).toBe(0);
+
+    const cardioCard = screen.getByRole('button', { name: /心血管与血脂血压，需关注：低密度脂蛋白偏高需饮食配合复查/ });
+    fireEvent.mouseEnter(cardioCard);
+    expect(document.querySelectorAll('.v4-body-dot.is-visible').length).toBe(1);
+    fireEvent.mouseLeave(cardioCard);
+    expect(document.querySelectorAll('.v4-body-dot.is-visible').length).toBe(0);
+
+    fireEvent.click(cardioCard);
     expect(pickedSystems).toEqual(['cardiovascular']);
 
     rerender(

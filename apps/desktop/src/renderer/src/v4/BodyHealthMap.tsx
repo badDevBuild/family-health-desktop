@@ -300,6 +300,10 @@ export function BodyHealthMap({ systems, member, onSelectSystem }: BodyHealthMap
     );
   };
 
+  const activeConnector = hoveredSystemId
+    ? (connectors.find((c) => c.systemId === hoveredSystemId) ?? null)
+    : null;
+
   return (
     <div className="v4-body-atlas-wrap" aria-label="交互式人体器官健康图谱">
       <div
@@ -308,37 +312,43 @@ export function BodyHealthMap({ systems, member, onSelectSystem }: BodyHealthMap
         data-variant={variant}
         onMouseLeave={() => setHoveredSystemId(null)}
       >
-        {/* 桌面三段并排时绘制从器官卡片边缘连向人体对应解剖点的柔和贝塞尔曲线 */}
-        {connectors.length > 0 && (
-          <svg className="v4-body-atlas__connectors" aria-hidden="true">
-            {connectors.map((c) => {
-              const isActive = hoveredSystemId === c.systemId;
-              const isAnyHovered = hoveredSystemId !== null;
-              const isHighlighted = c.status === 'attention' || c.status === 'urgent';
-              const stroke = isActive || isHighlighted ? statusColor(c.status) : '#C8C0B4';
-              const opacity = isActive
-                ? 0.96
-                : isAnyHovered
-                  ? 0.14
-                  : isHighlighted
-                    ? 0.56
-                    : 0.34;
-              const midX = (c.x1 + c.x2) / 2;
-              const d = `M${c.x1.toFixed(1)},${c.y1.toFixed(1)} C${midX.toFixed(1)},${c.y1.toFixed(1)} ${midX.toFixed(1)},${c.y2.toFixed(1)} ${c.x2.toFixed(1)},${c.y2.toFixed(1)}`;
-              return (
+        {/* 桌面三段并排时，仅在悬停或聚焦具体器官后绘制对应单个部位的柔和引导线 */}
+        {activeConnector && (() => {
+          const c = activeConnector;
+          const color = statusColor(c.status);
+          const cp1x = c.x1 + (c.x2 - c.x1) * 0.45;
+          const cp2x = c.x1 + (c.x2 - c.x1) * 0.55;
+          const d = `M${c.x1.toFixed(1)},${c.y1.toFixed(1)} C${cp1x.toFixed(1)},${c.y1.toFixed(1)} ${cp2x.toFixed(1)},${c.y2.toFixed(1)} ${c.x2.toFixed(1)},${c.y2.toFixed(1)}`;
+          return (
+            <svg className="v4-body-atlas__connectors" aria-hidden="true">
+              <g key={c.systemId} className="v4-body-atlas__connector-group">
                 <path
-                  key={c.systemId}
                   d={d}
                   fill="none"
-                  stroke={stroke}
-                  strokeWidth={isActive ? 2 : isHighlighted ? 1.5 : 1.15}
+                  stroke="var(--warm-50)"
+                  strokeWidth={4.5}
+                  strokeOpacity={0.85}
                   strokeLinecap="round"
-                  style={{ opacity, transition: 'opacity 180ms ease-out' }}
                 />
-              );
-            })}
-          </svg>
-        )}
+                <path
+                  d={d}
+                  fill="none"
+                  stroke={color}
+                  strokeWidth={1.85}
+                  strokeLinecap="round"
+                />
+                <circle
+                  cx={c.x1}
+                  cy={c.y1}
+                  r={3.2}
+                  fill={color}
+                  stroke="#FFFFFF"
+                  strokeWidth={1.5}
+                />
+              </g>
+            </svg>
+          );
+        })()}
 
         <div className="v4-body-atlas__col v4-body-atlas__col--left">
           {leftSpots.map(renderOrganCard)}
@@ -362,48 +372,46 @@ export function BodyHealthMap({ systems, member, onSelectSystem }: BodyHealthMap
                 const cx = (CANVAS_W * spot.xPct) / 100;
                 const cy = (CANVAS_H * spot.yPct) / 100;
                 const color = statusColor(sys.status);
-                const isAttention = sys.status === 'attention' || sys.status === 'urgent';
                 const isActive = hoveredSystemId === spot.systemId;
-                const isOtherHovered = hoveredSystemId !== null && !isActive;
 
                 return (
                   <g
                     key={spot.systemId}
-                    className={`v4-body-dot ${isActive ? 'is-active' : ''}`}
-                    style={{ opacity: isOtherHovered ? 0.38 : 1 }}
+                    className={`v4-body-dot ${isActive ? 'is-active is-visible' : ''}`}
                     onMouseEnter={() => setHoveredSystemId(spot.systemId)}
                     onMouseLeave={() => setHoveredSystemId((cur) => (cur === spot.systemId ? null : cur))}
                     onClick={() => onSelectSystem(spot.systemId)}
                   >
                     <circle cx={cx} cy={cy} r={34} fill="transparent" />
-                    {(isAttention || isActive) && (
-                      <circle
-                        cx={cx}
-                        cy={cy}
-                        r={isActive ? 34 : 26}
-                        fill={color}
-                        fillOpacity={isActive ? 0.24 : 0.2}
-                        className={isAttention && !isActive ? 'v4-hotspot-pulse' : undefined}
-                      />
-                    )}
                     {isActive && (
-                      <circle
-                        cx={cx}
-                        cy={cy}
-                        r={19}
-                        fill="none"
-                        stroke={color}
-                        strokeWidth={3.2}
-                      />
+                      <g className="v4-body-dot__visual">
+                        <circle
+                          cx={cx}
+                          cy={cy}
+                          r={32}
+                          fill={color}
+                          fillOpacity={0.22}
+                          className="v4-hotspot-pulse"
+                        />
+                        <circle
+                          cx={cx}
+                          cy={cy}
+                          r={19}
+                          fill="none"
+                          stroke={color}
+                          strokeWidth={3}
+                          strokeOpacity={0.85}
+                        />
+                        <circle
+                          cx={cx}
+                          cy={cy}
+                          r={11.5}
+                          fill={color}
+                          stroke="#FFFFFF"
+                          strokeWidth={3.2}
+                        />
+                      </g>
                     )}
-                    <circle
-                      cx={cx}
-                      cy={cy}
-                      r={isActive ? 13 : isAttention ? 11 : 7.5}
-                      fill={color}
-                      stroke="#FFFFFF"
-                      strokeWidth={3}
-                    />
                   </g>
                 );
               })}
