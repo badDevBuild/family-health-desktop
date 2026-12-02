@@ -28,6 +28,7 @@ const DEFAULT_CLI_TOTAL_MS = 300_000;
 const DEFAULT_CHECK_CONNECTION_MS = 45_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 5_000;
 const DEFAULT_KILL_GRACE_MS = 2_000;
+const WINDOWS_TASKKILL_WAIT_MS = 1_500;
 const EXIT_CLOSE_GRACE_MS = 150;
 const POST_SIGKILL_SETTLE_MS = 150;
 const PROBE_CACHE_TTL_MS = 30_000;
@@ -35,6 +36,17 @@ const MAX_OUTPUT_BYTES = 16 * 1024 * 1024; // 16 MiB 防失控输出占满内存
 const MAX_PROBE_OUTPUT_BYTES = 32 * 1024;
 const MAX_SAFE_ARGV_BYTES_POSIX = 128 * 1024;
 const MAX_SAFE_ARGV_BYTES_WIN32 = 24 * 1024;
+
+/** OpenCode 强制只读与禁用分享配置（防止沿用本机 share:"auto" 或放开写/执行权限） */
+export const OPENCODE_READONLY_CONFIG_CONTENT = JSON.stringify({
+  share: 'disabled',
+  permission: {
+    edit: 'deny',
+    bash: 'deny',
+    webfetch: 'deny',
+    external_directory: 'deny'
+  }
+});
 
 // eslint-disable-next-line no-control-regex
 const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
@@ -113,12 +125,13 @@ export type CliSpawnFn = (
 export type KillProcessTreeFn = (
   child: ChildProcessWithoutNullStreams,
   signal: NodeJS.Signals
-) => void;
+) => void | Promise<void>;
 
 export interface KillProcessTreeOptions {
   platform?: NodeJS.Platform;
+  taskkillTimeoutMs?: number;
   processKillImpl?: (pid: number, signal: NodeJS.Signals) => void;
-  spawnTaskkillImpl?: (command: string, args: readonly string[]) => void;
+  spawnTaskkillImpl?: (command: string, args: readonly string[]) => void | Promise<void>;
 }
 
 export interface BuildEnvOptions {
@@ -145,6 +158,8 @@ export interface ResolveCliOptions extends BuildEnvOptions, ValidatePathOptions 
   forceRefresh?: boolean;
   probeTimeoutMs?: number;
   probeImpl?: CliProbeFn;
+  readFileSyncImpl?: (filePath: string, encoding: 'utf8') => string;
+  nodeExecPath?: string;
 }
 
 export interface ResolvedCliExecutable {
@@ -403,7 +418,8 @@ export function validateCliExecutablePath(
   return { valid: true, normalizedPath: trimmed };
 }
 
-function extractVersionString(stdout: string, stderr: string): string | null {
+/** 仅提取符合语义版本号格式的版本号，解析不到时直接返回 null，绝不原样透传输出文本 */
+export function extractProbeVersion(stdout: string, stderr: string): string | null {
   const combined = `${stripAnsi(stdout)}\n${stripAnsi(stderr)}`;
   const lines = combined
     .split(/\r?\n/)
@@ -415,8 +431,7 @@ function extractVersionString(stdout: string, stderr: string): string | null {
       return semver[1];
     }
   }
-  const first = lines[0];
-  return first ? first.slice(0, 48) : null;
+  return null;
 }
 
 /**
@@ -466,14 +481,45 @@ function classifySpawnErrnoSafeMessage(error: unknown): string {
 
 export interface PrepareSpawnTargetOptions {
   platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
   nodeExecPath?: string;
   readFileSyncImpl?: (filePath: string, encoding: 'utf8') => string;
   statSyncImpl?: (targetPath: string) => FileStatLike;
 }
 
 export type PreparedSpawnTarget =
-  | { ok: true; command: string; args: string[] }
+  | { ok: true; command: string; args: string[]; envPatch?: Readonly<Record<string, string>> }
   | { ok: false; reason: string };
+
+/** 在 Windows 环境中优先于 shim 目录与 PATH 中寻找外部真实 `node.exe` */
+function findExternalWindowsNodeExe(
+  shimPath: string,
+  env: NodeJS.ProcessEnv | undefined,
+  statFn: (targetPath: string) => FileStatLike
+): string | null {
+  const candidateDirs: string[] = [win32.dirname(shimPath)];
+  if (env) {
+    const { entries } = readExistingPathEntries(env, 'win32');
+    for (const dir of entries) {
+      candidateDirs.push(dir);
+    }
+  }
+  const seen = new Set<string>();
+  for (const dir of candidateDirs) {
+    const candidate = win32.normalize(win32.join(dir, 'node.exe'));
+    const key = candidate.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    try {
+      if (statFn(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
 
 /**
  * 解析 Windows npm/pnpm `.cmd`/`.bat` shim 中指向的相对 `.js`/`.mjs`/`.cjs` 入口，
@@ -515,7 +561,12 @@ export function resolveWindowsCmdShimTarget(
   return null;
 }
 
-/** 根据目标平台将可执行路径转换为可安全通过 `shell: false` 启动的 `(command, args)` */
+/**
+ * 根据目标平台将可执行路径转换为可安全通过 `shell: false` 启动的 `(command, args, envPatch)`：
+ * - Windows `.cmd`/`.bat` 解析到 `.js`/`.mjs`/`.cjs` 后，优先使用 PATH 中的外部 `node.exe`；
+ * - 若找不到外部 `node.exe` 而回退到 `process.execPath`（打包 Electron 宿主 `.exe`），
+ *   显式注入 `ELECTRON_RUN_AS_NODE: '1'`，避免弹出第二个桌面窗口。
+ */
 export function prepareSpawnTarget(
   execPath: string,
   args: readonly string[],
@@ -523,6 +574,7 @@ export function prepareSpawnTarget(
 ): PreparedSpawnTarget {
   const platform = options?.platform ?? process.platform;
   if (platform === 'win32' && /\.(?:cmd|bat)$/i.test(execPath)) {
+    const statFn = options?.statSyncImpl ?? ((p: string) => statSync(p));
     const jsEntry = resolveWindowsCmdShimTarget(execPath, options);
     if (!jsEntry) {
       return {
@@ -530,10 +582,19 @@ export function prepareSpawnTarget(
         reason: 'Windows 批处理脚本不支持无 shell 直接执行，无法解析其 Node 入口'
       };
     }
+    const externalNode = findExternalWindowsNodeExe(execPath, options?.env, statFn);
+    if (externalNode) {
+      return {
+        ok: true,
+        command: externalNode,
+        args: [jsEntry, ...args]
+      };
+    }
     return {
       ok: true,
       command: options?.nodeExecPath ?? process.execPath,
-      args: [jsEntry, ...args]
+      args: [jsEntry, ...args],
+      envPatch: { ELECTRON_RUN_AS_NODE: '1' }
     };
   }
   return {
@@ -569,45 +630,85 @@ function destroyChildStdio(child: ChildProcessWithoutNullStreams): void {
   }
 }
 
-/** 跨平台清理整棵子进程树（POSIX 杀独立进程组 `-pid`，Windows 调用 `taskkill /T /F /PID`） */
+async function awaitWindowsTaskkill(
+  pid: number,
+  timeoutMs: number,
+  spawnTaskkillImpl?: (command: string, args: readonly string[]) => void | Promise<void>
+): Promise<void> {
+  const args = ['/T', '/F', '/PID', String(pid)];
+  if (spawnTaskkillImpl) {
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      try {
+        const ret = spawnTaskkillImpl('taskkill', args);
+        if (ret && typeof (ret as Promise<void>).then === 'function') {
+          void (ret as Promise<void>).then(finish, finish);
+        } else {
+          finish();
+        }
+      } catch {
+        finish();
+      }
+    });
+    return;
+  }
+
+  await new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    try {
+      const killer = spawn('taskkill', args, {
+        shell: false,
+        stdio: 'ignore'
+      });
+      killer.on('error', finish);
+      killer.on('close', finish);
+      killer.on('exit', finish);
+    } catch {
+      finish();
+    }
+  });
+}
+
+/**
+ * 跨平台清理整棵子进程树：
+ * - POSIX：向独立进程组 `-pid` 发送信号（异常回退至 `child.kill`）；
+ * - Windows：先等待 `taskkill /T /F /PID <pid>` 结束（最多 1500ms）再回退 `child.kill('SIGKILL')`，
+ *   避免先杀父进程导致树根丢失、遗留孤儿孙进程。
+ */
 export function defaultKillProcessTree(
   child: ChildProcessWithoutNullStreams,
   signal: NodeJS.Signals,
   options?: KillProcessTreeOptions
-): void {
+): void | Promise<void> {
   const platform = options?.platform ?? process.platform;
   const pid = child.pid;
 
   if (platform === 'win32') {
-    if (typeof pid === 'number' && pid > 0) {
-      const args = ['/T', '/F', '/PID', String(pid)];
-      if (options?.spawnTaskkillImpl) {
-        try {
-          options.spawnTaskkillImpl('taskkill', args);
-        } catch {
-          // 回退到直接结束子进程
-        }
-      } else {
-        try {
-          const killer = spawn('taskkill', args, {
-            shell: false,
-            stdio: 'ignore'
-          });
-          killer.on('error', () => {
-            // 忽略 taskkill 不可用
-          });
-          killer.unref();
-        } catch {
-          // 忽略启动失败
-        }
+    const taskkillTimeoutMs = options?.taskkillTimeoutMs ?? WINDOWS_TASKKILL_WAIT_MS;
+    return (async () => {
+      if (typeof pid === 'number' && pid > 0) {
+        await awaitWindowsTaskkill(pid, taskkillTimeoutMs, options?.spawnTaskkillImpl);
       }
-    }
-    try {
-      child.kill(signal);
-    } catch {
-      // 进程可能已退出
-    }
-    return;
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // 进程可能已退出
+      }
+    })();
   }
 
   if (typeof pid === 'number' && pid > 0) {
@@ -641,7 +742,8 @@ interface ManagedChildRunResult {
 /**
  * 探测与正式调用共用的安全子进程执行内核：
  * - 先初始化全部定时器变量再启动子进程，根除同步抛错 TDZ 风险
- * - POSIX 启用 detached: true + 整棵进程组清理（SIGTERM -> SIGKILL + destroy stdio + exit/兜底收尾）
+ * - POSIX 启用 detached: true + 整棵进程组清理（SIGTERM -> SIGKILL + 终态补发 `-pid` SIGKILL 防竞态）
+ * - Windows 先等待 `taskkill /T /F /PID` 结束（上限 1500ms）后再回退 `child.kill('SIGKILL')` 并收尾
  * - 使用 StringDecoder('utf8') 避免多字节 UTF-8 跨块拆断乱码
  */
 async function runManagedChildProcess(params: {
@@ -663,6 +765,8 @@ async function runManagedChildProcess(params: {
     let settled = false;
     let timedOut = false;
     let aborted = false;
+    let sigkillSent = false;
+    let pendingTreeKill: Promise<void> | null = null;
     let stdout = '';
     let stderr = '';
     let stdoutBytes = 0;
@@ -677,6 +781,23 @@ async function runManagedChildProcess(params: {
     let exitFallbackTimer: ReturnType<typeof setTimeout> | null = null;
     let postKillSettleTimer: ReturnType<typeof setTimeout> | null = null;
     let onAbort: (() => void) | null = null;
+    let childRef: ChildProcessWithoutNullStreams | null = null;
+
+    const finalizeAndResolve = (
+      exitCode: number | null,
+      spawnError: NodeJS.ErrnoException | null
+    ) => {
+      // 刷新 StringDecoder 末尾残留字节，防止多字节字符丢失
+      const stdoutTail = stdoutDecoder.end();
+      if (stdoutTail && stdoutBytes < params.maxOutputBytes) {
+        stdout += stdoutTail;
+      }
+      const stderrTail = stderrDecoder.end();
+      if (stderrTail && stderrBytes < params.maxOutputBytes) {
+        stderr += stderrTail;
+      }
+      resolve({ stdout, stderr, exitCode, timedOut, aborted, spawnError });
+    };
 
     const finish = (
       exitCode: number | null,
@@ -691,16 +812,34 @@ async function runManagedChildProcess(params: {
       if (onAbort && params.signal) {
         params.signal.removeEventListener('abort', onAbort);
       }
-      // 刷新 StringDecoder 末尾残留字节，防止多字节字符丢失
-      const stdoutTail = stdoutDecoder.end();
-      if (stdoutTail && stdoutBytes < params.maxOutputBytes) {
-        stdout += stdoutTail;
+
+      if (timedOut || aborted) {
+        // 防竞态收尾：若因超时/取消退出且尚未发送过 SIGKILL，补发一次进程组 SIGKILL 并等待异步树清理完成
+        const waitForCleanup = async () => {
+          if (pendingTreeKill) {
+            await pendingTreeKill;
+          }
+          if (!sigkillSent && childRef) {
+            sigkillSent = true;
+            try {
+              const maybePromise = params.killProcessTreeImpl(childRef, 'SIGKILL');
+              if (maybePromise && typeof maybePromise.then === 'function') {
+                await maybePromise;
+              }
+            } catch {
+              // 忽略 ESRCH / 已退出进程
+            }
+          }
+          if (childRef) {
+            destroyChildStdio(childRef);
+          }
+          finalizeAndResolve(exitCode, spawnError);
+        };
+        void waitForCleanup();
+        return;
       }
-      const stderrTail = stderrDecoder.end();
-      if (stderrTail && stderrBytes < params.maxOutputBytes) {
-        stderr += stderrTail;
-      }
-      resolve({ stdout, stderr, exitCode, timedOut, aborted, spawnError });
+
+      finalizeAndResolve(exitCode, spawnError);
     };
 
     let child: ChildProcessWithoutNullStreams;
@@ -713,20 +852,58 @@ async function runManagedChildProcess(params: {
         env: params.env,
         stdio: ['pipe', 'pipe', 'pipe']
       });
+      childRef = child;
     } catch (error) {
       finish(null, error as NodeJS.ErrnoException);
       return;
     }
 
+    const runKillSignal = (sig: NodeJS.Signals) => {
+      if (sig === 'SIGKILL') {
+        sigkillSent = true;
+      }
+      try {
+        const ret = params.killProcessTreeImpl(child, sig);
+        if (ret && typeof ret.then === 'function') {
+          const tracked = ret.catch(() => {
+            // 忽略清理异常
+          });
+          pendingTreeKill = tracked;
+          return tracked;
+        }
+      } catch {
+        // 忽略已退出进程
+      }
+      return null;
+    };
+
     const terminateChild = () => {
-      params.killProcessTreeImpl(child, 'SIGTERM');
-      if (!killTimer) {
-        killTimer = setTimeout(() => {
-          params.killProcessTreeImpl(child, 'SIGKILL');
+      const firstKill = runKillSignal('SIGTERM');
+      if (process.platform === 'win32' && firstKill) {
+        // Windows 下 defaultKillProcessTree 内部先等待 taskkill /T /F 再补 SIGKILL，等待其完成后立即收尾
+        sigkillSent = true;
+        void firstKill.then(() => {
           destroyChildStdio(child);
           postKillSettleTimer = setTimeout(() => {
             finish(null, null);
           }, POST_SIGKILL_SETTLE_MS);
+        });
+        return;
+      }
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          const forceKill = runKillSignal('SIGKILL');
+          const afterForceKill = () => {
+            destroyChildStdio(child);
+            postKillSettleTimer = setTimeout(() => {
+              finish(null, null);
+            }, POST_SIGKILL_SETTLE_MS);
+          };
+          if (forceKill) {
+            void forceKill.then(afterForceKill);
+          } else {
+            afterForceKill();
+          }
         }, params.killGraceMs);
       }
     };
@@ -779,7 +956,6 @@ async function runManagedChildProcess(params: {
 
     child.on('exit', (code) => {
       if (timedOut || aborted) {
-        destroyChildStdio(child);
         finish(code, null);
         return;
       }
@@ -817,6 +993,7 @@ export async function defaultProbeExecutable(
   options: DefaultProbeOptions
 ): Promise<CliProbeResult> {
   const prepared = prepareSpawnTarget(executablePath, args, {
+    env: options.env,
     ...(options.platform ? { platform: options.platform } : {}),
     ...(options.readFileSyncImpl ? { readFileSyncImpl: options.readFileSyncImpl } : {}),
     ...(options.statSyncImpl ? { statSyncImpl: options.statSyncImpl } : {}),
@@ -830,6 +1007,10 @@ export async function defaultProbeExecutable(
       errorMessage: prepared.reason
     };
   }
+
+  const probeEnv: NodeJS.ProcessEnv = prepared.envPatch
+    ? { ...options.env, ...prepared.envPatch }
+    : options.env;
 
   const spawnImpl: CliSpawnFn = options.spawnImpl ?? ((cmd, argv, opts) => spawn(cmd, [...argv], opts));
   const killProcessTreeImpl: KillProcessTreeFn = options.killProcessTreeImpl
@@ -846,7 +1027,7 @@ export async function defaultProbeExecutable(
   const runResult = await runManagedChildProcess({
     command: prepared.command,
     args: prepared.args,
-    env: options.env,
+    env: probeEnv,
     stdinText: null,
     timeoutMs: options.timeoutMs,
     killGraceMs: options.killGraceMs ?? 1_000,
@@ -875,7 +1056,7 @@ export async function defaultProbeExecutable(
   if (runResult.exitCode === 0) {
     return {
       ok: true,
-      version: extractVersionString(runResult.stdout, runResult.stderr),
+      version: extractProbeVersion(runResult.stdout, runResult.stderr),
       exitCode: 0
     };
   }
@@ -908,7 +1089,9 @@ async function runCachedProbe(
         env,
         timeoutMs,
         ...(options?.platform ? { platform: options.platform } : {}),
-        ...(options?.statSyncImpl ? { statSyncImpl: options.statSyncImpl } : {})
+        ...(options?.statSyncImpl ? { statSyncImpl: options.statSyncImpl } : {}),
+        ...(options?.readFileSyncImpl ? { readFileSyncImpl: options.readFileSyncImpl } : {}),
+        ...(options?.nodeExecPath ? { nodeExecPath: options.nodeExecPath } : {})
       });
   probeCache.set(candidatePath, {
     expiresAt: now + PROBE_CACHE_TTL_MS,
@@ -1231,8 +1414,17 @@ export function buildCliCommandSpec(params: {
 
     case 'claude': {
       // systemPrompt 与 userPrompt 合并经 stdin 发送，不再经 --system-prompt 暴露进 argv；
-      // 带图模式采用最小只读权限 --permission-mode dontAsk + Read(<tempWorkDir>/**)，严禁 bypassPermissions。
-      const combinedPrompt = buildCombinedPrompt(params.systemPrompt, params.userPrompt, staged, staged.length > 0);
+      // 带图模式使用相对路径 Read(./pages/**) + 显式禁用写/执行工具 + --permission-mode dontAsk，严禁 bypassPermissions。
+      const relativeStagedPaths = staged.map((filePath) => {
+        const name = filePath.split(/[\\/]/).pop() ?? filePath;
+        return `./pages/${name}`;
+      });
+      const combinedPrompt = buildCombinedPrompt(
+        params.systemPrompt,
+        params.userPrompt,
+        relativeStagedPaths,
+        staged.length > 0
+      );
       const args: string[] = [
         '-p',
         '--output-format',
@@ -1245,7 +1437,9 @@ export function buildCliCommandSpec(params: {
           '--tools',
           'Read',
           '--allowedTools',
-          `Read(${params.tempWorkDir}/**)`,
+          'Read(./pages/**)',
+          '--disallowedTools',
+          'Bash,Edit,Write,WebFetch,WebSearch,NotebookEdit,Glob,Grep',
           '--permission-mode',
           'dontAsk',
           '--add-dir',
@@ -1960,7 +2154,12 @@ export class CliAgentModelClient implements ModelClient {
     const platform = this.config.resolveOptions?.platform ?? process.platform;
     const prepared = prepareSpawnTarget(execPath, spec.args, {
       platform,
-      ...(this.config.resolveOptions?.statSyncImpl ? { statSyncImpl: this.config.resolveOptions.statSyncImpl } : {})
+      env: augmentedEnv,
+      ...(this.config.resolveOptions?.readFileSyncImpl
+        ? { readFileSyncImpl: this.config.resolveOptions.readFileSyncImpl }
+        : {}),
+      ...(this.config.resolveOptions?.statSyncImpl ? { statSyncImpl: this.config.resolveOptions.statSyncImpl } : {}),
+      ...(this.config.resolveOptions?.nodeExecPath ? { nodeExecPath: this.config.resolveOptions.nodeExecPath } : {})
     });
     if (!prepared.ok) {
       throw new ModelError({
@@ -1982,11 +2181,17 @@ export class CliAgentModelClient implements ModelClient {
       });
     }
 
+    const launchEnv: NodeJS.ProcessEnv = {
+      ...augmentedEnv,
+      ...(prepared.envPatch ?? {}),
+      ...(this.preset.id === 'opencode' ? { OPENCODE_CONFIG_CONTENT: OPENCODE_READONLY_CONFIG_CONTENT } : {})
+    };
+
     const rawResult = await runManagedChildProcess({
       command: prepared.command,
       args: prepared.args,
       cwd: tempWorkDir,
-      env: augmentedEnv,
+      env: launchEnv,
       stdinText: spec.stdinText,
       timeoutMs: totalMs,
       killGraceMs: this.killGraceMs,

@@ -963,6 +963,45 @@ describe('DirectHttpModelClient & 4 种多模态 SSE / 非流式协议', () => {
     );
     expect(errCtxExceeded.code).toBe('context_too_large');
 
+    const errCtxTooLargeCode = classifyHttpFailure(
+      400,
+      JSON.stringify({ error: { code: 'context_too_large', message: 'input exceeds model context' } }),
+      new Headers()
+    );
+    expect(errCtxTooLargeCode.code).toBe('context_too_large');
+
+    // 400 显式 context_length_exceeded 且同时提及 max_tokens 时，严禁参数降级重试（仅发 1 次请求）
+    let ctxCalls = 0;
+    const ctxClient = new DirectHttpModelClient({
+      protocol: 'openai_compatible',
+      baseUrl: 'https://api.deepseek.com/v1',
+      apiKey: 'sk-mock-ctx',
+      model: 'deepseek-flash',
+      fetchImpl: async () => {
+        ctxCalls += 1;
+        return new Response(JSON.stringify({
+          error: {
+            code: 'context_length_exceeded',
+            message: 'This model maximum context length is 8192 tokens; please reduce max_tokens or prompt'
+          }
+        }), { status: 400, headers: { 'content-type': 'application/json' } });
+      }
+    });
+    await expect(
+      ctxClient.generateStructured({
+        purpose: 'extract',
+        systemPrompt: '输出 JSON',
+        userPrompt: '测试显式上下文超限优先',
+        maxOutputTokens: 32_768,
+        schema: SimpleSchema
+      })
+    ).rejects.toMatchObject({
+      code: 'context_too_large',
+      retryable: false,
+      httpCallsMade: 1
+    });
+    expect(ctxCalls).toBe(1);
+
     // 422 明确提示可选参数 response_format 在 multimodal 请求下不支持时，不误判为 fatal，正常走 1 次参数降级
     const sentBodies: Array<Record<string, unknown>> = [];
     const client = new DirectHttpModelClient({
@@ -1002,9 +1041,39 @@ describe('DirectHttpModelClient & 4 种多模态 SSE / 非流式协议', () => {
     expect(extractServerMaxOutputTokens('Invalid request: maximum output tokens is 4,096')).toBe(4_096);
     expect(extractServerMaxOutputTokens('max_tokens=16384 exceeds the maximum allowed value of 4096')).toBe(4_096);
     expect(extractServerMaxOutputTokens('参数 max_tokens 超限，不能超过 4096')).toBe(4_096);
-    expect(extractServerMaxOutputTokens('max_tokens must be <= 64')).toBe(256);
+    expect(extractServerMaxOutputTokens('max_tokens must be <= 64')).toBe(64);
     expect(extractServerMaxOutputTokens('max_tokens must be <= 128000')).toBe(65_536);
     expect(extractServerMaxOutputTokens('max_tokens: 8192 is invalid')).toBeNull();
+
+    // 0. 服务端明示输出上限小于 256（如 <= 64）时，直接抛 fatal 且仅发 1 次请求，不盲目抬高重发
+    let tinyCapCalls = 0;
+    const tinyCapClient = new DirectHttpModelClient({
+      protocol: 'openai_compatible',
+      baseUrl: 'https://api.deepseek.com/v1',
+      apiKey: 'sk-mock-tiny',
+      model: 'deepseek-flash',
+      fetchImpl: async () => {
+        tinyCapCalls += 1;
+        return new Response(JSON.stringify({
+          error: { message: 'max_tokens must be <= 64' }
+        }), { status: 400, headers: { 'content-type': 'application/json' } });
+      }
+    });
+    await expect(
+      tinyCapClient.generateStructured({
+        purpose: 'extract',
+        systemPrompt: '输出 JSON',
+        userPrompt: '测试过小上限终止',
+        maxOutputTokens: 32_768,
+        schema: SimpleSchema
+      })
+    ).rejects.toMatchObject({
+      code: 'fatal',
+      retryable: false,
+      httpCallsMade: 1,
+      safeMessage: '当前模型允许的输出上限过小，无法完成结构化报告整理'
+    });
+    expect(tinyCapCalls).toBe(1);
 
     // 1. Gemini maxOutputTokens 报错含明示上限 4096 时，精准降至 4096 并重试 1 次
     const geminiBodies: Array<Record<string, unknown>> = [];
@@ -1069,13 +1138,13 @@ describe('DirectHttpModelClient & 4 种多模态 SSE / 非流式协议', () => {
     expect(halfBodies[1]?.max_tokens).toBe(4_096);
   });
 
-  it('同步适配腾讯 TokenHub 域名与新 catalog 模型（hy4-flash/hy3-preview/deepseek-v4-pro/Qwen3-VL/GLM-4.6V/ernie-424b/gemini-4-carbon）', async () => {
+  it('同步适配腾讯 TokenHub 域名与新 catalog 模型（hy4-flash/hy4/deepseek-v4-pro/Qwen3-VL/ernie-4.5-turbo-vl/gemini-4-carbon）', async () => {
     const sampleImg = [{ mimeType: 'image/png', base64: 'AAAA' }];
 
     // 腾讯 TokenHub 主域名与国际域名均归属 hunyuan，省略 stream_options 与 detail
-    for (const [baseUrl, model, expectedMax, expectRespFormatWithImg] of [
-      ['https://tokenhub.tencentmaas.com/v1', 'hy4-flash', 16_384, true],
-      ['https://tokenhub-intl.tencentmaas.com/v1', 'hy3-preview', 8_192, false]
+    for (const [baseUrl, model, expectedMax] of [
+      ['https://tokenhub.tencentmaas.com/v1', 'hy4-flash', 16_384],
+      ['https://tokenhub-intl.tencentmaas.com/v1', 'hy4', 16_384]
     ] as const) {
       const caps = resolveProviderCapabilities('openai_compatible', baseUrl, model);
       expect(caps.providerId).toBe('hunyuan');
@@ -1096,11 +1165,7 @@ describe('DirectHttpModelClient & 4 种多模态 SSE / 非流式协议', () => {
       });
       expect(payload.body.max_tokens).toBe(expectedMax);
       expect(payload.body).not.toHaveProperty('stream_options');
-      if (expectRespFormatWithImg) {
-        expect(payload.body.response_format).toEqual({ type: 'json_object' });
-      } else {
-        expect(payload.body).not.toHaveProperty('response_format');
-      }
+      expect(payload.body.response_format).toEqual({ type: 'json_object' });
       const parts = (payload.body.messages as Array<{ content: unknown }>)[1]?.content as Array<Record<string, unknown>>;
       expect(parts[1]?.image_url).toEqual({ url: 'data:image/png;base64,AAAA' });
     }
@@ -1109,8 +1174,7 @@ describe('DirectHttpModelClient & 4 种多模态 SSE / 非流式协议', () => {
     expect(resolveProviderCapabilities('openai_compatible', 'https://api.deepseek.com/v1', 'deepseek-v4-pro').maxOutputTokens).toBe(32_768);
     expect(resolveProviderCapabilities('openai_compatible', 'https://api.siliconflow.cn/v1', 'Qwen/Qwen3-VL-32B-Instruct').maxOutputTokens).toBe(8_192);
     expect(resolveProviderCapabilities('openai_compatible', 'https://api.siliconflow.cn/v1', 'Qwen/Qwen3-VL-8B-Instruct').maxOutputTokens).toBe(8_192);
-    expect(resolveProviderCapabilities('openai_compatible', 'https://api.siliconflow.cn/v1', 'zai-org/GLM-4.6V').maxOutputTokens).toBe(16_384);
-    expect(resolveProviderCapabilities('openai_compatible', 'https://qianfan.baidubce.com/v2', 'ernie-4.5-vl-424b-a47b').maxOutputTokens).toBe(8_192);
+    expect(resolveProviderCapabilities('openai_compatible', 'https://qianfan.baidubce.com/v2', 'ernie-4.5-turbo-vl').maxOutputTokens).toBe(8_192);
     expect(resolveProviderCapabilities('gemini', 'https://generativelanguage.googleapis.com/v1beta', 'gemini-4-carbon').maxOutputTokens).toBe(32_768);
 
     // deepseek-v4-pro 属于纯文本推理模型，带图调用同样在前置阶段直接拦截（0 次 fetch）

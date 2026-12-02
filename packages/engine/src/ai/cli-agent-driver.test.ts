@@ -16,6 +16,8 @@ import {
   defaultProbeExecutable,
   detectInstalledClis,
   extractProbeErrorReason,
+  extractProbeVersion,
+  OPENCODE_READONLY_CONFIG_CONTENT,
   prepareSpawnTarget,
   resolveCliExecutable,
   resolveWindowsCmdShimTarget,
@@ -616,7 +618,7 @@ describe('9 款 CLI 命令构造、输出剥壳与 CliAgentModelClient 完整闭
     expect(noImgCalls[0]!.stdinText).toContain('SYS_PROMPT');
     expect(noImgCalls[0]!.stdinText).toContain('USER_PROMPT');
 
-    // 带图
+    // 带图：相对路径 Read(./pages/**) + 显式禁用写/执行工具 + dontAsk
     const { client: imgClient, calls: imgCalls } = createMockClient(
       'claude',
       [{ stdout: JSON.stringify({ is_error: false, result: '{"ok": true, "source": "claude-img"}' }) }]
@@ -630,16 +632,20 @@ describe('9 款 CLI 命令构造、输出剥壳与 CliAgentModelClient 完整闭
     });
     expect(res2.data).toEqual({ ok: true, source: 'claude-img' });
     const args2 = imgCalls[0]!.args;
-    const tempDirArg = args2[args2.indexOf('--add-dir') + 1] ?? '';
     expect(args2).toContain('--tools');
     expect(args2[args2.indexOf('--tools') + 1]).toBe('Read');
     expect(args2).toContain('--allowedTools');
-    expect(args2[args2.indexOf('--allowedTools') + 1]).toBe(`Read(${tempDirArg}/**)`);
+    expect(args2[args2.indexOf('--allowedTools') + 1]).toBe('Read(./pages/**)');
+    expect(args2).toContain('--disallowedTools');
+    expect(args2[args2.indexOf('--disallowedTools') + 1]).toBe(
+      'Bash,Edit,Write,WebFetch,WebSearch,NotebookEdit,Glob,Grep'
+    );
     expect(args2).toContain('--permission-mode');
     expect(args2[args2.indexOf('--permission-mode') + 1]).toBe('dontAsk');
+    expect(args2).toContain('--add-dir');
     expect(args2).not.toContain('bypassPermissions');
     expect(args2).not.toContain('--system-prompt');
-    expect(imgCalls[0]!.stdinText).toContain('page-001.jpg');
+    expect(imgCalls[0]!.stdinText).toContain('./pages/page-001.jpg');
 
     // is_error 认证失败
     const { client: errClient } = createMockClient('claude', [
@@ -733,6 +739,7 @@ describe('9 款 CLI 命令构造、输出剥壳与 CliAgentModelClient 完整闭
     expect(opencodeCalls[0]!.args).toContain('-f');
     expect(opencodeCalls[0]!.args[opencodeCalls[0]!.args.length - 1]).toBe('--');
     expect(opencodeCalls[0]!.stdinText).toContain('u-opencode-stdin');
+    expect(opencodeCalls[0]!.options.env?.OPENCODE_CONFIG_CONTENT).toBe(OPENCODE_READONLY_CONFIG_CONTENT);
 
     // opencode 纯文本兼容
     const { client: opencodePlainClient } = createMockClient('opencode', [
@@ -1000,17 +1007,27 @@ describe('9 款 CLI 命令构造、输出剥壳与 CliAgentModelClient 完整闭
     });
     expect(posixKillCalls).toEqual([[-4242, 'SIGTERM']]);
 
-    // 2. 验证 defaultKillProcessTree 在 Windows 使用 taskkill /T /F /PID
+    // 2. 验证 defaultKillProcessTree 在 Windows 先等待 taskkill /T /F /PID 结束再回退 child.kill('SIGKILL')
+    const order: string[] = [];
     const winTaskkillCalls: Array<{ command: string; args: string[] }> = [];
-    const fakeWinChild = { pid: 5353, kill: vi.fn() } as unknown as ChildProcessWithoutNullStreams;
-    defaultKillProcessTree(fakeWinChild, 'SIGKILL', {
+    const fakeWinChild = {
+      pid: 5353,
+      kill: vi.fn(() => {
+        order.push('child.kill');
+        return true;
+      })
+    } as unknown as ChildProcessWithoutNullStreams;
+    await defaultKillProcessTree(fakeWinChild, 'SIGTERM', {
       platform: 'win32',
-      spawnTaskkillImpl: (command, args) => {
+      spawnTaskkillImpl: async (command, args) => {
         winTaskkillCalls.push({ command, args: [...args] });
+        await new Promise((r) => setTimeout(r, 20));
+        order.push('taskkill.done');
       }
     });
     expect(winTaskkillCalls).toEqual([{ command: 'taskkill', args: ['/T', '/F', '/PID', '5353'] }]);
     expect(fakeWinChild.kill).toHaveBeenCalledWith('SIGKILL');
+    expect(order).toEqual(['taskkill.done', 'child.kill']);
 
     // 3. 验证 POSIX 下 spawn 启用 detached: true
     const { client: detachedClient, calls: detachedCalls } = createMockClient('kimi', [
@@ -1204,9 +1221,10 @@ describe('9 款 CLI 命令构造、输出剥壳与 CliAgentModelClient 完整闭
     expect(probeRes.ok).toBe(false);
     expect(probeRes.errorMessage).toBe('当前平台不支持直接启动该脚本格式');
 
-    // 2. Windows npm .cmd shim 安全解析为 node + .js 入口
+    // 2. Windows npm .cmd shim：优先查找 PATH 中外部 node.exe；找不到而回退 process.execPath 时必须注入 ELECTRON_RUN_AS_NODE=1
     const shimPath = 'C:\\Users\\example\\AppData\\Roaming\\npm\\codex.cmd';
     const targetJs = 'C:\\Users\\example\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js';
+    const externalNode = 'C:\\Program Files\\nodejs\\node.exe';
     const npmShimBody = '@ECHO off\r\n"%dp0%\\node.exe"  "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n';
     const resolvedJs = resolveWindowsCmdShimTarget(shimPath, {
       readFileSyncImpl: () => npmShimBody,
@@ -1214,17 +1232,82 @@ describe('9 款 CLI 命令构造、输出剥壳与 CliAgentModelClient 完整闭
     });
     expect(resolvedJs).toBe(targetJs);
 
-    const preparedOk = prepareSpawnTarget(shimPath, ['--version'], {
+    // 2a. PATH 中存在外部 node.exe：直接使用外部 node.exe，无需 ELECTRON_RUN_AS_NODE
+    const preparedWithExternalNode = prepareSpawnTarget(shimPath, ['--version'], {
       platform: 'win32',
-      nodeExecPath: 'C:\\Program Files\\nodejs\\node.exe',
+      env: { PATH: 'C:\\Program Files\\nodejs;C:\\Windows\\System32' },
+      nodeExecPath: 'C:\\Program Files\\FamilyHealth\\FamilyHealth.exe',
+      readFileSyncImpl: () => npmShimBody,
+      statSyncImpl: createFakeFileStatMap({
+        [targetJs]: { isFile: true, mode: 0o644 },
+        [externalNode]: { isFile: true, mode: 0o755 }
+      })
+    });
+    expect(preparedWithExternalNode).toEqual({
+      ok: true,
+      command: externalNode,
+      args: [targetJs, '--version']
+    });
+
+    // 2b. PATH 中找不到 node.exe，回退到 Electron 宿主 .exe 时必须注入 ELECTRON_RUN_AS_NODE: '1'
+    const electronHost = 'C:\\Program Files\\FamilyHealth\\FamilyHealth.exe';
+    const preparedFallbackElectron = prepareSpawnTarget(shimPath, ['--version'], {
+      platform: 'win32',
+      env: { PATH: 'C:\\Windows\\System32' },
+      nodeExecPath: electronHost,
       readFileSyncImpl: () => npmShimBody,
       statSyncImpl: createFakeFileStatMap({ [targetJs]: { isFile: true, mode: 0o644 } })
     });
-    expect(preparedOk).toEqual({
+    expect(preparedFallbackElectron).toEqual({
       ok: true,
-      command: 'C:\\Program Files\\nodejs\\node.exe',
-      args: [targetJs, '--version']
+      command: electronHost,
+      args: [targetJs, '--version'],
+      envPatch: { ELECTRON_RUN_AS_NODE: '1' }
     });
+
+    // 验证 defaultProbeExecutable 与 spawnCliOnce 均会把 ELECTRON_RUN_AS_NODE='1' 注入到子进程 env
+    const probeSpawned = createScriptedSpawn([{ stdout: 'codex-cli 0.114.0' }]);
+    const probeFallbackRes = await defaultProbeExecutable(shimPath, ['--version'], {
+      platform: 'win32',
+      env: { PATH: 'C:\\Windows\\System32' },
+      timeoutMs: 1_000,
+      nodeExecPath: electronHost,
+      readFileSyncImpl: () => npmShimBody,
+      statSyncImpl: createFakeFileStatMap({ [targetJs]: { isFile: true, mode: 0o644 } }),
+      spawnImpl: probeSpawned.spawnImpl
+    });
+    expect(probeFallbackRes.ok).toBe(true);
+    expect(probeFallbackRes.version).toBe('0.114.0');
+    expect(probeSpawned.calls[0]!.command).toBe(electronHost);
+    expect(probeSpawned.calls[0]!.options.env?.ELECTRON_RUN_AS_NODE).toBe('1');
+
+    const runSpawned = createScriptedSpawn([{ writeOutFileContent: '{"ok": true, "source": "win-shim"}' }]);
+    const winClient = new CliAgentModelClient({
+      cliId: 'codex',
+      executablePath: shimPath,
+      spawnImpl: runSpawned.spawnImpl,
+      probeImpl: async () => ({ ok: true, version: '0.114.0', exitCode: 0 }),
+      resolveOptions: {
+        platform: 'win32',
+        homeDir: 'C:\\Users\\example',
+        env: { PATH: 'C:\\Windows\\System32', USERPROFILE: 'C:\\Users\\example', APPDATA: 'C:\\Users\\example\\AppData\\Roaming' },
+        nodeExecPath: electronHost,
+        readFileSyncImpl: () => npmShimBody,
+        statSyncImpl: createFakeFileStatMap({
+          [shimPath]: { isFile: true, mode: 0o644 },
+          [targetJs]: { isFile: true, mode: 0o644 }
+        })
+      }
+    });
+    const winRes = await winClient.generateStructured({
+      purpose: 'review',
+      systemPrompt: 's',
+      userPrompt: 'u',
+      schema: SimpleSchema
+    });
+    expect(winRes.data).toEqual({ ok: true, source: 'win-shim' });
+    expect(runSpawned.calls[0]!.command).toBe(electronHost);
+    expect(runSpawned.calls[0]!.options.env?.ELECTRON_RUN_AS_NODE).toBe('1');
 
     // 3. 无法安全解析的非 Node .cmd/.bat 返回结构化失败，避免 shell:false 直接 EINVAL
     const preparedBad = prepareSpawnTarget('C:\\Users\\example\\custom.bat', ['--version'], {
@@ -1233,6 +1316,39 @@ describe('9 款 CLI 命令构造、输出剥壳与 CliAgentModelClient 完整闭
       statSyncImpl: createFakeFileStatMap({})
     });
     expect(preparedBad.ok).toBe(false);
+  });
+
+  it('回归 Codex #14/#7：extractProbeVersion 无语义版本号返回 null；超时/取消父进程先退也补发进程组 SIGKILL', async () => {
+    // 1. 无语义版本号时不原样透传输出文本
+    expect(extractProbeVersion('Welcome to MyTool CLI (no version info)', '')).toBeNull();
+    expect(extractProbeVersion('codex-cli v0.114.0-beta.1', '')).toBe('0.114.0-beta.1');
+
+    // 2. 取消时即便父进程收到 SIGTERM 立刻退出（尚未到 killGraceMs），收尾前仍补发一次 SIGKILL 清场防竞态
+    const killSignals: NodeJS.Signals[] = [];
+    const controller = new AbortController();
+    const { client } = createMockClient(
+      'iflow',
+      [{ delayMs: 2_000, stdout: '{"ok": true, "source": "late"}' }],
+      {
+        killGraceMs: 500,
+        killProcessTreeImpl: (child, signal) => {
+          killSignals.push(signal);
+          child.kill(signal);
+        }
+      }
+    );
+
+    const pending = client.generateStructured({
+      purpose: 'assess',
+      systemPrompt: 's',
+      userPrompt: 'u',
+      signal: controller.signal,
+      schema: SimpleSchema
+    });
+    setTimeout(() => controller.abort(), 20);
+
+    await expect(pending).rejects.toMatchObject({ code: 'fatal', retryable: false });
+    expect(killSignals).toEqual(['SIGTERM', 'SIGKILL']);
   });
 
   it('回归 Codex #7：多字节 UTF-8 中文在两个 Buffer 边界切开时零 \\uFFFD 乱码', async () => {

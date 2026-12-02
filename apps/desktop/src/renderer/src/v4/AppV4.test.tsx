@@ -1455,9 +1455,19 @@ describe('AppV4 温暖卡片壳层、临床叙事、原图对照微调与知情�
     expect(modelInput.value).toBe('custom-vision-model-2026');
     expect(screen.queryByText(/属于纯文本模型，无法直接读取体检图片或扫描件/)).toBeNull();
 
-    // 点击腾讯混元 (TokenHub) 验证 hy4-flash 默认模型，再点击阿里云通义千问并选择推荐模型胶囊
+    // 点击腾讯混元 (TokenHub) 验证 hy4-flash / hy4，百度千帆验证 ernie-4.5-turbo-vl，硅基流动验证移除 GLM-4.6V
     fireEvent.click(screen.getByRole('button', { name: /腾讯混元 \(TokenHub\)/ }));
     expect(modelInput.value).toBe('hy4-flash');
+    fireEvent.click(screen.getByRole('button', { name: /Hunyuan HY4.*旗舰多模态通用模型/ }));
+    expect(modelInput.value).toBe('hy4');
+
+    fireEvent.click(screen.getByRole('button', { name: /百度千帆/ }));
+    fireEvent.click(screen.getByRole('button', { name: /ERNIE 4\.5 Turbo VL/ }));
+    expect(modelInput.value).toBe('ernie-4.5-turbo-vl');
+
+    fireEvent.click(screen.getByRole('button', { name: /硅基流动 SiliconFlow/ }));
+    expect(modelInput.value).toBe('Qwen/Qwen3-VL-32B-Instruct');
+    expect(screen.queryByRole('button', { name: /GLM-4\.6V/ })).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: /阿里云通义千问（百炼）/ }));
     expect(modelInput.value).toBe('qwen3.5-plus');

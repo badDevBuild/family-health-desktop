@@ -464,11 +464,11 @@ export const AI_HTTP_PROVIDER_PRESETS: readonly AiHttpProviderPreset[] = [
         maxOutputTokens: 16384
       },
       {
-        id: 'hy3-preview',
-        label: 'Hunyuan HY3 Preview',
-        tagline: '兼容多模态视觉版',
+        id: 'hy4',
+        label: 'Hunyuan HY4',
+        tagline: '旗舰多模态通用模型',
         vision: true,
-        maxOutputTokens: 8192
+        maxOutputTokens: 16384
       }
     ]
   },
@@ -494,9 +494,9 @@ export const AI_HTTP_PROVIDER_PRESETS: readonly AiHttpProviderPreset[] = [
         maxOutputTokens: 8192
       },
       {
-        id: 'ernie-4.5-vl-424b-a47b',
-        label: 'ERNIE 4.5 VL 旗舰',
-        tagline: '复杂多页体检报告视觉版',
+        id: 'ernie-4.5-turbo-vl',
+        label: 'ERNIE 4.5 Turbo VL',
+        tagline: '多模态高速视觉备选版',
         vision: true,
         maxOutputTokens: 8192
       }
@@ -530,13 +530,6 @@ export const AI_HTTP_PROVIDER_PRESETS: readonly AiHttpProviderPreset[] = [
         tagline: '轻量低成本多模态体验',
         vision: true,
         maxOutputTokens: 8192
-      },
-      {
-        id: 'zai-org/GLM-4.6V',
-        label: 'GLM-4.6V（硅基流动）',
-        tagline: '高清长图与复杂表单视觉版',
-        vision: true,
-        maxOutputTokens: 16384
       }
     ]
   },

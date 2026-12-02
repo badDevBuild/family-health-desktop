@@ -370,7 +370,7 @@ function mentionsDegradableOptionalParam(lowerText: string, detailSearchTarget =
   );
 }
 
-/** 从服务端 400/422 报错文本中解析明示的输出 token 上限并钳位到 [256, 65536] */
+/** 从服务端 400/422 报错文本中解析明示的输出 token 上限（保留 >= 1 的真实上限，上限封顶 65536） */
 export function extractServerMaxOutputTokens(errText: string): number | null {
   const patterns: readonly RegExp[] = [
     // range [1, 4096] / valid range (0, 8192] / between 1 and 4096
@@ -394,11 +394,38 @@ export function extractServerMaxOutputTokens(errText: string): number | null {
     const rawNum = match?.[1];
     if (!rawNum) continue;
     const parsed = Number.parseInt(rawNum.replaceAll(',', ''), 10);
-    if (Number.isFinite(parsed) && parsed > 0) {
-      return Math.min(65_536, Math.max(256, parsed));
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      return Math.min(65_536, parsed);
     }
   }
   return null;
+}
+
+/** 识别显式上下文超限报错（优先级高于任何 400/422 可选参数降级重试） */
+function isExplicitContextTooLargeError(bodyText: string): boolean {
+  const lower = bodyText.toLowerCase();
+  try {
+    const parsed = JSON.parse(bodyText) as Record<string, unknown>;
+    if (parsed && typeof parsed === 'object' && parsed.error && typeof parsed.error === 'object') {
+      const errObj = parsed.error as Record<string, unknown>;
+      const errCode = typeof errObj.code === 'string' ? errObj.code.toLowerCase() : '';
+      if (errCode === 'context_length_exceeded' || errCode === 'context_too_large') {
+        return true;
+      }
+    }
+  } catch {
+    // 非 JSON 响应体继续按关键字判断
+  }
+  return (
+    lower.includes('context_length_exceeded')
+    || lower.includes('context_too_large')
+    || lower.includes('context_length')
+    || lower.includes('maximum context')
+    || lower.includes('prompt is too long')
+    || lower.includes('too many tokens')
+    || lower.includes('memory guard')
+    || lower.includes('reduce context length')
+  );
 }
 
 /** 检测上游报错是否属于纯文本模型误传图片/不支持多模态输入（避免误伤可选参数报错） */
@@ -541,8 +568,10 @@ function classifyProviderErrorPayload(
   if (
     httpStatus === 413
     || errCode === 'context_length_exceeded'
+    || errCode === 'context_too_large'
     || (errType === 'invalid_request_error' && (msg.includes('token') || msg.includes('context') || msg.includes('too large')))
     || msg.includes('context_length')
+    || msg.includes('context_too_large')
     || msg.includes('maximum context')
     || msg.includes('too many tokens')
     || msg.includes('prompt is too long')
@@ -641,6 +670,7 @@ export function classifyHttpFailure(status: number, bodyText: string, headers: H
   if (
     status === 413
     || lower.includes('context_length')
+    || lower.includes('context_too_large')
     || lower.includes('maximum context')
     || lower.includes('too many tokens')
     || lower.includes('prompt is too long')
@@ -885,7 +915,12 @@ export function buildProtocolPayload(params: {
   };
 }
 
-/** 检测 HTTP 400/422 响应体是否因可选参数不兼容导致，并返回降级后的参数标志 */
+type ParameterDegradationDecision =
+  | { kind: 'degrade'; next: PayloadDegradationOptions }
+  | { kind: 'fatal_output_cap_too_small' }
+  | null;
+
+/** 检测 HTTP 400/422 响应体是否因可选参数不兼容导致，并返回降级后的参数标志或过小上限终止信号 */
 function computeParameterDegradation(params: {
   bodyText: string;
   protocol: DirectApiProtocol;
@@ -893,7 +928,7 @@ function computeParameterDegradation(params: {
   currentDegradation: PayloadDegradationOptions;
   hasImages: boolean;
   requestedMaxOutputTokens: number;
-}): PayloadDegradationOptions | null {
+}): ParameterDegradationDecision {
   const { bodyText, protocol, capabilities, currentDegradation, hasImages, requestedMaxOutputTokens } = params;
   const lower = bodyText.toLowerCase();
   const detailSearchTarget = extractDetailSearchTarget(bodyText, lower);
@@ -975,6 +1010,10 @@ function computeParameterDegradation(params: {
   }
   if (mentionsMaxTokens) {
     const serverCap = extractServerMaxOutputTokens(bodyText);
+    if (serverCap !== null && serverCap < 256) {
+      // 服务端明示输出上限小于 256，无法承载结构化报告，直接终止不再盲目抬高重发
+      return { kind: 'fatal_output_cap_too_small' };
+    }
     const loweredCap = serverCap !== null
       ? Math.min(serverCap, Math.max(256, sentMaxOutputTokens - 1))
       : (sentMaxOutputTokens > DEGRADED_MAX_OUTPUT_TOKENS
@@ -986,7 +1025,7 @@ function computeParameterDegradation(params: {
     }
   }
 
-  return changed ? next : null;
+  return changed ? { kind: 'degrade', next } : null;
 }
 
 interface ParsedProtocolResult {
@@ -1402,9 +1441,9 @@ export class DirectHttpModelClient implements ModelClient {
 
         if (!response.ok) {
           const errText = await response.text().catch(() => '');
-          // HTTP 400/422 且响应体提及不兼容可选参数时，记录降级标志并自动重试 1 次
-          if (!hasDegradedParams && (response.status === 400 || response.status === 422)) {
-            const nextDegradation = computeParameterDegradation({
+          // 显式上下文超限优先于任何 400/422 可选参数降级，直接抛 context_too_large 严禁第 2 次重试
+          if ((response.status === 400 || response.status === 422) && !isExplicitContextTooLargeError(errText) && !hasDegradedParams) {
+            const decision = computeParameterDegradation({
               bodyText: errText,
               protocol: this.config.protocol,
               capabilities,
@@ -1412,9 +1451,18 @@ export class DirectHttpModelClient implements ModelClient {
               hasImages: encodedImages.length > 0,
               requestedMaxOutputTokens
             });
-            if (nextDegradation) {
+            if (decision?.kind === 'fatal_output_cap_too_small') {
+              throw new ModelError({
+                code: 'fatal',
+                retryable: false,
+                httpStatus: response.status,
+                httpCallsMade,
+                safeMessage: '当前模型允许的输出上限过小，无法完成结构化报告整理'
+              });
+            }
+            if (decision?.kind === 'degrade') {
               hasDegradedParams = true;
-              activeDegradation = nextDegradation;
+              activeDegradation = decision.next;
               return { kind: 'retry_degraded' };
             }
           }

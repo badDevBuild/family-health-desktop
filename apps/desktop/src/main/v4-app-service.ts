@@ -39,6 +39,7 @@ import {
   type V4Result
 } from '@contracts';
 import {
+  clearCliProbeCache,
   CliAgentModelClient,
   detectInstalledClis,
   DirectHttpModelClient,
@@ -206,27 +207,34 @@ function extractOpenCodeProviders(cfg: {
   return [...providers].sort();
 }
 
-/** 构造用于知情同意校验的精确接收方端点键（HTTP 保持原 canonicalEndpointKey，CLI 额外绑定自定义可执行路径与 OpenCode 上游 provider） */
-function buildConsentEndpointKey(cfg: {
-  protocol: V4ApiProtocol;
-  baseUrl: string;
-  model?: string | null;
-  assessModel?: string | null;
-  reviewModel?: string | null;
-  cliExecutablePath?: string | null;
-}): string {
+/** 构造用于知情同意校验的精确接收方端点键（HTTP 保持原 canonicalEndpointKey，CLI 额外绑定显式或自动探测的可执行路径摘要与 OpenCode 上游 provider） */
+function buildConsentEndpointKey(
+  cfg: {
+    protocol: V4ApiProtocol;
+    baseUrl: string;
+    model?: string | null;
+    assessModel?: string | null;
+    reviewModel?: string | null;
+    cliExecutablePath?: string | null;
+  },
+  detectedClis?: readonly V4DetectedCliView[]
+): string {
   const baseKey = canonicalEndpointKey(cfg.protocol, cfg.baseUrl);
   if (cfg.protocol !== 'cli_agent') {
     return baseKey;
   }
   const suffixes: string[] = [];
-  const trimmedExecPath = cfg.cliExecutablePath?.trim() ?? '';
-  if (trimmedExecPath) {
-    const normalizedExecPath = trimmedExecPath.replace(/\\/g, '/');
+  const cliId = parseCliProviderFromBaseUrl(cfg.baseUrl);
+  const explicitExecPath = cfg.cliExecutablePath?.trim() ?? '';
+  const detectedExecPath = !explicitExecPath && cliId
+    ? (detectedClis?.find((item) => item.id === cliId)?.executablePath?.trim() ?? '')
+    : '';
+  const effectiveExecPath = explicitExecPath || detectedExecPath;
+  if (effectiveExecPath) {
+    const normalizedExecPath = effectiveExecPath.replace(/\\/g, '/');
     const pathHash = createHash('sha256').update(normalizedExecPath).digest('hex').slice(0, 16);
     suffixes.push(`bin=${pathHash}`);
   }
-  const cliId = parseCliProviderFromBaseUrl(cfg.baseUrl);
   if (cliId === 'opencode') {
     const providers = extractOpenCodeProviders(cfg);
     if (providers.length > 0) {
@@ -619,10 +627,21 @@ export class V4AppService {
     return this.vaultSecrets.getApiKey(buildVaultProviderKey(protocol, baseUrl));
   }
 
+  private resolveConsentEndpointKey(cfg: {
+    protocol: V4ApiProtocol;
+    baseUrl: string;
+    model?: string | null;
+    assessModel?: string | null;
+    reviewModel?: string | null;
+    cliExecutablePath?: string | null;
+  }): string {
+    return buildConsentEndpointKey(cfg, this.detectedClisCache);
+  }
+
   private buildAiSettingsView(): V4AiSettingsView {
     const cfg = this.getStoredAiConfig();
     const consent = this.scrubLegacyConsentCredential();
-    const currentEndpoint = buildConsentEndpointKey(cfg);
+    const currentEndpoint = this.resolveConsentEndpointKey(cfg);
     const hasStoredApiKey = cfg.protocol === 'cli_agent'
       ? false
       : Boolean(this.getStoredApiKeyForConfig(cfg.protocol, cfg.baseUrl));
@@ -1332,10 +1351,19 @@ export class V4AppService {
     return { ok: true, data: this.buildAiSettingsView() };
   }
 
-  /** 异步获取模型设置：若本机 CLI 探测尚在进行或缓存过期则等待刷新完成后再返回最新状态 */
-  async getAiSettingsAsync(): Promise<V4Result<V4AiSettingsView>> {
+  /** 异步获取模型设置：支持绕过 30s 缓存并复用进行中的本机 CLI 探测，返回最新检测状态 */
+  async getAiSettingsAsync(options?: { forceCliRefresh?: boolean }): Promise<V4Result<V4AiSettingsView>> {
     if (this.cliDetector) {
-      await this.refreshDetectedClisAsync(false);
+      if (options?.forceCliRefresh) {
+        if (this.cliRefreshPromise) {
+          await this.cliRefreshPromise;
+        } else {
+          clearCliProbeCache();
+          await this.refreshDetectedClisAsync(true);
+        }
+      } else {
+        await this.refreshDetectedClisAsync(false);
+      }
     }
     return this.getAiSettings();
   }
@@ -1431,7 +1459,7 @@ export class V4AppService {
       lastTestMessage,
       lastTestLatencyMs
     };
-    const nextEndpointKey = buildConsentEndpointKey(nextCfg);
+    const nextEndpointKey = this.resolveConsentEndpointKey(nextCfg);
     const prevProviderSecret = isCli ? null : this.vaultSecrets.getApiKey(providerKey);
     const prevLegacySecret = !isCli && legacyKey && legacyKey !== providerKey
       ? this.vaultSecrets.getApiKey(legacyKey)
@@ -1486,7 +1514,7 @@ export class V4AppService {
       // 提交前在事务内重新读取当前配置，避免异步连接测速交错导致基于过期配置误保留旧知情同意
       commitStoredCfg = this.store.jobs.getSetting<StoredAiConfig>(AI_SETTINGS_KEY);
       const prevEndpointKey = commitStoredCfg?.configured
-        ? buildConsentEndpointKey(commitStoredCfg)
+        ? this.resolveConsentEndpointKey(commitStoredCfg)
         : null;
       const prevRecipient = commitStoredCfg?.configured ? commitStoredCfg.recipientLabel : null;
       if (prevEndpointKey !== nextEndpointKey || prevRecipient !== nextCfg.recipientLabel) {
@@ -1550,7 +1578,7 @@ export class V4AppService {
       return fail('INVALID_CLI_PROVIDER', '当前已保存的本机 CLI 地址不受支持，请在模型设置中重新选择');
     }
 
-    const currentEndpointKey = buildConsentEndpointKey(cfg);
+    const currentEndpointKey = this.resolveConsentEndpointKey(cfg);
     const effectiveKey = isCli
       ? ''
       : (this.getStoredApiKeyForConfig(cfg.protocol, cfg.baseUrl)
@@ -1578,7 +1606,7 @@ export class V4AppService {
       || consent.endpointKey !== currentEndpointKey
     ) {
       const safeConsentUrl = sanitizeEndpointUrlForDisplay(cfg.baseUrl);
-      const safeConsentKey = buildConsentEndpointKey({ ...cfg, baseUrl: safeConsentUrl });
+      const safeConsentKey = this.resolveConsentEndpointKey({ ...cfg, baseUrl: safeConsentUrl });
       return fail(
         'CONSENT_REQUIRED',
         `即将向“${cfg.recipientLabel}”（${safeConsentUrl}）发送健康资料进行解读，请先确认知情同意`,

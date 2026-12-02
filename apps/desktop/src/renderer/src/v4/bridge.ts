@@ -377,19 +377,49 @@ function createPreviewBridge(): HealthDesktopV4Bridge {
 
   let consentedEndpointKey: string | null = null;
 
+  const extractOpenCodeProviders = (settings: {
+    model?: string | null;
+    assessModel?: string | null;
+    reviewModel?: string | null;
+  }): string[] => {
+    const providers = new Set<string>();
+    for (const raw of [settings.model, settings.assessModel, settings.reviewModel]) {
+      const trimmed = raw?.trim() ?? '';
+      const slashIdx = trimmed.indexOf('/');
+      if (slashIdx > 0) {
+        const provider = trimmed.slice(0, slashIdx).trim().toLowerCase();
+        if (provider) providers.add(provider);
+      }
+    }
+    return [...providers].sort();
+  };
+
   const computeConsentEndpointKey = (settings: {
     protocol: V4AiSettingsView['protocol'];
     baseUrl: string;
-    model: string;
+    model?: string | null;
+    assessModel?: string | null;
+    reviewModel?: string | null;
     cliExecutablePath?: string | null;
   }): string => {
     const trimmedUrl = settings.baseUrl.trim();
     if (settings.protocol === 'cli_agent' || /^cli:\/\//i.test(trimmedUrl)) {
       const cliId = parseCliProviderFromBaseUrl(trimmedUrl);
-      const canonicalCliUrl = cliId ? `cli://${cliId}` : trimmedUrl.replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase();
-      const execPart = (settings.cliExecutablePath ?? '').trim();
-      const modelPart = cliId === 'opencode' ? settings.model.trim() : '';
-      return `v4:cli_agent:${canonicalCliUrl}|exec=${execPart}|model=${modelPart}`;
+      const baseKey = cliId
+        ? `v4:cli_agent:cli://${cliId}`
+        : `v4:cli_agent:${trimmedUrl.replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase()}`;
+      const suffixes: string[] = [];
+      const trimmedExecPath = (settings.cliExecutablePath ?? '').trim();
+      if (trimmedExecPath) {
+        suffixes.push(`exec=${trimmedExecPath.replace(/\\/g, '/')}`);
+      }
+      if (cliId === 'opencode') {
+        const providers = extractOpenCodeProviders(settings);
+        if (providers.length > 0) {
+          suffixes.push(`provider=${providers.join(',')}`);
+        }
+      }
+      return suffixes.length > 0 ? `${baseKey}|${suffixes.join('|')}` : baseKey;
     }
     try {
       const parsed = new URL(trimmedUrl);
@@ -650,24 +680,20 @@ function createPreviewBridge(): HealthDesktopV4Bridge {
       return { ok: true, data: actions.find((a) => a.id === input.actionId)! };
     },
     async processAll(input) {
-      const currentEndpointKey = computeConsentEndpointKey(aiSettings);
-      const currentRecipient = aiSettings.recipientLabel.trim();
-      if (input?.consentAcceptedRecipient) {
-        const acceptedRecipient = input.consentAcceptedRecipient.trim();
-        const acceptedKey = input.consentAcceptedEndpointKey?.trim();
-        if (
-          acceptedRecipient === currentRecipient
-          && (!acceptedKey || acceptedKey === currentEndpointKey)
-        ) {
-          aiSettings = { ...aiSettings, consentedRecipient: acceptedRecipient };
-          consentedEndpointKey = acceptedKey || currentEndpointKey;
-        }
+      const expectedEndpointKey = computeConsentEndpointKey(aiSettings);
+      const expectedRecipient = aiSettings.recipientLabel;
+      if (
+        input?.consentAcceptedRecipient === expectedRecipient
+        && input?.consentAcceptedEndpointKey === expectedEndpointKey
+      ) {
+        aiSettings = { ...aiSettings, consentedRecipient: expectedRecipient };
+        consentedEndpointKey = expectedEndpointKey;
       }
       if (
         !aiSettings.consentedRecipient
-        || aiSettings.consentedRecipient.trim() !== currentRecipient
+        || aiSettings.consentedRecipient !== expectedRecipient
         || !consentedEndpointKey
-        || consentedEndpointKey !== currentEndpointKey
+        || consentedEndpointKey !== expectedEndpointKey
       ) {
         return {
           ok: false,
@@ -677,7 +703,7 @@ function createPreviewBridge(): HealthDesktopV4Bridge {
             retryable: false,
             recipientLabel: aiSettings.recipientLabel,
             endpointUrl: aiSettings.baseUrl,
-            endpointKey: currentEndpointKey
+            endpointKey: expectedEndpointKey
           }
         };
       }
@@ -689,13 +715,15 @@ function createPreviewBridge(): HealthDesktopV4Bridge {
     },
     async saveAndTestAiSettings(input) {
       const prevEndpointKey = computeConsentEndpointKey(aiSettings);
-      const prevRecipient = aiSettings.recipientLabel.trim();
+      const prevRecipient = aiSettings.recipientLabel;
       const nextCliPath = input.protocol === 'cli_agent' ? (input.cliExecutablePath?.trim() || null) : null;
       const nextRecipient = (input.recipientLabel?.trim() || inferProviderRecipientLabel(input.protocol, input.baseUrl)).trim();
       const nextEndpointKey = computeConsentEndpointKey({
         protocol: input.protocol,
         baseUrl: input.baseUrl,
         model: input.model,
+        assessModel: input.assessModel ?? null,
+        reviewModel: input.reviewModel ?? null,
         cliExecutablePath: nextCliPath
       });
       const sameEndpoint = prevEndpointKey === nextEndpointKey;

@@ -1220,11 +1220,11 @@ describe('V4AppService 主进程薄服务：加密存 Key、知情同意门禁�
         data: { protocol: 'cli_agent', baseUrl: 'cli://claude' }
       });
 
-      // 7. 新目录端点（TokenHub hy4-flash / DeepSeek deepseek-v4-pro / Gemini gemini-4-carbon）接收方推导与兼容旧库缺失 cliExecutablePath
+      // 7. 新目录端点（TokenHub hy4 / 百度千帆 ernie-4.5-turbo-vl / DeepSeek deepseek-v4-pro / Gemini gemini-4-carbon）接收方推导与兼容旧库缺失 cliExecutablePath
       const tokenHubSave = await svc.saveAndTestAiSettings({
         protocol: 'openai_compatible',
         baseUrl: 'https://tokenhub.tencentmaas.com/v1',
-        model: 'hy4-flash',
+        model: 'hy4',
         assessModel: 'deepseek-v4-pro',
         reviewModel: 'gemini-4-carbon',
         concurrency: 2,
@@ -1234,7 +1234,21 @@ describe('V4AppService 主进程薄服务：加密存 Key、知情同意门禁�
       expect(tokenHubSave.ok).toBe(true);
       if (tokenHubSave.ok) {
         expect(tokenHubSave.data.recipientLabel).toBe('腾讯云 TokenHub API');
-        expect(tokenHubSave.data.model).toBe('hy4-flash');
+        expect(tokenHubSave.data.model).toBe('hy4');
+      }
+
+      const qianfanSave = await svc.saveAndTestAiSettings({
+        protocol: 'openai_compatible',
+        baseUrl: 'https://qianfan.baidubce.com/v2',
+        model: 'ernie-4.5-turbo-vl',
+        concurrency: 2,
+        apiKey: 'qianfan-test-key',
+        runConnectionTest: false
+      });
+      expect(qianfanSave.ok).toBe(true);
+      if (qianfanSave.ok) {
+        expect(qianfanSave.data.recipientLabel).toBe('百度千帆 API');
+        expect(qianfanSave.data.model).toBe('ernie-4.5-turbo-vl');
       }
 
       svc.store.jobs.setSetting('ai_connection_v4', {
@@ -1260,33 +1274,67 @@ describe('V4AppService 主进程薄服务：加密存 Key、知情同意门禁�
     }
   });
 
-  it('延迟返回的异步 cliDetector 不阻塞同步 bootstrap/getAiSettings，getAiSettingsAsync 复用首次探测并等待最新结果', async () => {
+  it('延迟返回的异步 cliDetector 不阻塞同步 bootstrap/getAiSettings，forceCliRefresh 复用在飞探测、绕过 30s 缓存，且自动发现可执行文件变更强制重签知情同意', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'v4-app-svc-async-cli-'));
     tempDirs.push(dir);
-    let resolveDetect!: (list: Array<{
+    type CliList = Array<{
       id: 'codex' | 'antigravity';
       label: string;
       installed: boolean;
       executablePath: string | null;
       version: string | null;
       diagnostic: string | null;
-    }>) => void;
+    }>;
+    let resolveFirstDetect!: (list: CliList) => void;
     let detectCount = 0;
+    let nextDetectedCodexPath = '/usr/local/bin/codex';
+    let nextDetectedCodexVersion = '0.160.1';
 
     const svc = new V4AppService({
       workspaceDir: join(dir, 'workspace'),
       secretsDir: join(dir, 'secrets'),
       safeStorage: null,
+      clientFactory: (cfg) => ({
+        channelKey: `${cfg.protocol}:${cfg.baseUrl}`,
+        recipient: cfg.recipient,
+        defaultConcurrency: cfg.concurrency,
+        async checkConnection() {
+          return { ok: true, latencyMs: 5, recipient: cfg.recipient, modelId: cfg.model || 'default', message: 'ok' };
+        },
+        async generateStructured<T>(req: StructuredRequest<T>) {
+          return { data: req.schema.parse({}), modelId: cfg.model || 'default', latencyMs: 5, httpCallsMade: 1 };
+        }
+      }),
       cliDetector: () => {
         detectCount += 1;
-        return new Promise((resolve) => {
-          resolveDetect = resolve;
-        });
+        if (detectCount === 1) {
+          return new Promise<CliList>((resolve) => {
+            resolveFirstDetect = resolve;
+          });
+        }
+        return Promise.resolve([
+          {
+            id: 'codex',
+            label: 'Codex CLI',
+            installed: true,
+            executablePath: nextDetectedCodexPath,
+            version: nextDetectedCodexVersion,
+            diagnostic: null
+          },
+          {
+            id: 'antigravity',
+            label: 'Antigravity CLI',
+            installed: true,
+            executablePath: '/usr/local/bin/agy',
+            version: '1.2.0',
+            diagnostic: null
+          }
+        ]);
       }
     });
 
     try {
-      // 首次探测尚未返回时，同步 bootstrap/getAiSettings 立即返回默认 9 项（installed: false）
+      // 1. 首次探测尚未返回时，同步 bootstrap/getAiSettings 立即返回默认 9 项（installed: false）
       const boot = svc.bootstrap('darwin', '0.1.0');
       expect(boot.ok).toBe(true);
       if (boot.ok) {
@@ -1294,16 +1342,16 @@ describe('V4AppService 主进程薄服务：加密存 Key、知情同意门禁�
         expect(boot.data.aiSettings.detectedClis?.every((c) => !c.installed)).toBe(true);
       }
 
-      // getAiSettingsAsync 复用构造时已在运行中的首次探测（不重复触发）并等待最新结果
-      const asyncPending = svc.getAiSettingsAsync();
+      // 2. 在飞探测期间调用 getAiSettingsAsync({ forceCliRefresh: true }) 复用进行中探测（不重复触发）
+      const asyncPending = svc.getAiSettingsAsync({ forceCliRefresh: true });
       expect(detectCount).toBe(1);
-      resolveDetect([
+      resolveFirstDetect([
         {
           id: 'codex',
           label: 'Codex CLI',
           installed: true,
-          executablePath: '/usr/local/bin/codex',
-          version: '0.160.1',
+          executablePath: nextDetectedCodexPath,
+          version: nextDetectedCodexVersion,
           diagnostic: null
         },
         {
@@ -1326,10 +1374,60 @@ describe('V4AppService 主进程薄服务：加密存 Key、知情同意门禁�
           ])
         );
       }
-      // 30s TTL 内再次调用命中缓存，不重复探测
+
+      // 3. 30s TTL 内普通调用命中缓存；forceCliRefresh: true 强制绕过 30s 缓存重新探测
       const cachedRes = await svc.getAiSettingsAsync();
       expect(cachedRes.ok).toBe(true);
       expect(detectCount).toBe(1);
+
+      // 4. 未手填 cliExecutablePath 保存 cli://codex，自动探测路径 /usr/local/bin/codex 纳入知情同意键（含 |bin= 摘要且无明文路径）
+      const saveAutoCli = await svc.saveAndTestAiSettings({
+        protocol: 'cli_agent',
+        baseUrl: 'cli://codex',
+        model: '',
+        concurrency: 2,
+        runConnectionTest: false
+      });
+      expect(saveAutoCli.ok).toBe(true);
+      const firstConsentNeed = svc.processAll({});
+      expect(firstConsentNeed.ok).toBe(false);
+      if (firstConsentNeed.ok) return;
+      expect(firstConsentNeed.error.code).toBe('CONSENT_REQUIRED');
+      expect(firstConsentNeed.error.endpointKey).toMatch(/^v4:cli_agent:cli:\/\/codex\|bin=[0-9a-f]{16}$/);
+      expect(firstConsentNeed.error.endpointKey).not.toContain('/usr/local/bin/codex');
+
+      const autoAccepted = svc.processAll({
+        consentAcceptedRecipient: firstConsentNeed.error.recipientLabel,
+        consentAcceptedEndpointKey: firstConsentNeed.error.endpointKey
+      });
+      expect(autoAccepted.ok).toBe(true);
+      await svc.waitForIdle();
+
+      // 未变化时再次触发不打断用户
+      expect(svc.processAll({}).ok).toBe(true);
+      await svc.waitForIdle();
+
+      // 5. 底层自动发现的 codex 路径变更后，forceCliRefresh: true 绕过 30s 缓存并触发重新签署 CONSENT_REQUIRED
+      nextDetectedCodexPath = '/opt/homebrew/bin/codex';
+      nextDetectedCodexVersion = '0.161.0';
+      const forcedRes = await svc.getAiSettingsAsync({ forceCliRefresh: true });
+      expect(forcedRes.ok).toBe(true);
+      expect(detectCount).toBeGreaterThanOrEqual(2);
+      if (forcedRes.ok) {
+        expect(forcedRes.data.detectedClis).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ id: 'codex', executablePath: '/opt/homebrew/bin/codex', version: '0.161.0' })
+          ])
+        );
+      }
+
+      const reconsentAfterAutoPathChange = svc.processAll({});
+      expect(reconsentAfterAutoPathChange.ok).toBe(false);
+      if (!reconsentAfterAutoPathChange.ok) {
+        expect(reconsentAfterAutoPathChange.error.code).toBe('CONSENT_REQUIRED');
+        expect(reconsentAfterAutoPathChange.error.endpointKey).toMatch(/^v4:cli_agent:cli:\/\/codex\|bin=[0-9a-f]{16}$/);
+        expect(reconsentAfterAutoPathChange.error.endpointKey).not.toBe(firstConsentNeed.error.endpointKey);
+      }
     } finally {
       svc.shutdown();
     }
