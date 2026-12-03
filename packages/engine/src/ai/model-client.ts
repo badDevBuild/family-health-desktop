@@ -51,7 +51,7 @@ export interface ModelTimeouts {
 }
 
 export interface StructuredRequest<T> {
-  purpose: 'extract' | 'assess' | 'review';
+  purpose: 'extract' | 'assess' | 'review' | 'normalize';
   systemPrompt: string;
   userPrompt: string;
   images?: readonly ModelImageInput[];

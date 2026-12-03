@@ -1,11 +1,12 @@
 import { useState } from 'react';
 import { CalendarClock, ChevronDown, Edit3 } from 'lucide-react';
-import type {
-  V4ClinicalFindingView,
-  V4LabResultView,
-  V4MemberDocumentSummaryView,
-  V4MemberNoteView,
-  V4MemberOverview
+import {
+  stripRedundantTrailingUnit,
+  type V4ClinicalFindingView,
+  type V4LabResultView,
+  type V4MemberDocumentSummaryView,
+  type V4MemberNoteView,
+  type V4MemberOverview
 } from '@contracts';
 import type { AttentionEditTarget } from './AttentionEditDrawer.js';
 import {
@@ -396,7 +397,7 @@ export function TimelineTab({ overview, onOpenEditDrawer }: TimelineTabProps) {
                           <div className="v4-kv-row">
                             {entry.abnormalLabs.slice(0, 5).map((lab) => (
                               <span key={lab.id} className="v4-pill v4-pill--attention">
-                                {lab.displayName}：{lab.valueText} {lab.unit ?? ''}
+                                {lab.displayName}：{stripRedundantTrailingUnit(lab.valueText, lab.unit)} {lab.unit ?? ''}
                               </span>
                             ))}
                             {entry.abnormalLabs.length > 5 && (
@@ -441,7 +442,7 @@ export function TimelineTab({ overview, onOpenEditDrawer }: TimelineTabProps) {
                                     {entry.labs.map((lab) => (
                                       <tr key={lab.id}>
                                         <td><strong>{lab.displayName}</strong></td>
-                                        <td>{lab.valueText} {lab.unit ?? ''}</td>
+                                        <td>{stripRedundantTrailingUnit(lab.valueText, lab.unit)} {lab.unit ?? ''}</td>
                                         <td>{lab.refText ?? '—'}</td>
                                         <td>
                                           <span className={`v4-pill ${abnormalFlagPillClass(lab.abnormalFlag, lab.needsAttention)}`}>

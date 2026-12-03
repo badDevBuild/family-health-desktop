@@ -24,6 +24,9 @@ export const EXTRACTION_SYSTEM_PROMPT = `你是家庭健康资料结构化提取
    - severityHint 仅限: normal | attention | urgent | unknown
    - 日期尽量归一为 YYYY-MM-DD（仅年月写 YYYY-MM），未印写 null。
    - patientName / organization / department 未印在画面上时必须填 null，不得自行猜测。
+   - valueText 只写纯数值（含比较符如 <0.05）或定性文本，不要把单位拼入 valueText（单位单独填 unit）。
+   - 页眉或模块标题明确标出标本类型（如白带常规/尿常规/静脉血/血清）时，准确填入 specimen。
+   - 为每条 labResults 标注 sourceRole：科室检验明细表填 "detail"，总检结论/异常综述/慢病风险评估填 "summary"，历次对比表填 "comparison"；若本批图像已含明细页，不要在总检摘要页重复抄录同一无单位指标。
 7. 长图重叠切片去重：若同一页因长图重叠切片在连续两张图中重复出现同一行完整项目，只保留最完整清晰的那一条。
 8. 未检/弃检与跨页续表：若报告某项目明确标注“未检/弃检/不检/未做”或结果区完全空白且没有任何实测值与所见，直接跳过不要输出空条目；若本页最底部仅露出下一个检查模块的标题或空白表头、实质结果在下一页展开，不要为该半截无结果表头单独建立待核条目，若当前批次同时包含上下两页请合并为一条完整记录并正确标注 startPage 与 endPage。
 
@@ -56,6 +59,7 @@ export const EXTRACTION_SYSTEM_PROMPT = `你是家庭健康资料结构化提取
       "examDate": "YYYY-MM-DD或null",
       "specimen": "静脉血或null",
       "method": null,
+      "sourceRole": "detail",
       "pageNumber": 1,
       "regionHint": "如：第1页生化检验表第3行",
       "needsAttention": false,

@@ -1,7 +1,6 @@
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
 import {
-  buildNormalizedLabTrends,
   type DocType,
   type DocumentStatus,
   type V4SchedulerStore
@@ -351,7 +350,7 @@ export function createSchedulerStoreAdapter(store: V4HealthStore): V4SchedulerSt
         },
         currentDataVersion: member.dataVersion,
         documents,
-        trends: buildNormalizedLabTrends(allLabs),
+        trends: store.facts.getNormalizedLabTrends(memberId),
         notes: notes.map((n) => ({
           noteId: n.id,
           kind: n.kind,
@@ -371,6 +370,21 @@ export function createSchedulerStoreAdapter(store: V4HealthStore): V4SchedulerSt
           : null,
         hasNewMaterial: !publishedView || publishedView.isOutdated
       };
+    },
+
+    getMemberSemanticMergeInput(memberId) {
+      return {
+        baseTrends: store.facts.getNormalizedLabTrends(memberId, { applySemanticMerges: false }),
+        cached: store.facts.getSemanticLabMergeCache(memberId)
+      };
+    },
+
+    saveMemberSemanticMergeCache(memberId, cache) {
+      store.facts.saveSemanticLabMergeCache(memberId, cache);
+    },
+
+    getMemberNormalizedLabTrends(memberId) {
+      return store.facts.getNormalizedLabTrends(memberId);
     },
 
     publishAssessmentSuccess(params) {

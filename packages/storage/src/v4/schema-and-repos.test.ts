@@ -1071,4 +1071,119 @@ describe('V4 13表 SQLite Schema、Vault 保险箱、行内微调、行动项状
       store.close();
     }
   });
+
+  it('getRenormalizedLabResults 对已换算历史行绝不二次换算，且语义归并缓存读写不破坏 13 张表红线', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'v4-store-renorm-'));
+    tempDirs.push(dir);
+    const store = openV4HealthStore({ workspaceDir: dir });
+    try {
+      const m = store.members.createMember({ displayName: '测试成员丙', relation: '家人' });
+      const pdfA = join(dir, 'a.pdf');
+      writeFileSync(pdfA, '%PDF-1.4 sample');
+      const { document } = store.documents.ingestDocument({ memberId: m.id, filePath: pdfA, displayName: 'a.pdf' });
+
+      store.documents.commitExtractionResult({
+        documentId: document.id,
+        expectedMemberId: m.id,
+        result: {
+          documentId: document.id,
+          pageCount: 1,
+          preparationWarnings: [],
+          isMedicalDocument: true,
+          nonMedicalReason: null,
+          documentMeta: {
+            docType: 'lab',
+            title: '历史检验',
+            organization: '测试医院',
+            department: null,
+            examDate: '2026-02-01',
+            reportDate: null,
+            patientName: '测试成员丙',
+            patientGender: null,
+            patientAge: null
+          },
+          labResults: [
+            // 已换算行（mg/dl -> mmol/l）：读时绝不能再乘一次换算倍率
+            {
+              rawName: '空腹血糖',
+              valueText: '108',
+              numericValue: 108,
+              comparator: 'eq',
+              unit: 'mg/dL',
+              refLow: 70,
+              refHigh: 110,
+              refText: '70-110',
+              abnormalFlag: 'normal',
+              examDate: '2026-02-01',
+              specimen: '血清',
+              method: null,
+              pageNumber: 1,
+              regionHint: null,
+              needsAttention: false,
+              attentionReason: null
+            },
+            // 旧未映射写法 + m^2 变体
+            {
+              rawName: 'BMI(体重/身高的平方)',
+              valueText: '24.16',
+              numericValue: 24.16,
+              comparator: 'eq',
+              unit: 'kg/m^2',
+              refLow: null,
+              refHigh: null,
+              refText: null,
+              abnormalFlag: 'high',
+              examDate: '2026-02-01',
+              specimen: null,
+              method: null,
+              pageNumber: 1,
+              regionHint: null,
+              needsAttention: false,
+              attentionReason: null
+            }
+          ],
+          clinicalFindings: [],
+          identityResolution: {
+            status: 'matched',
+            reportedName: '测试成员丙',
+            reportedNames: ['测试成员丙'],
+            matchedMemberId: m.id,
+            reason: null
+          },
+          needsAttentionCount: 0,
+          callsMade: 1,
+          chunksCompleted: 1
+        }
+      });
+
+      // 模拟历史旧库中 BMI 尚未命中词典的原始行
+      store.db.prepare("UPDATE lab_results SET canonical_code = NULL, normalized_unit = 'kg/m^2' WHERE raw_name = 'BMI(体重/身高的平方)'").run();
+
+      const renormed = store.facts.getRenormalizedLabResults(m.id);
+      const glu = renormed.find((r) => r.rawName === '空腹血糖')!;
+      expect(glu.convertedFromUnit).toBe('mg/dl');
+      expect(glu.normalizedUnit).toBe('mmol/l');
+      expect(glu.normalizedValue).toBeCloseTo(5.99, 2);
+
+      const bmi = renormed.find((r) => r.rawName === 'BMI(体重/身高的平方)')!;
+      expect(bmi.canonicalCode).toBe('vital-bmi');
+      expect(bmi.normalizedUnit).toBe('kg/m2');
+
+      store.facts.saveSemanticLabMergeCache(m.id, {
+        version: 'lab-semantic-merge-v1',
+        fingerprint: 'fp-demo',
+        updatedAt: '2026-02-01T00:00:00Z',
+        modelId: 'mock-m',
+        rules: []
+      });
+      expect(store.facts.getSemanticLabMergeCache(m.id)?.fingerprint).toBe('fp-demo');
+
+      const tables = store.db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .all() as Array<{ name: string }>;
+      expect(tables.map((t) => t.name).sort()).toEqual([...V4_TABLE_NAMES].sort());
+    } finally {
+      store.close();
+    }
+  });
 });

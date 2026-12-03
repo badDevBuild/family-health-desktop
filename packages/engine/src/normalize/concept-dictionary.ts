@@ -39,12 +39,13 @@ interface ConceptSeed {
 
 const CONCEPT_SEEDS: readonly ConceptSeed[] = [
   // ── 血脂与心血管 ─────────────────────────────────────────────
-  { id: 'loinc-like-ldl-c', canonicalName: '低密度脂蛋白胆固醇', aliases: ['低密度脂蛋白胆固醇', '低密度脂蛋白', '血清低密度脂蛋白胆固醇', 'ldl-c', 'ldlc', 'ldl'], specimen: '血清', compatibleUnits: ['mmol/l', 'mg/dl'], systemLinks: [{ systemId: 'cardiovascular', relation: 'direct' }, { systemId: 'endocrine_metabolic', relation: 'context' }], topicId: 'blood-lipids' },
-  { id: 'loinc-like-hdl-c', canonicalName: '高密度脂蛋白胆固醇', aliases: ['高密度脂蛋白胆固醇', '高密度脂蛋白', '血清高密度脂蛋白胆固醇', 'hdl-c', 'hdlc', 'hdl'], specimen: '血清', compatibleUnits: ['mmol/l', 'mg/dl'], systemLinks: [{ systemId: 'cardiovascular', relation: 'direct' }], topicId: 'blood-lipids' },
+  { id: 'loinc-like-ldl-c', canonicalName: '低密度脂蛋白胆固醇', aliases: ['低密度脂蛋白胆固醇', '低密度脂蛋白', '低密度胆固醇', '血清低密度脂蛋白胆固醇', 'ldl-c', 'ldlc', 'ldl'], specimen: '血清', compatibleUnits: ['mmol/l', 'mg/dl'], systemLinks: [{ systemId: 'cardiovascular', relation: 'direct' }, { systemId: 'endocrine_metabolic', relation: 'context' }], topicId: 'blood-lipids' },
+  { id: 'loinc-like-hdl-c', canonicalName: '高密度脂蛋白胆固醇', aliases: ['高密度脂蛋白胆固醇', '高密度脂蛋白', '高密度胆固醇', '血清高密度脂蛋白胆固醇', 'hdl-c', 'hdlc', 'hdl'], specimen: '血清', compatibleUnits: ['mmol/l', 'mg/dl'], systemLinks: [{ systemId: 'cardiovascular', relation: 'direct' }], topicId: 'blood-lipids' },
   { id: 'loinc-like-total-cholesterol', canonicalName: '总胆固醇', aliases: ['总胆固醇', '血清总胆固醇', '胆固醇', 'tc', 'total cholesterol', 'chol', 'tcho'], specimen: '血清', compatibleUnits: ['mmol/l', 'mg/dl'], systemLinks: [{ systemId: 'cardiovascular', relation: 'direct' }], topicId: 'blood-lipids' },
   { id: 'loinc-like-triglyceride', canonicalName: '甘油三酯', aliases: ['甘油三酯', '甘油三脂', '血清甘油三酯', 'tg', 'triglyceride', 'triglycerides'], specimen: '血清', compatibleUnits: ['mmol/l', 'mg/dl'], systemLinks: [{ systemId: 'cardiovascular', relation: 'direct' }], topicId: 'blood-lipids' },
   { id: 'lipid-apoa1', canonicalName: '载脂蛋白A1', aliases: ['载脂蛋白a1', '载脂蛋白ai', 'apoa1', 'apoa-i'], specimen: '血清', compatibleUnits: ['g/l', 'mg/dl'], systemLinks: [{ systemId: 'cardiovascular', relation: 'direct' }], topicId: 'blood-lipids' },
   { id: 'lipid-apob', canonicalName: '载脂蛋白B', aliases: ['载脂蛋白b', '载脂蛋白b100', 'apob'], specimen: '血清', compatibleUnits: ['g/l', 'mg/dl'], systemLinks: [{ systemId: 'cardiovascular', relation: 'direct' }], topicId: 'blood-lipids' },
+  { id: 'lipid-apoe', canonicalName: '载脂蛋白E', aliases: ['载脂蛋白e', '血清载脂蛋白e', 'apoe', 'apo-e'], specimen: '血清', compatibleUnits: ['mg/dl', 'g/l', 'mg/l'], systemLinks: [{ systemId: 'cardiovascular', relation: 'direct' }], topicId: 'blood-lipids' },
   { id: 'lipid-lpa', canonicalName: '脂蛋白(a)', aliases: ['脂蛋白(a)', '血清脂蛋白a', 'lp(a)'], specimen: '血清', compatibleUnits: ['mg/l', 'mg/dl', 'nmol/l'], systemLinks: [{ systemId: 'cardiovascular', relation: 'direct' }], topicId: 'blood-lipids' },
   { id: 'lipid-non-hdl-c', canonicalName: '非高密度脂蛋白胆固醇', aliases: ['非高密度脂蛋白胆固醇', 'non-hdl-c'], specimen: '血清', compatibleUnits: ['mmol/l', 'mg/dl'], systemLinks: [{ systemId: 'cardiovascular', relation: 'direct' }], topicId: 'blood-lipids' },
   { id: 'lipid-sdldl', canonicalName: '小而密低密度脂蛋白胆固醇', aliases: ['小而密低密度脂蛋白胆固醇', '小而密低密度脂蛋白', 'sdldl-c', 'sdldl'], specimen: '血清', compatibleUnits: ['mmol/l', 'mg/dl'], systemLinks: [{ systemId: 'cardiovascular', relation: 'direct' }], topicId: 'blood-lipids' },
@@ -64,13 +65,13 @@ const CONCEPT_SEEDS: readonly ConceptSeed[] = [
   { id: 'liver-ast-alt-ratio', canonicalName: '谷草/谷丙比值', aliases: ['谷草/谷丙', '谷草谷丙比值', 'ast/alt'], specimen: '血清', compatibleUnits: [], systemLinks: [{ systemId: 'hepatobiliary', relation: 'direct' }] },
   { id: 'liver-ggt', canonicalName: 'γ-谷氨酰转移酶', aliases: ['γ-谷氨酰转移酶', 'γ-谷氨酰基转移酶', '谷氨酰转肽酶', 'ggt', 'γ-gt', 'r-gt'], specimen: '血清', compatibleUnits: ['u/l', 'iu/l'], systemLinks: [{ systemId: 'hepatobiliary', relation: 'direct' }] },
   { id: 'liver-alp', canonicalName: '碱性磷酸酶', aliases: ['碱性磷酸酶', '血清碱性磷酸酶', 'alp', 'akp'], specimen: '血清', compatibleUnits: ['u/l', 'iu/l'], systemLinks: [{ systemId: 'hepatobiliary', relation: 'direct' }, { systemId: 'musculoskeletal', relation: 'context' }] },
-  { id: 'liver-tbil', canonicalName: '总胆红素', aliases: ['总胆红素', '血清总胆红素', 'tbil', 'tbili'], specimen: '血清', compatibleUnits: ['umol/l', 'mg/dl'], systemLinks: [{ systemId: 'hepatobiliary', relation: 'direct' }] },
-  { id: 'liver-dbil', canonicalName: '直接胆红素', aliases: ['直接胆红素', '结合胆红素', '血清直接胆红素', 'dbil'], specimen: '血清', compatibleUnits: ['umol/l', 'mg/dl'], systemLinks: [{ systemId: 'hepatobiliary', relation: 'direct' }] },
-  { id: 'liver-ibil', canonicalName: '间接胆红素', aliases: ['间接胆红素', '非结合胆红素', '血清间接胆红素', 'ibil'], specimen: '血清', compatibleUnits: ['umol/l', 'mg/dl'], systemLinks: [{ systemId: 'hepatobiliary', relation: 'direct' }] },
+  { id: 'liver-tbil', canonicalName: '总胆红素', aliases: ['总胆红素', '血清总胆红素', '血清总胆红素测定', 'tbil', 'tbili', 'tb'], specimen: '血清', compatibleUnits: ['umol/l', 'mg/dl'], systemLinks: [{ systemId: 'hepatobiliary', relation: 'direct' }] },
+  { id: 'liver-dbil', canonicalName: '直接胆红素', aliases: ['直接胆红素', '结合胆红素', '血清直接胆红素', '血清直接胆红素测定', 'dbil', 'db'], specimen: '血清', compatibleUnits: ['umol/l', 'mg/dl'], systemLinks: [{ systemId: 'hepatobiliary', relation: 'direct' }] },
+  { id: 'liver-ibil', canonicalName: '间接胆红素', aliases: ['间接胆红素', '非结合胆红素', '血清间接胆红素', '血清间接胆红素测定', 'ibil'], specimen: '血清', compatibleUnits: ['umol/l', 'mg/dl'], systemLinks: [{ systemId: 'hepatobiliary', relation: 'direct' }] },
   { id: 'liver-tp', canonicalName: '总蛋白', aliases: ['总蛋白', '血清总蛋白', 'tp', 'total protein'], specimen: '血清', compatibleUnits: ['g/l', 'g/dl'], systemLinks: [{ systemId: 'hepatobiliary', relation: 'direct' }] },
   { id: 'liver-alb', canonicalName: '白蛋白', aliases: ['白蛋白', '血清白蛋白', 'alb', 'albumin'], specimen: '血清', compatibleUnits: ['g/l', 'g/dl'], systemLinks: [{ systemId: 'hepatobiliary', relation: 'direct' }] },
   { id: 'liver-glb', canonicalName: '球蛋白', aliases: ['球蛋白', '血清球蛋白', 'glb', 'glob', 'globulin'], specimen: '血清', compatibleUnits: ['g/l', 'g/dl'], systemLinks: [{ systemId: 'hepatobiliary', relation: 'direct' }, { systemId: 'hematology_immune', relation: 'context' }] },
-  { id: 'liver-ag-ratio', canonicalName: '白球比', aliases: ['白球比', '白蛋白/球蛋白', '白球比例', 'a/g'], specimen: '血清', compatibleUnits: [], systemLinks: [{ systemId: 'hepatobiliary', relation: 'direct' }] },
+  { id: 'liver-ag-ratio', canonicalName: '白球比', aliases: ['白球比', '白蛋白/球蛋白', '白球比例', '白球蛋白比值', 'a/g'], specimen: '血清', compatibleUnits: [], systemLinks: [{ systemId: 'hepatobiliary', relation: 'direct' }] },
   { id: 'liver-tba', canonicalName: '总胆汁酸', aliases: ['总胆汁酸', '血清总胆汁酸', 'tba', 'total bile acid'], specimen: '血清', compatibleUnits: ['umol/l'], systemLinks: [{ systemId: 'hepatobiliary', relation: 'direct' }] },
   { id: 'liver-che', canonicalName: '胆碱酯酶', aliases: ['胆碱酯酶', '血清胆碱酯酶', 'che', 'cholinesterase'], specimen: '血清', compatibleUnits: ['u/l', 'iu/l', 'ku/l'], systemLinks: [{ systemId: 'hepatobiliary', relation: 'direct' }] },
   { id: 'liver-pab', canonicalName: '前白蛋白', aliases: ['前白蛋白', '血清前白蛋白', 'pab', 'prealbumin'], specimen: '血清', compatibleUnits: ['mg/l', 'mg/dl', 'g/l'], systemLinks: [{ systemId: 'hepatobiliary', relation: 'direct' }] },
@@ -99,7 +100,7 @@ const CONCEPT_SEEDS: readonly ConceptSeed[] = [
   // ── 血常规 ──────────────────────────────────────────────────
   { id: 'cbc-wbc', canonicalName: '白细胞计数', aliases: ['白细胞计数', '白细胞', '白细胞总数', 'wbc', 'leukocytes'], specimen: '全血', compatibleUnits: ['10^9/l', 'g/l'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
   { id: 'cbc-rbc', canonicalName: '红细胞计数', aliases: ['红细胞计数', '红细胞', '红细胞总数', 'rbc', 'erythrocytes'], specimen: '全血', compatibleUnits: ['10^12/l', 't/l'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
-  { id: 'cbc-hgb', canonicalName: '血红蛋白', aliases: ['血红蛋白', '血红蛋白浓度', '血色素', 'hgb', 'hb', 'hemoglobin'], specimen: '全血', compatibleUnits: ['g/l', 'g/dl'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
+  { id: 'cbc-hgb', canonicalName: '血红蛋白', aliases: ['血红蛋白', '血红蛋白浓度', '血红蛋白测定', '血色素', 'hgb', 'hb', 'hemoglobin'], specimen: '全血', compatibleUnits: ['g/l', 'g/dl'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
   { id: 'cbc-plt', canonicalName: '血小板计数', aliases: ['血小板计数', '血小板', '血小板总数', 'plt', 'platelets'], specimen: '全血', compatibleUnits: ['10^9/l'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
   { id: 'cbc-hct', canonicalName: '红细胞压积', aliases: ['红细胞压积', '红细胞比容', '血细胞比容', 'hct', 'hematocrit'], specimen: '全血', compatibleUnits: ['%', 'l/l'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
   { id: 'cbc-mcv', canonicalName: '平均红细胞体积', aliases: ['平均红细胞体积', '红细胞平均体积', 'mcv'], specimen: '全血', compatibleUnits: ['fl'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
@@ -107,14 +108,14 @@ const CONCEPT_SEEDS: readonly ConceptSeed[] = [
   { id: 'cbc-mchc', canonicalName: '平均红细胞血红蛋白浓度', aliases: ['平均红细胞血红蛋白浓度', '平均血红蛋白浓度', '红细胞平均血红蛋白浓度', 'mchc'], specimen: '全血', compatibleUnits: ['g/l', 'g/dl'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
   { id: 'cbc-rdw-cv', canonicalName: '红细胞分布宽度CV', aliases: ['红细胞分布宽度', '红细胞分布宽度变异系数', '红细胞体积分布宽度cv', 'rdw-cv', 'rdw'], specimen: '全血', compatibleUnits: ['%'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
   { id: 'cbc-rdw-sd', canonicalName: '红细胞分布宽度SD', aliases: ['红细胞分布宽度标准差', '红细胞体积分布宽度sd', 'rdw-sd'], specimen: '全血', compatibleUnits: ['fl'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
-  { id: 'cbc-neut-pct', canonicalName: '中性粒细胞百分比', aliases: ['中性粒细胞百分比', '中性粒细胞比率', '中性粒细胞%', 'neut%', 'neu%', 'gran%'], specimen: '全血', compatibleUnits: ['%'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
+  { id: 'cbc-neut-pct', canonicalName: '中性粒细胞百分比', aliases: ['中性粒细胞百分比', '中性粒细胞比率', '中性粒细胞比值', '中性粒细胞比例', '中性粒细胞%', 'neut%', 'neu%', 'gran%'], specimen: '全血', compatibleUnits: ['%'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
   { id: 'cbc-neut-abs', canonicalName: '中性粒细胞绝对值', aliases: ['中性粒细胞绝对值', '中性粒细胞计数', '中性粒细胞数', 'neut#', 'neu#', 'anc'], specimen: '全血', compatibleUnits: ['10^9/l'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
-  { id: 'cbc-lymph-pct', canonicalName: '淋巴细胞百分比', aliases: ['淋巴细胞百分比', '淋巴细胞比率', '淋巴细胞%', 'lymph%', 'lym%'], specimen: '全血', compatibleUnits: ['%'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
+  { id: 'cbc-lymph-pct', canonicalName: '淋巴细胞百分比', aliases: ['淋巴细胞百分比', '淋巴细胞比率', '淋巴细胞比值', '淋巴细胞比例', '淋巴细胞%', 'lymph%', 'lym%'], specimen: '全血', compatibleUnits: ['%'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
   { id: 'cbc-lymph-abs', canonicalName: '淋巴细胞绝对值', aliases: ['淋巴细胞绝对值', '淋巴细胞计数', '淋巴细胞数', 'lymph#', 'lym#'], specimen: '全血', compatibleUnits: ['10^9/l'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
-  { id: 'cbc-mono-pct', canonicalName: '单核细胞百分比', aliases: ['单核细胞百分比', '单核细胞比率', '单核细胞%', 'mono%', 'mon%'], specimen: '全血', compatibleUnits: ['%'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
+  { id: 'cbc-mono-pct', canonicalName: '单核细胞百分比', aliases: ['单核细胞百分比', '单核细胞比率', '单核细胞比值', '单核细胞比例', '单核细胞%', 'mono%', 'mon%'], specimen: '全血', compatibleUnits: ['%'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
   { id: 'cbc-mono-abs', canonicalName: '单核细胞绝对值', aliases: ['单核细胞绝对值', '单核细胞计数', '单核细胞数', 'mono#', 'mon#'], specimen: '全血', compatibleUnits: ['10^9/l'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
-  { id: 'cbc-eos-pct', canonicalName: '嗜酸性粒细胞百分比', aliases: ['嗜酸性粒细胞百分比', '嗜酸性粒细胞比率', '嗜酸粒细胞%', 'eo%', 'eos%'], specimen: '全血', compatibleUnits: ['%'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
-  { id: 'cbc-baso-pct', canonicalName: '嗜碱性粒细胞百分比', aliases: ['嗜碱性粒细胞百分比', '嗜碱性粒细胞比率', '嗜碱粒细胞%', 'baso%', 'bas%'], specimen: '全血', compatibleUnits: ['%'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
+  { id: 'cbc-eos-pct', canonicalName: '嗜酸性粒细胞百分比', aliases: ['嗜酸性粒细胞百分比', '嗜酸性粒细胞比率', '嗜酸性粒细胞比值', '嗜酸性粒细胞比例', '嗜酸性粒细胞%', '嗜酸粒细胞%', 'eo%', 'eos%'], specimen: '全血', compatibleUnits: ['%'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
+  { id: 'cbc-baso-pct', canonicalName: '嗜碱性粒细胞百分比', aliases: ['嗜碱性粒细胞百分比', '嗜碱性粒细胞比率', '嗜碱性粒细胞比值', '嗜碱性粒细胞比例', '嗜碱性粒细胞%', '嗜碱粒细胞%', 'baso%', 'bas%'], specimen: '全血', compatibleUnits: ['%'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
   { id: 'cbc-mpv', canonicalName: '平均血小板体积', aliases: ['平均血小板体积', '血小板平均体积', 'mpv'], specimen: '全血', compatibleUnits: ['fl'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
   { id: 'cbc-pdw', canonicalName: '血小板分布宽度', aliases: ['血小板分布宽度', '血小板体积分布宽度', 'pdw'], specimen: '全血', compatibleUnits: ['%', 'fl'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
   { id: 'cbc-pct', canonicalName: '血小板压积', aliases: ['血小板压积', '血小板比容', 'thrombocrit'], specimen: '全血', compatibleUnits: ['%'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
@@ -155,7 +156,7 @@ const CONCEPT_SEEDS: readonly ConceptSeed[] = [
 
   // ── 炎性、免疫与凝血 ─────────────────────────────────────────
   { id: 'inflam-crp', canonicalName: 'C反应蛋白', aliases: ['c反应蛋白', '全血c反应蛋白', 'crp', 'c-reactive protein'], specimen: '血清', compatibleUnits: ['mg/l', 'mg/dl'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
-  { id: 'inflam-hs-crp', canonicalName: '超敏C反应蛋白', aliases: ['超敏c反应蛋白', '高敏c反应蛋白', 'hs-crp'], specimen: '血清', compatibleUnits: ['mg/l', 'mg/dl'], systemLinks: [{ systemId: 'cardiovascular', relation: 'direct' }, { systemId: 'hematology_immune', relation: 'context' }] },
+  { id: 'inflam-hs-crp', canonicalName: '超敏C反应蛋白', aliases: ['超敏c反应蛋白', '高敏c反应蛋白', 'c反应蛋白(超敏)', 'c反应蛋白(高敏)', 'c-反应蛋白(超敏)', 'c-反应蛋白(高敏)', 'hs-crp'], specimen: '血清', compatibleUnits: ['mg/l', 'mg/dl'], systemLinks: [{ systemId: 'cardiovascular', relation: 'direct' }, { systemId: 'hematology_immune', relation: 'context' }] },
   { id: 'inflam-esr', canonicalName: '红细胞沉降率', aliases: ['红细胞沉降率', '血沉', 'esr'], specimen: '全血', compatibleUnits: ['mm/h', 'mm/1h'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }, { systemId: 'musculoskeletal', relation: 'context' }] },
   { id: 'inflam-procalcitonin', canonicalName: '降钙素原', aliases: ['降钙素原', 'procalcitonin'], specimen: '血清', compatibleUnits: ['ng/ml', 'ug/l'], systemLinks: [{ systemId: 'hematology_immune', relation: 'direct' }] },
   { id: 'immuno-rf', canonicalName: '类风湿因子', aliases: ['类风湿因子', 'rf', 'rheumatoid factor'], specimen: '血清', compatibleUnits: ['iu/ml', 'u/ml'], systemLinks: [{ systemId: 'musculoskeletal', relation: 'direct' }, { systemId: 'hematology_immune', relation: 'context' }] },
@@ -170,21 +171,22 @@ const CONCEPT_SEEDS: readonly ConceptSeed[] = [
   { id: 'digestive-lps', canonicalName: '脂肪酶', aliases: ['脂肪酶', '血清脂肪酶', 'lps', 'lipase'], specimen: '血清', compatibleUnits: ['u/l', 'iu/l'], systemLinks: [{ systemId: 'digestive', relation: 'direct' }] },
   { id: 'digestive-pg1', canonicalName: '胃蛋白酶原I', aliases: ['胃蛋白酶原i', '胃蛋白酶原1', 'pgi', 'pg1'], specimen: '血清', compatibleUnits: ['ng/ml', 'ug/l'], systemLinks: [{ systemId: 'digestive', relation: 'direct' }] },
   { id: 'digestive-pg2', canonicalName: '胃蛋白酶原II', aliases: ['胃蛋白酶原ii', '胃蛋白酶原2', 'pgii', 'pg2'], specimen: '血清', compatibleUnits: ['ng/ml', 'ug/l'], systemLinks: [{ systemId: 'digestive', relation: 'direct' }] },
+  { id: 'digestive-g17', canonicalName: '胃泌素17', aliases: ['胃泌素17', '胃泌素17测定', '血清胃泌素17', 'g-17', 'g17'], specimen: '血清', compatibleUnits: ['pmol/l'], systemLinks: [{ systemId: 'digestive', relation: 'direct' }] },
 
   // ── 常见肿瘤标志物 ───────────────────────────────────────────
-  { id: 'tumor-afp', canonicalName: '甲胎蛋白', aliases: ['甲胎蛋白', '血清甲胎蛋白', 'afp', 'alpha-fetoprotein'], specimen: '血清', compatibleUnits: ['ng/ml', 'ug/l', 'iu/ml'], systemLinks: [{ systemId: 'hepatobiliary', relation: 'direct' }, { systemId: 'reproductive', relation: 'context' }] },
-  { id: 'tumor-cea', canonicalName: '癌胚抗原', aliases: ['癌胚抗原', '血清癌胚抗原', 'cea', 'carcinoembryonic antigen'], specimen: '血清', compatibleUnits: ['ng/ml', 'ug/l'], systemLinks: [{ systemId: 'digestive', relation: 'direct' }, { systemId: 'respiratory', relation: 'context' }] },
+  { id: 'tumor-afp', canonicalName: '甲胎蛋白', aliases: ['甲胎蛋白', '血清甲胎蛋白', '甲胎蛋白测定', 'afp', 'alpha-fetoprotein'], specimen: '血清', compatibleUnits: ['ng/ml', 'ug/l', 'iu/ml'], systemLinks: [{ systemId: 'hepatobiliary', relation: 'direct' }, { systemId: 'reproductive', relation: 'context' }] },
+  { id: 'tumor-cea', canonicalName: '癌胚抗原', aliases: ['癌胚抗原', '血清癌胚抗原', '癌胚抗原测定', 'cea', 'carcinoembryonic antigen'], specimen: '血清', compatibleUnits: ['ng/ml', 'ug/l'], systemLinks: [{ systemId: 'digestive', relation: 'direct' }, { systemId: 'respiratory', relation: 'context' }] },
   { id: 'tumor-ca199', canonicalName: '糖类抗原19-9', aliases: ['糖类抗原19-9', '癌抗原19-9', 'ca19-9'], specimen: '血清', compatibleUnits: ['u/ml', 'ku/l'], systemLinks: [{ systemId: 'digestive', relation: 'direct' }, { systemId: 'hepatobiliary', relation: 'context' }] },
   { id: 'tumor-ca125', canonicalName: '糖类抗原125', aliases: ['糖类抗原125', '癌抗原125', 'ca125'], specimen: '血清', compatibleUnits: ['u/ml', 'ku/l'], systemLinks: [{ systemId: 'reproductive', relation: 'direct' }] },
   { id: 'tumor-ca153', canonicalName: '糖类抗原15-3', aliases: ['糖类抗原15-3', '癌抗原15-3', 'ca15-3'], specimen: '血清', compatibleUnits: ['u/ml', 'ku/l'], systemLinks: [{ systemId: 'reproductive', relation: 'direct' }] },
   { id: 'tumor-ca724', canonicalName: '糖类抗原72-4', aliases: ['糖类抗原72-4', '癌抗原72-4', 'ca72-4'], specimen: '血清', compatibleUnits: ['u/ml', 'ku/l'], systemLinks: [{ systemId: 'digestive', relation: 'direct' }] },
   { id: 'tumor-cyfra211', canonicalName: '细胞角蛋白19片段', aliases: ['细胞角蛋白19片段', '非小细胞肺癌相关抗原', 'cyfra21-1'], specimen: '血清', compatibleUnits: ['ng/ml', 'ug/l'], systemLinks: [{ systemId: 'respiratory', relation: 'direct' }] },
   { id: 'tumor-nse', canonicalName: '神经元特异性烯醇化酶', aliases: ['神经元特异性烯醇化酶', 'nse'], specimen: '血清', compatibleUnits: ['ng/ml', 'ug/l'], systemLinks: [{ systemId: 'respiratory', relation: 'direct' }, { systemId: 'neurological', relation: 'context' }] },
-  { id: 'tumor-tpsa', canonicalName: '总前列腺特异性抗原', aliases: ['总前列腺特异性抗原', '前列腺特异性抗原', '总psa', 'tpsa', 'psa'], specimen: '血清', compatibleUnits: ['ng/ml', 'ug/l'], systemLinks: [{ systemId: 'reproductive', relation: 'direct' }, { systemId: 'renal_urinary', relation: 'context' }] },
+  { id: 'tumor-tpsa', canonicalName: '总前列腺特异性抗原', aliases: ['总前列腺特异性抗原', '总前列腺特异性抗原测定', '前列腺特异性抗原', '总psa', 'tpsa', 'psa'], specimen: '血清', compatibleUnits: ['ng/ml', 'ug/l'], systemLinks: [{ systemId: 'reproductive', relation: 'direct' }, { systemId: 'renal_urinary', relation: 'context' }] },
   { id: 'tumor-fpsa', canonicalName: '游离前列腺特异性抗原', aliases: ['游离前列腺特异性抗原', '游离psa', 'fpsa'], specimen: '血清', compatibleUnits: ['ng/ml', 'ug/l'], systemLinks: [{ systemId: 'reproductive', relation: 'direct' }, { systemId: 'renal_urinary', relation: 'context' }] },
 
   // ── 体征、眼压与肺功能 ───────────────────────────────────────
-  { id: 'vital-bmi', canonicalName: '体重指数', aliases: ['体重指数', '身体质量指数', '体质指数', 'bmi', 'body mass index'], specimen: null, compatibleUnits: ['kg/m2'], systemLinks: [{ systemId: 'endocrine_metabolic', relation: 'direct' }, { systemId: 'cardiovascular', relation: 'context' }], topicId: 'weight-metabolism' },
+  { id: 'vital-bmi', canonicalName: '体重指数', aliases: ['体重指数', '身体质量指数', '体质指数', 'bmi', 'bmi(体重/身高的平方)', 'body mass index'], specimen: null, compatibleUnits: ['kg/m2'], systemLinks: [{ systemId: 'endocrine_metabolic', relation: 'direct' }, { systemId: 'cardiovascular', relation: 'context' }], topicId: 'weight-metabolism' },
   { id: 'vital-weight', canonicalName: '体重', aliases: ['体重', 'body weight'], specimen: null, compatibleUnits: ['kg'], systemLinks: [{ systemId: 'endocrine_metabolic', relation: 'direct' }], topicId: 'weight-metabolism' },
   { id: 'vital-height', canonicalName: '身高', aliases: ['身高', 'body height'], specimen: null, compatibleUnits: ['cm', 'm'], systemLinks: [{ systemId: 'musculoskeletal', relation: 'direct' }] },
   { id: 'vital-waist', canonicalName: '腰围', aliases: ['腰围', '腹围', 'wc', 'waist circumference'], specimen: null, compatibleUnits: ['cm'], systemLinks: [{ systemId: 'endocrine_metabolic', relation: 'direct' }, { systemId: 'cardiovascular', relation: 'context' }], topicId: 'weight-metabolism' },
@@ -246,6 +248,7 @@ function normalizeSpecimenToken(value: string | null | undefined): string {
   if (specimenAliases[token]) return specimenAliases[token]!;
   if (/尿|\burin(?:e|ary|alysis)\b/i.test(raw)) return '尿液';
   if (/粪|大便|\b(?:stool|feces|faeces|fecal|faecal)\b/i.test(raw)) return '粪便';
+  if (/白带|阴道分泌物|分泌物|宫颈|拭子|\b(?:vaginal|discharge|cervical|swab)\b/i.test(raw)) return '分泌物';
   if (/\bwhole\s*blood\b/i.test(raw)) return '全血';
   if (/\bserum\b/i.test(raw)) return '血清';
   if (/\bplasma\b/i.test(raw)) return '血浆';
@@ -258,7 +261,8 @@ export function normalizeUnit(value: string | null): string | null {
     .replace(/[µμ]/g, 'u')
     .replace(/[×*]/g, 'x')
     .replace(/／/g, '/')
-    .replace(/㎡|m²/g, 'm2')
+    .replace(/㎡|m²|m\^2/g, 'm2')
+    .replace(/10~(\d+)\/l/g, '10^$1/l')
     .replace(/\s+/g, '');
   if (!normalized) return null;
   const aliases: Record<string, string> = {
@@ -300,10 +304,10 @@ export function normalizeUnit(value: string | null): string | null {
   return aliases[normalized] ?? normalized;
 }
 
-/** 仅当括号内为英文缩写或检测修饰词时剥离括号（保护餐后2小时、脂蛋白(a)、胃蛋白酶原I/II等特异性名称） */
+/** 仅当括号内为英文缩写、单位或常规检测方法修饰词时剥离圆/方括号（保护餐后2小时、脂蛋白(a)、超敏/高敏、胃蛋白酶原I/II等特异性名称） */
 function stripSuffixParentheticals(name: string): string {
   return name.normalize('NFKC').replace(
-    /[（(]\s*(?:[A-Za-z][A-Za-z0-9\-/+.#*%]*|超敏|高敏|常规|测定|定量|干化学|化学发光法?|电化学发光法?|免疫法?|比色法?|酶法?)\s*[）)]/g,
+    /[（([【]\s*(?:[A-Za-z][A-Za-z0-9\-/+.#*%]*|常规|测定|定量|干化学|化学发光法?|电化学发光法?|免疫法?|比色法?|酶法?)\s*[）)\]】]/g,
     ''
   );
 }

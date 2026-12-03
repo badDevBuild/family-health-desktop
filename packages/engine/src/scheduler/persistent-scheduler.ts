@@ -22,6 +22,13 @@ import {
   type MemberIdentityProfile
 } from '../extraction/extract-document.js';
 import { DocumentPreparationError, prepareDocument, type PreparedDocument } from '../ingestion/prepare-document.js';
+import {
+  buildLabMergeCandidates,
+  computeLabMergeFingerprint,
+  hasPotentialSemanticMergeCandidates,
+  resolveSemanticLabMerges,
+  type StoredSemanticLabMergeCache
+} from '../normalize/semantic-lab-merge.js';
 import type { LabTrendSeries } from '../normalize/soft-normalize.js';
 import { ChannelRateLimiter, SimpleSemaphore } from './batch-runner.js';
 
@@ -130,6 +137,12 @@ export interface V4SchedulerStore {
   renewAssessmentLease(jobId: string, workerId: string, leaseMs: number, attemptCount?: number): boolean;
   hasActiveAssessmentLease?(jobId: string, workerId: string, attemptCount: number): boolean;
   getAssessmentContext(memberId: string): SchedulerAssessmentContext | null;
+  getMemberSemanticMergeInput?(memberId: string): {
+    baseTrends: LabTrendSeries[];
+    cached: StoredSemanticLabMergeCache | null;
+  } | null;
+  saveMemberSemanticMergeCache?(memberId: string, cache: StoredSemanticLabMergeCache): void;
+  getMemberNormalizedLabTrends?(memberId: string): LabTrendSeries[];
   publishAssessmentSuccess(params: {
     jobId: string;
     memberId: string;
@@ -659,15 +672,6 @@ export class PersistentV4Scheduler {
       if (this.store.hasActiveAssessmentLease && !this.store.hasActiveAssessmentLease(job.id, this.workerId, job.attemptCount)) {
         return;
       }
-      const analysisDate = this.analysisDate ?? new Date().toISOString().slice(0, 10);
-      const input = buildMemberAnalysisInput({
-        analysisDate,
-        member: ctx.member,
-        documents: ctx.documents,
-        trends: ctx.trends,
-        notes: ctx.notes,
-        knownNames: ctx.knownNames
-      });
 
       const assertAssessLease = () => {
         if (this.store.hasActiveAssessmentLease && !this.store.hasActiveAssessmentLease(job.id, this.workerId, job.attemptCount)) {
@@ -675,6 +679,54 @@ export class PersistentV4Scheduler {
           throw new Error('WORKER_LEASE_LOST: assessment lease lost before HTTP send');
         }
       };
+
+      let resolvedTrends = ctx.trends;
+      if (this.store.getMemberSemanticMergeInput && this.store.saveMemberSemanticMergeCache) {
+        const mergeInput = this.store.getMemberSemanticMergeInput(job.memberId);
+        if (mergeInput) {
+          const candidates = buildLabMergeCandidates(mergeInput.baseTrends, ctx.knownNames);
+          const fingerprint = computeLabMergeFingerprint(candidates);
+          if (mergeInput.cached?.fingerprint !== fingerprint && hasPotentialSemanticMergeCandidates(candidates)) {
+            try {
+              const mergeClient = wrapClientWithLeaseGuard(this.extractClient, assertAssessLease);
+              const mergeRes = await this.rateLimiter.run(
+                () => resolveSemanticLabMerges({
+                  candidates,
+                  client: mergeClient,
+                  ...(this.extractModelOverride ? { modelOverride: this.extractModelOverride } : {}),
+                  signal: jobAbort.signal
+                }),
+                { maxRetries: 1, baseBackoffMs: this.baseBackoffMs }
+              );
+              if (jobAbort.signal.aborted) return;
+              this.store.saveMemberSemanticMergeCache(job.memberId, mergeRes.value.cache);
+              if (this.store.getMemberNormalizedLabTrends) {
+                resolvedTrends = this.store.getMemberNormalizedLabTrends(job.memberId);
+              }
+            } catch (mergeErr) {
+              if (
+                jobAbort.signal.aborted
+                || signal?.aborted
+                || (mergeErr instanceof Error && mergeErr.message.startsWith('WORKER_LEASE_LOST'))
+              ) {
+                throw mergeErr;
+              }
+              // 语义归并瞬态失败降级沿用基础趋势，绝不阻断综合分析
+            }
+          }
+        }
+      }
+
+      const analysisDate = this.analysisDate ?? new Date().toISOString().slice(0, 10);
+      const input = buildMemberAnalysisInput({
+        analysisDate,
+        member: ctx.member,
+        documents: ctx.documents,
+        trends: resolvedTrends,
+        notes: ctx.notes,
+        knownNames: ctx.knownNames
+      });
+
       const guardedAssessClient = wrapClientWithLeaseGuard(this.assessClient, assertAssessLease);
       const guardedReviewClient = wrapClientWithLeaseGuard(this.reviewClient, assertAssessLease);
 

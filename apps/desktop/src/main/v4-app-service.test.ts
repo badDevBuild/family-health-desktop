@@ -1432,4 +1432,173 @@ describe('V4AppService 主进程薄服务：加密存 Key、知情同意门禁�
       svc.shutdown();
     }
   });
+
+  it('reconcileMemberSemanticMerges 遵守知情同意门禁、按指标签名去重归并并刷新成员趋势', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'v4-svc-semantic-merge-'));
+    tempDirs.push(dir);
+    const emitted: Array<{ event: string; payload: unknown }> = [];
+    let normalizeCalls = 0;
+
+    const svc = new V4AppService({
+      workspaceDir: join(dir, 'workspace'),
+      secretsDir: join(dir, 'secrets'),
+      safeStorage: null,
+      onEvent: (event, payload) => emitted.push({ event, payload }),
+      clientFactory: () => ({
+        channelKey: 'mock',
+        recipient: 'Mock Gateway',
+        modelId: 'mock-m',
+        defaultConcurrency: 2,
+        async checkConnection() {
+          return { ok: true, latencyMs: 5, recipient: 'Mock Gateway', modelId: 'mock-m', message: 'ok' };
+        },
+        async generateStructured<T>(req: StructuredRequest<T>) {
+          if (req.purpose === 'normalize') {
+            normalizeCalls += 1;
+            const items = req.userPrompt
+              .split('\n')
+              .map((line) => line.trim())
+              .filter((line) => line.startsWith('{'))
+              .map((line) => JSON.parse(line) as { key: string });
+            return {
+              data: req.schema.parse({
+                merges: [
+                  {
+                    displayName: '葡萄糖',
+                    targetUnit: 'mmol/l',
+                    sourceKeys: items.map((i) => i.key),
+                    mergeKind: 'empty_unit',
+                    confidence: 'high',
+                    reason: '同成员同量级葡萄糖缺单位记录归并'
+                  }
+                ]
+              }),
+              modelId: 'mock-m',
+              latencyMs: 5,
+              httpCallsMade: 1
+            };
+          }
+          throw new Error(`unexpected purpose: ${req.purpose}`);
+        }
+      })
+    });
+
+    try {
+      const mRes = svc.saveMember({ displayName: '测试成员丁', relation: '家人' });
+      expect(mRes.ok).toBe(true);
+      if (!mRes.ok) return;
+      const memberId = mRes.data.id;
+
+      const docPath1 = join(dir, 'lab1.pdf');
+      const docPath2 = join(dir, 'lab2.pdf');
+      writeFileSync(docPath1, '%PDF-1.4 doc1');
+      writeFileSync(docPath2, '%PDF-1.4 doc2');
+      const d1 = svc.store.documents.ingestDocument({ memberId, filePath: docPath1, displayName: 'lab1.pdf' }).document;
+      const d2 = svc.store.documents.ingestDocument({ memberId, filePath: docPath2, displayName: 'lab2.pdf' }).document;
+
+      const commitOne = (documentId: string, rawName: string, unit: string | null, val: number, examDate: string) => {
+        svc.store.documents.commitExtractionResult({
+          documentId,
+          expectedMemberId: memberId,
+          result: {
+            documentId,
+            pageCount: 1,
+            preparationWarnings: [],
+            isMedicalDocument: true,
+            nonMedicalReason: null,
+            documentMeta: {
+              docType: 'lab',
+              title: '化验单',
+              organization: '测试医院',
+              department: null,
+              examDate,
+              reportDate: null,
+              patientName: '测试成员丁',
+              patientGender: null,
+              patientAge: null
+            },
+            labResults: [{
+              rawName,
+              valueText: String(val),
+              numericValue: val,
+              comparator: 'eq',
+              unit,
+              refLow: null,
+              refHigh: null,
+              refText: null,
+              abnormalFlag: 'normal',
+              examDate,
+              specimen: '血清',
+              method: null,
+              pageNumber: 1,
+              regionHint: null,
+              needsAttention: false,
+              attentionReason: null
+            }],
+            clinicalFindings: [],
+            identityResolution: {
+              status: 'matched',
+              reportedName: '测试成员丁',
+              reportedNames: ['测试成员丁'],
+              matchedMemberId: memberId,
+              reason: null
+            },
+            needsAttentionCount: 0,
+            callsMade: 1,
+            chunksCompleted: 1
+          }
+        });
+      };
+
+      commitOne(d1.id, '葡萄糖', 'mmol/L', 4.9, '2025-04-10');
+      commitOne(d2.id, '葡萄糖(Glu)', null, 5.2, '2026-01-26');
+
+      const saveRes = await svc.saveAndTestAiSettings({
+        protocol: 'openai_compatible',
+        baseUrl: 'https://api.openai.com/v1',
+        apiKey: 'sk-test-123',
+        model: 'gpt-4o-mini',
+        concurrency: 2,
+        runConnectionTest: true
+      });
+      expect(saveRes.ok).toBe(true);
+
+      // 未确认知情同意前绝不调用大模型
+      expect(await svc.reconcileMemberSemanticMerges(memberId)).toBe(false);
+      expect(normalizeCalls).toBe(0);
+
+      // 确认知情同意后触发语义归并
+      const consentNeed = svc.processAll({});
+      expect(consentNeed.ok).toBe(false);
+      if (consentNeed.ok) return;
+      expect(consentNeed.error.code).toBe('CONSENT_REQUIRED');
+      const consented = svc.processAll({
+        consentAcceptedRecipient: consentNeed.error.recipientLabel,
+        consentAcceptedEndpointKey: consentNeed.error.endpointKey
+      });
+      expect(consented.ok).toBe(true);
+      await svc.waitForIdle();
+
+      expect(await svc.reconcileMemberSemanticMerges(memberId)).toBe(true);
+      expect(normalizeCalls).toBe(1);
+      expect(emitted.some((e) => e.event === 'documentUpdated' && (e.payload as { documentId?: string }).documentId === 'semantic-lab-merge')).toBe(true);
+
+      // 再次调用指纹命中直接跳过
+      expect(await svc.reconcileMemberSemanticMerges(memberId)).toBe(false);
+      expect(normalizeCalls).toBe(1);
+
+      const overview = svc.getMemberOverview(memberId);
+      expect(overview.ok).toBe(true);
+      if (!overview.ok) return;
+      expect(overview.data.labTrends).toHaveLength(1);
+      expect(overview.data.labTrends[0]!.displayName).toBe('葡萄糖');
+      expect(overview.data.labTrends[0]!.unit).toBe('mmol/l');
+      expect(overview.data.labTrends[0]!.points.map((p) => `${p.date}:${p.valueText}`)).toEqual([
+        '2025-04-10:4.9',
+        '2026-01-26:5.2'
+      ]);
+    } finally {
+      svc.shutdown();
+    }
+  });
 });

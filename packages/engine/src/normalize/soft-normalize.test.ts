@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { inferSpecimenGroup, stripRedundantTrailingUnit } from '@contracts';
 import { conceptDictionary } from './concept-dictionary.js';
 import type { ExtractedLabResult } from '../contracts.js';
 import {
   buildNormalizedLabTrends,
+  normalizeMechanicalConceptKey,
   softNormalizeClinicalFinding,
   softNormalizeLabResult,
   TOP_12_UNIT_CONVERSIONS
@@ -319,5 +321,149 @@ describe('软标准化、单位换算对齐、参考区间同步与同日去重�
       unit: 'mmol/L'
     }));
     expect(ppg.canonicalCode).not.toBe('metabolic-fasting-glucose');
+  });
+
+  it('修复单位符号变体、方括号别名、超敏CRP归属、分泌物隔离与同文档跨页摘要去重', () => {
+    // 1. m^2 与 10~9/L OCR 变体统一 + BMI/方括号/APOE/胃泌素17（不混入总胃泌素）
+    const bmiFormula = softNormalizeLabResult('doc-a', makeLab({
+      rawName: 'BMI(体重/身高的平方)',
+      valueText: '24.16',
+      numericValue: 24.16,
+      unit: 'kg/m^2',
+      specimen: null
+    }));
+    expect(bmiFormula.canonicalCode).toBe('vital-bmi');
+    expect(bmiFormula.normalizedUnit).toBe('kg/m2');
+
+    const wbcBracket = softNormalizeLabResult('doc-a', makeLab({
+      rawName: '白细胞计数[WBC]',
+      valueText: '5.10',
+      numericValue: 5.1,
+      unit: '10~9/L',
+      specimen: '全血'
+    }));
+    expect(wbcBracket.canonicalCode).toBe('cbc-wbc');
+    expect(wbcBracket.normalizedUnit).toBe('10^9/l');
+
+    const hsCrp = softNormalizeLabResult('doc-a', makeLab({
+      rawName: 'C反应蛋白(超敏)',
+      valueText: '2.02mg/L',
+      numericValue: 2.02,
+      unit: 'mg/L',
+      specimen: '血清'
+    }));
+    expect(hsCrp.canonicalCode).toBe('inflam-hs-crp');
+
+    const g17 = softNormalizeLabResult('doc-a', makeLab({
+      rawName: '胃泌素 17 测定',
+      valueText: '9.82',
+      numericValue: 9.82,
+      unit: 'pmol/L',
+      specimen: null
+    }));
+    const gTotal = softNormalizeLabResult('doc-a', makeLab({
+      rawName: '胃泌素测定',
+      valueText: '22.60',
+      numericValue: 22.6,
+      unit: 'pg/ml',
+      specimen: '血液'
+    }));
+    expect(g17.canonicalCode).toBe('digestive-g17');
+    expect(gTotal.canonicalCode).toBeNull();
+
+    // 2. 分泌物白细胞 (个/HP) 绝不误归血常规 cbc-wbc 或血液免疫系统
+    expect(inferSpecimenGroup(null, '白带清洁度')).toBe('secretion');
+    const swabWbc = softNormalizeLabResult('doc-swab', makeLab({
+      rawName: '白细胞',
+      valueText: '> 30 个/HP',
+      numericValue: 30,
+      comparator: 'gt',
+      unit: '个/HP',
+      specimen: null
+    }));
+    const dischargeWbc = softNormalizeLabResult('doc-swab', makeLab({
+      rawName: '镜检白细胞',
+      valueText: '>30',
+      numericValue: 30,
+      comparator: 'gt',
+      unit: '/HP',
+      specimen: '白带'
+    }));
+    expect(swabWbc.canonicalCode).toBeNull();
+    expect(dischargeWbc.canonicalCode).toBeNull();
+    expect(dischargeWbc.systemIds[0]).toBe('reproductive');
+    expect(dischargeWbc.systemIds).not.toContain('hematology_immune');
+
+    // 3. 机械空白归一：未进词典项目按零猜测机械清洗聚合
+    expect(normalizeMechanicalConceptKey('OD<右眼> 球镜')).toBe(normalizeMechanicalConceptKey('OD<右眼>球镜'));
+
+    // 4. 剥离 valueText 尾部重复单位并做同文档跨页同日 + 检查日/报告日去重
+    expect(stripRedundantTrailingUnit('430umol/L', 'umol/l')).toBe('430');
+    expect(stripRedundantTrailingUnit('72bpm', '次/分')).toBe('72');
+    expect(stripRedundantTrailingUnit('5.15x10^12/L', '10^12/l')).toBe('5.15');
+    expect(stripRedundantTrailingUnit('4.1?', 'mmol/l')).toBe('4.1?');
+    expect(stripRedundantTrailingUnit('122/76', 'mmhg')).toBe('122/76');
+
+    const apoeDetail = {
+      ...softNormalizeLabResult('doc-checkup-1', makeLab({
+        rawName: '载脂蛋白 E',
+        valueText: '5.7',
+        numericValue: 5.7,
+        unit: 'mg/dL',
+        refLow: 3,
+        refHigh: 5,
+        refText: '3-5',
+        abnormalFlag: 'high',
+        examDate: '2026-01-26',
+        specimen: null,
+        sourceRole: 'detail',
+        pageNumber: 27
+      })),
+      id: 'lab-detail-27',
+      docExamDate: '2026-02-03',
+      docReportDate: '2026-02-03'
+    };
+    const apoeIntro = {
+      ...softNormalizeLabResult('doc-checkup-1', makeLab({
+        rawName: '血清载脂蛋白 E',
+        valueText: '5.7',
+        numericValue: 5.7,
+        unit: 'mg/dL',
+        refLow: 3,
+        refHigh: 5,
+        refText: '3-5',
+        abnormalFlag: 'high',
+        examDate: '2026-01-26',
+        specimen: null,
+        pageNumber: 6
+      })),
+      id: 'lab-intro-6',
+      docExamDate: '2026-02-03',
+      docReportDate: '2026-02-03'
+    };
+    const apoeSummary = {
+      ...softNormalizeLabResult('doc-checkup-1', makeLab({
+        rawName: '载脂蛋白E',
+        valueText: '5.7',
+        numericValue: 5.7,
+        unit: 'mg/dL',
+        refLow: null,
+        refHigh: null,
+        refText: null,
+        abnormalFlag: 'high',
+        examDate: '2026-02-03',
+        specimen: null,
+        sourceRole: 'summary',
+        pageNumber: 4
+      })),
+      id: 'lab-summary-4',
+      docExamDate: '2026-02-03',
+      docReportDate: '2026-02-03'
+    };
+    const apoeTrends = buildNormalizedLabTrends([apoeSummary, apoeIntro, apoeDetail]);
+    expect(apoeTrends).toHaveLength(1);
+    expect(apoeTrends[0]!.points).toHaveLength(1);
+    expect(apoeTrends[0]!.points[0]!.date).toBe('2026-01-26');
+    expect(apoeTrends[0]!.points[0]!.sourceLabIds?.[0]).toBe('lab-detail-27');
   });
 });

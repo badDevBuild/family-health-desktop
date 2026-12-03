@@ -9,6 +9,7 @@ export * from './extraction/prompts.js';
 export * from './extraction/extract-document.js';
 export * from './normalize/concept-dictionary.js';
 export * from './normalize/soft-normalize.js';
+export * from './normalize/semantic-lab-merge.js';
 export * from './assessment/safety-guard.js';
 export * from './assessment/prompts.js';
 export * from './assessment/assess-member.js';

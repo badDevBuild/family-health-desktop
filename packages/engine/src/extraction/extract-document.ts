@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCanvas, loadImage } from '@napi-rs/canvas';
-import { parseLabValueWithComparator } from '@contracts';
+import { inferSpecimenGroup, parseLabValueWithComparator } from '@contracts';
 import {
   ChunkExtractionOutputSchema,
   hasSubstantiveClinicalContent,
@@ -14,6 +14,8 @@ import {
 } from '../contracts.js';
 import { ModelError, type ModelClient, type ModelImageInput } from '../ai/model-client.js';
 import type { PageBatch, PreparedDocument, PreparedPage } from '../ingestion/prepare-document.js';
+import { mapConcept } from '../normalize/concept-dictionary.js';
+import { normalizeMechanicalConceptKey } from '../normalize/soft-normalize.js';
 import { buildExtractionUserPrompt, buildSeamFusionUserPrompt, EXTRACTION_PROMPT_VERSION, EXTRACTION_SYSTEM_PROMPT } from './prompts.js';
 
 export interface MemberIdentityProfile {
@@ -357,12 +359,47 @@ function alignChunkPageNumbers(chunk: ChunkExtractionOutput, batch: PageBatch): 
   return { ...chunk, labResults, clinicalFindings };
 }
 
-/** 仅针对长截图重叠切片（adjacent overlap pages）做跨片去重，普通非重叠多页不误删合法同值条目 */
+function labGroupKeyForDedupe(item: ExtractedLabResult): string {
+  const mapped = mapConcept({
+    rawName: item.rawName,
+    unit: item.unit,
+    specimen: item.specimen,
+    method: item.method
+  });
+  const hasConflict = mapped.status === 'proposed' && mapped.reasons.some((r) => r.includes('标本'));
+  const concept = (!hasConflict && mapped.conceptId) ? mapped.conceptId : normalizeMechanicalConceptKey(item.rawName);
+  return `${concept}::${inferSpecimenGroup(item.specimen, item.rawName)}`;
+}
+
+function labCompletenessScore(item: ExtractedLabResult): number {
+  let score = 0;
+  if (item.sourceRole === 'detail') score += 3;
+  else if (item.sourceRole === 'summary' || item.sourceRole === 'comparison') score -= 3;
+  if (item.unit?.trim()) score += 2;
+  if (item.refLow !== null || item.refHigh !== null || item.refText?.trim()) score += 3;
+  if (!item.needsAttention) score += 1;
+  return score;
+}
+
+function daysBetweenIsoDates(a: string | null, b: string | null): number | null {
+  if (!a || !b || !/^\d{4}-\d{2}-\d{2}/.test(a) || !/^\d{4}-\d{2}-\d{2}/.test(b)) return null;
+  const msA = Date.parse(`${a.slice(0, 10)}T00:00:00Z`);
+  const msB = Date.parse(`${b.slice(0, 10)}T00:00:00Z`);
+  if (!Number.isFinite(msA) || !Number.isFinite(msB)) return null;
+  return Math.round(Math.abs(msA - msB) / 86_400_000);
+}
+
+/**
+ * 检验结果双层去重：
+ * 1) 长截图相邻重叠切片去重；
+ * 2) 多页体检报告内部“总检/评估/对比摘要页 vs 明细检验页”去重（仅当另一页存在更完整的明细项时移除冗余摘要项）。
+ */
 function deduplicateLabResults(
   items: readonly ExtractedLabResult[],
-  overlapPages: ReadonlySet<number>
+  overlapPages: ReadonlySet<number>,
+  documentMeta?: DocumentMeta
 ): ExtractedLabResult[] {
-  const kept: ExtractedLabResult[] = [];
+  const overlapDeduped: ExtractedLabResult[] = [];
   for (const item of items) {
     const normKey = [
       item.rawName.trim().toLowerCase(),
@@ -374,7 +411,7 @@ function deduplicateLabResults(
     ].join('|');
 
     if (overlapPages.has(item.pageNumber)) {
-      const dupIndex = kept.findIndex((prev) => {
+      const dupIndex = overlapDeduped.findIndex((prev) => {
         if (!overlapPages.has(prev.pageNumber)) return false;
         if (Math.abs(prev.pageNumber - item.pageNumber) > 1) return false;
         const prevKey = [
@@ -388,16 +425,64 @@ function deduplicateLabResults(
         return prevKey === normKey;
       });
       if (dupIndex !== -1) {
-        const existing = kept[dupIndex]!;
+        const existing = overlapDeduped[dupIndex]!;
         const existingScore = (existing.unit ? 1 : 0) + (existing.refText ? 1 : 0) + (existing.needsAttention ? 0 : 2);
         const nextScore = (item.unit ? 1 : 0) + (item.refText ? 1 : 0) + (item.needsAttention ? 0 : 2);
-        if (nextScore > existingScore) kept[dupIndex] = item;
+        if (nextScore > existingScore) overlapDeduped[dupIndex] = item;
         continue;
       }
     }
-    kept.push(item);
+    overlapDeduped.push(item);
   }
-  return kept;
+
+  const keyed = overlapDeduped.map((item) => ({
+    item,
+    groupKey: labGroupKeyForDedupe(item),
+    score: labCompletenessScore(item)
+  }));
+
+  return keyed
+    .filter((cur, idx) => {
+      const { item } = cur;
+      const isSummaryCandidate =
+        item.sourceRole === 'summary'
+        || item.sourceRole === 'comparison'
+        || !item.unit?.trim()
+        || (item.refLow === null && item.refHigh === null && !item.refText?.trim());
+      if (!isSummaryCandidate) return true;
+
+      const hasBetterDetailCounterpart = keyed.some((other, otherIdx) => {
+        if (otherIdx === idx) return false;
+        if (other.item.pageNumber === item.pageNumber) return false;
+        if (other.groupKey !== cur.groupKey) return false;
+        if (other.item.sourceRole === 'summary' || other.item.sourceRole === 'comparison') return false;
+        if (other.score <= cur.score) return false;
+
+        if (item.abnormalFlag !== 'unknown' && other.item.abnormalFlag !== 'unknown'
+          && item.abnormalFlag !== other.item.abnormalFlag) {
+          return false;
+        }
+
+        if (item.numericValue !== null && other.item.numericValue !== null) {
+          if (Math.abs(item.numericValue - other.item.numericValue) > 1e-6) return false;
+        } else if (item.numericValue !== null || other.item.numericValue !== null) {
+          return false;
+        } else if (item.valueText.trim() !== other.item.valueText.trim()) {
+          return false;
+        }
+
+        if (!item.examDate || !other.item.examDate || item.examDate === other.item.examDate) {
+          return true;
+        }
+        const diff = daysBetweenIsoDates(item.examDate, other.item.examDate);
+        if (diff === null || diff > 14) return false;
+        const reportDate = documentMeta?.reportDate ?? null;
+        return !reportDate || item.examDate === reportDate || item.sourceRole === 'summary' || item.sourceRole === 'comparison';
+      });
+
+      return !hasBetterDetailCounterpart;
+    })
+    .map((entry) => entry.item);
 }
 
 function deduplicateFindings(
@@ -2076,7 +2161,8 @@ export function finalizeChunkOutputs(params: {
         examDate: lab.examDate ?? chunkDate
       }));
     }),
-    overlapPages
+    overlapPages,
+    documentMeta
   );
 
   const mergedFindings = reconcileCrossPageClinicalFindings(

@@ -15,14 +15,15 @@ import {
   Sparkles,
   Trash2
 } from 'lucide-react';
-import type {
-  V4ActionItemView,
-  V4AttentionItemView,
-  V4ClinicalFindingView,
-  V4LabResultView,
-  V4LabTrendPointView,
-  V4LabTrendSeriesView,
-  V4MemberOverview
+import {
+  stripRedundantTrailingUnit,
+  type V4ActionItemView,
+  type V4AttentionItemView,
+  type V4ClinicalFindingView,
+  type V4LabResultView,
+  type V4LabTrendPointView,
+  type V4LabTrendSeriesView,
+  type V4MemberOverview
 } from '@contracts';
 import { getDesktopV4Bridge } from './bridge.js';
 import type { AttentionEditTarget } from './AttentionEditDrawer.js';
@@ -328,8 +329,10 @@ export function OverviewPage({
 
   const findSourceLabForPoint = (pt: V4LabTrendPointView, series: V4LabTrendSeriesView): V4LabResultView | undefined => {
     if (pt.sourceLabIds && pt.sourceLabIds.length > 0) {
-      const exact = overview.labResults.find((l) => pt.sourceLabIds!.includes(l.id));
-      if (exact) return exact;
+      for (const labId of pt.sourceLabIds) {
+        const exact = overview.labResults.find((l) => l.id === labId);
+        if (exact) return exact;
+      }
     }
     if (pt.sourceDocIds.length === 0) return undefined;
     const sameDocAndName = overview.labResults.filter(
@@ -984,7 +987,7 @@ export function OverviewPage({
                                 )}
                               </td>
                               <td>
-                                <strong>{lab.valueText}</strong> {lab.unit ?? ''}
+                                <strong>{stripRedundantTrailingUnit(lab.valueText, lab.unit)}</strong> {lab.unit ?? ''}
                                 {lab.convertedFromUnit && lab.normalizedValue !== null && (
                                   <div style={{ fontSize: 12, color: 'var(--warm-600)' }}>
                                     换算 {lab.normalizedValue} {lab.normalizedUnit}

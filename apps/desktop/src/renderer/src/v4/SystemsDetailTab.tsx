@@ -158,8 +158,10 @@ export function SystemsDetailTab({
 
   const findSourceLabForPoint = (pt: V4LabTrendPointView, series: V4LabTrendSeriesView): V4LabResultView | undefined => {
     if (pt.sourceLabIds && pt.sourceLabIds.length > 0) {
-      const exact = overview.labResults.find((l) => pt.sourceLabIds!.includes(l.id));
-      if (exact) return exact;
+      for (const labId of pt.sourceLabIds) {
+        const exact = overview.labResults.find((l) => l.id === labId);
+        if (exact) return exact;
+      }
     }
     if (pt.sourceDocIds.length === 0) return undefined;
     const sameDocAndName = overview.labResults.filter(

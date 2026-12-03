@@ -2469,4 +2469,95 @@ describe('extractDocument 多页身份冲突、页码对齐、去重与子区间
       expect(mergedFindings[0]!.findings).toBe(validCase.cand);
     }
   });
+
+  it('同文档内部去重：总检/对比摘要页让位给更完整明细页，单页独立摘要仍 100% 保留', () => {
+    const out = finalizeChunkOutputs({
+      documentId: 'doc-checkup-dedupe',
+      pageCount: 28,
+      expectedMember: { id: 'm1', displayName: '测试成员甲', aliases: [] },
+      allMembers: [{ id: 'm1', displayName: '测试成员甲', aliases: [] }],
+      chunkOutputs: [
+        makeChunk({
+          documentMeta: {
+            docType: 'checkup',
+            title: '年度体检报告',
+            organization: '测试医院',
+            department: null,
+            examDate: '2026-01-26',
+            reportDate: '2026-02-03',
+            patientName: '测试成员甲',
+            patientGender: null,
+            patientAge: null
+          },
+          labResults: [
+            // 第4页总检摘要（落于报告日且缺参考区间）
+            {
+              rawName: '胃泌素17测定',
+              valueText: '9.82',
+              numericValue: 9.82,
+              comparator: 'eq',
+              unit: 'pmol/L',
+              refLow: null,
+              refHigh: null,
+              refText: null,
+              abnormalFlag: 'high',
+              examDate: '2026-02-03',
+              specimen: null,
+              method: null,
+              sourceRole: 'summary',
+              pageNumber: 4,
+              regionHint: null,
+              needsAttention: false,
+              attentionReason: null
+            },
+            // 第25页科室明细表（完整参考区间与实际检查日）
+            {
+              rawName: '胃泌素 17 测定',
+              valueText: '9.82',
+              numericValue: 9.82,
+              comparator: 'eq',
+              unit: 'pmol/L',
+              refLow: null,
+              refHigh: 5.7,
+              refText: '≤5.70',
+              abnormalFlag: 'high',
+              examDate: '2026-01-26',
+              specimen: null,
+              method: null,
+              sourceRole: 'detail',
+              pageNumber: 25,
+              regionHint: null,
+              needsAttention: false,
+              attentionReason: null
+            },
+            // 仅出现在总检/体格页且无明细重复的项目必须保留
+            {
+              rawName: '腰围',
+              valueText: '88',
+              numericValue: 88,
+              comparator: 'eq',
+              unit: null,
+              refLow: null,
+              refHigh: null,
+              refText: null,
+              abnormalFlag: 'normal',
+              examDate: '2026-01-26',
+              specimen: null,
+              method: null,
+              sourceRole: 'summary',
+              pageNumber: 4,
+              regionHint: null,
+              needsAttention: false,
+              attentionReason: null
+            }
+          ]
+        })
+      ]
+    });
+
+    expect(out.labResults.map((l) => `${l.rawName}@p${l.pageNumber}`)).toEqual([
+      '胃泌素 17 测定@p25',
+      '腰围@p4'
+    ]);
+  });
 });

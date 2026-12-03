@@ -39,14 +39,18 @@ import {
   type V4Result
 } from '@contracts';
 import {
+  buildLabMergeCandidates,
   clearCliProbeCache,
   CliAgentModelClient,
+  computeLabMergeFingerprint,
   detectInstalledClis,
   DirectHttpModelClient,
+  hasPotentialSemanticMergeCandidates,
   ModelError,
   openPdfDocument,
   PersistentV4Scheduler,
   prepareDocument,
+  resolveSemanticLabMerges,
   type ModelClient,
   type SchedulerEvent
 } from '@engine';
@@ -66,6 +70,7 @@ const DISPLAY_PREFS_KEY = 'display_preferences_v4';
 const FREELIST_SCRUB_STATE_KEY = 'freelist_scrub_v1';
 const DEFAULT_CONCURRENCY = 4;
 const CLI_DETECT_CACHE_TTL_MS = 30_000;
+const SEMANTIC_MERGE_FAILURE_COOLDOWN_MS = 5 * 60_000;
 const MAX_IMPORT_FILE_BYTES = 80 * 1024 * 1024;
 const SUPPORTED_EXTS = new Set(['.pdf', '.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif', '.docx', '.doc', '.txt']);
 
@@ -346,6 +351,10 @@ export class V4AppService {
   private aiConfigRevision = 0;
   private runningConfigRevision: number | null = null;
   private runToken = 0;
+  private readonly enableBackgroundSemanticMerge: boolean;
+  private readonly semanticMergeInFlight = new Map<string, Promise<boolean>>();
+  private readonly semanticMergeRetryAfterMs = new Map<string, number>();
+  private semanticMergeAbortController: AbortController | null = null;
 
   constructor(params: {
     workspaceDir: string;
@@ -354,7 +363,9 @@ export class V4AppService {
     onEvent?: V4EventEmitter;
     clientFactory?: V4ModelClientFactory;
     cliDetector?: V4CliDetector | null;
+    enableBackgroundSemanticMerge?: boolean;
   }) {
+    this.enableBackgroundSemanticMerge = params.enableBackgroundSemanticMerge ?? !process.env.VITEST;
     this.store = openV4HealthStore({ workspaceDir: params.workspaceDir });
     this.vaultSecrets = new ApiKeyVault({
       storageDir: params.secretsDir,
@@ -788,7 +799,7 @@ export class V4AppService {
     const assessJobs = this.store.jobs.listAssessmentJobs(member.id);
     const latestAssessJob = assessJobs[0] ?? null;
 
-    const labResults = this.store.facts.listLabResults(member.id).map((l) => ({
+    const labResults = this.store.facts.getRenormalizedLabResults(member.id).map((l) => ({
       ...l,
       displayName: l.canonicalName ?? l.rawName,
       systemId: l.systemIds[0] ?? 'other'
@@ -898,7 +909,108 @@ export class V4AppService {
       actions: this.store.assessments.listActionItems(member.id),
       openAttentions: this.store.facts.listAttentionItems({ memberId: member.id, status: 'open' })
     };
+    if (this.enableBackgroundSemanticMerge && !this.isShutDown) {
+      void this.reconcileMemberSemanticMerges(member.id);
+    }
     return { ok: true, data: overview };
+  }
+
+  /** 按指标签名增量触发成员级大模型语义归并（受配置与知情同意门禁约束，指纹命中 0ms 跳过） */
+  async reconcileMemberSemanticMerges(memberId: string): Promise<boolean> {
+    if (this.isShutDown) return false;
+    const retryAfter = this.semanticMergeRetryAfterMs.get(memberId) ?? 0;
+    if (retryAfter > Date.now()) return false;
+
+    const existingTask = this.semanticMergeInFlight.get(memberId);
+    if (existingTask) return existingTask;
+
+    const cfg = this.getStoredAiConfig();
+    if (!cfg.configured) return false;
+
+    const isCli = cfg.protocol === 'cli_agent';
+    if (isCli && !parseCliProviderFromBaseUrl(cfg.baseUrl)) return false;
+
+    const currentEndpointKey = this.resolveConsentEndpointKey(cfg);
+    const consent = this.scrubLegacyConsentCredential();
+    if (
+      !consent
+      || consent.recipientLabel !== cfg.recipientLabel
+      || consent.endpointKey !== currentEndpointKey
+    ) {
+      return false;
+    }
+
+    const effectiveKey = isCli
+      ? ''
+      : (this.getStoredApiKeyForConfig(cfg.protocol, cfg.baseUrl)
+        ?? (isHttpApiKeyOptional(cfg.protocol, cfg.baseUrl) ? 'local' : null));
+    if (!isCli && !effectiveKey) return false;
+
+    const baseTrends = this.store.facts.getNormalizedLabTrends(memberId, { applySemanticMerges: false });
+    const knownNames = this.store.members
+      .listMembers({ includeArchived: true })
+      .flatMap((m) => [m.displayName, ...m.aliases]);
+    const candidates = buildLabMergeCandidates(baseTrends, knownNames);
+    const fingerprint = computeLabMergeFingerprint(candidates);
+    const cached = this.store.facts.getSemanticLabMergeCache(memberId);
+
+    if (cached?.fingerprint === fingerprint || !hasPotentialSemanticMergeCandidates(candidates)) {
+      return false;
+    }
+
+    const configRev = this.aiConfigRevision;
+    if (!this.semanticMergeAbortController || this.semanticMergeAbortController.signal.aborted) {
+      this.semanticMergeAbortController = new AbortController();
+    }
+    const signal = this.semanticMergeAbortController.signal;
+
+    const task = (async () => {
+      try {
+        const effectiveConcurrency = isCli ? Math.min(cfg.concurrency, 4) : cfg.concurrency;
+        const client = this.clientFactory({
+          protocol: cfg.protocol,
+          baseUrl: cfg.baseUrl,
+          apiKey: effectiveKey ?? '',
+          model: cfg.model,
+          concurrency: effectiveConcurrency,
+          recipient: cfg.recipientLabel,
+          cliExecutablePath: cfg.cliExecutablePath ?? null
+        });
+        const res = await resolveSemanticLabMerges({
+          candidates,
+          client,
+          signal
+        });
+        if (this.isShutDown || signal.aborted || configRev !== this.aiConfigRevision) {
+          return false;
+        }
+        const prevRulesJson = JSON.stringify(cached?.rules ?? []);
+        const nextRulesJson = JSON.stringify(res.cache.rules);
+        this.store.facts.saveSemanticLabMergeCache(memberId, res.cache);
+        this.semanticMergeRetryAfterMs.delete(memberId);
+        if (prevRulesJson !== nextRulesJson) {
+          this.onEvent?.('documentUpdated', {
+            documentId: 'semantic-lab-merge',
+            memberId,
+            status: 'ready'
+          });
+          return true;
+        }
+        return false;
+      } catch {
+        if (!this.isShutDown && !signal.aborted) {
+          this.semanticMergeRetryAfterMs.set(memberId, Date.now() + SEMANTIC_MERGE_FAILURE_COOLDOWN_MS);
+        }
+        return false;
+      }
+    })().finally(() => {
+      if (this.semanticMergeInFlight.get(memberId) === task) {
+        this.semanticMergeInFlight.delete(memberId);
+      }
+    });
+
+    this.semanticMergeInFlight.set(memberId, task);
+    return task;
   }
 
   saveNote(rawInput: unknown): V4Result<V4MemberNoteView> {
@@ -1548,6 +1660,9 @@ export class V4AppService {
     if (this.activeAbortController) {
       this.activeAbortController.abort();
     }
+    this.semanticMergeAbortController?.abort();
+    this.semanticMergeAbortController = null;
+    this.semanticMergeRetryAfterMs.clear();
 
     const latestBeforeCommit = commitStoredCfg as StoredAiConfig | null;
     if (latestBeforeCommit?.configured) {
@@ -1740,6 +1855,8 @@ export class V4AppService {
     this.isShutDown = true;
     this.activeAbortController?.abort();
     this.activeAbortController = null;
+    this.semanticMergeAbortController?.abort();
+    this.semanticMergeAbortController = null;
     this.store.close();
   }
 }

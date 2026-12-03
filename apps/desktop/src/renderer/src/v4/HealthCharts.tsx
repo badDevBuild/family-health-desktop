@@ -1,6 +1,11 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { ArrowDownRight, ArrowRight, ArrowUpRight } from 'lucide-react';
-import type { V4AssessmentSystemView, V4LabTrendPointView, V4LabTrendSeriesView } from '@contracts';
+import {
+  stripRedundantTrailingUnit,
+  type V4AssessmentSystemView,
+  type V4LabTrendPointView,
+  type V4LabTrendSeriesView
+} from '@contracts';
 import { isAbnormalFlag } from './system-meta.js';
 import { SmoothDisclosure } from './v4-motion.js';
 
@@ -123,11 +128,13 @@ export function ReferenceRangeGauge({ series }: { series: V4LabTrendSeriesView }
       ? '在参考区'
       : (hasRefInfo ? '状态待核对' : '参考范围未标');
 
+  const displayLatestValueText = stripRedundantTrailingUnit(latest.valueText, series.unit);
+
   return (
     <div className="v4-gauge">
       <div className="v4-gauge__top">
         <span className={`v4-gauge__value ${valueToneClass}`}>
-          {latest.valueText}
+          {displayLatestValueText}
           {series.unit && <small>{series.unit}</small>}
         </span>
         <span className="v4-gauge__meta">
@@ -139,7 +146,7 @@ export function ReferenceRangeGauge({ series }: { series: V4LabTrendSeriesView }
       </div>
 
       {showRuler && (
-        <div className="v4-gauge__track" role="img" aria-label={`${series.displayName}当前 ${latest.valueText}，参考范围 ${series.refText ?? '未标'}`}>
+        <div className="v4-gauge__track" role="img" aria-label={`${series.displayName}当前 ${displayLatestValueText}，参考范围 ${series.refText ?? '未标'}`}>
           {showGreenZone && (
             <div
               className="v4-gauge__normal-zone"
@@ -528,7 +535,7 @@ export function TrendLineChart({
               className="v4-trend-point"
               role={pointSelectable ? 'button' : undefined}
               tabIndex={0}
-              aria-label={`${c.pt.date} 数值 ${c.pt.valueText}${series.unit ? ` ${series.unit}` : ''}${pointSelectable ? '，点击查看或修改该次原图' : ''}`}
+              aria-label={`${c.pt.date} 数值 ${stripRedundantTrailingUnit(c.pt.valueText, series.unit)}${series.unit ? ` ${series.unit}` : ''}${pointSelectable ? '，点击查看或修改该次原图' : ''}`}
               style={{ cursor: pointSelectable ? 'pointer' : 'default' }}
               onMouseEnter={() => setHoverIdx(idx)}
               onMouseLeave={() => setHoverIdx(null)}
@@ -611,7 +618,7 @@ export function TrendLineChart({
         <div className="v4-trend-svg-foot">
           <div style={{ display: 'grid', gap: 2 }}>
             <span>
-              {activeCoord.pt.date}：<strong>{activeCoord.pt.valueText}</strong> {series.unit ?? ''}
+              {activeCoord.pt.date}：<strong>{stripRedundantTrailingUnit(activeCoord.pt.valueText, series.unit)}</strong> {series.unit ?? ''}
             </span>
             {hasRefBand && (
               <span style={{ color: '#2B7A55' }}>

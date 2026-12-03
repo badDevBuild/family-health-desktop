@@ -229,6 +229,13 @@ const safeStringArray = z.preprocess((val) => {
     .filter((item) => item.length > 0);
 }, z.array(z.string()));
 
+const sourceRoleSchema = z.preprocess((val) => {
+  if (typeof val !== 'string') return null;
+  const norm = val.trim().toLowerCase();
+  if (norm === 'detail' || norm === 'summary' || norm === 'comparison') return norm;
+  return null;
+}, z.enum(['detail', 'summary', 'comparison']).nullable().catch(null));
+
 /** 单条结构化检验指标输出 */
 export const ExtractedLabResultSchema = z.object({
   rawName: requiredText,
@@ -243,6 +250,7 @@ export const ExtractedLabResultSchema = z.object({
   examDate: nullishString,
   specimen: nullishString,
   method: nullishString,
+  sourceRole: sourceRoleSchema.optional(),
   pageNumber: positivePageInt,
   regionHint: nullishString,
   needsAttention: optionalBoolean,

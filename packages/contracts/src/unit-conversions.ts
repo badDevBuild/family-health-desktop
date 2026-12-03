@@ -144,7 +144,8 @@ function canonicalizeUnitForConversion(value: string | null | undefined): string
     .replace(/[µμ]/g, 'u')
     .replace(/[×*]/g, 'x')
     .replace(/／/g, '/')
-    .replace(/㎡|m²/g, 'm2')
+    .replace(/㎡|m²|m\^2/g, 'm2')
+    .replace(/10~(\d+)\/l/g, '10^$1/l')
     .replace(/\s+/g, '');
   if (!normalized) return null;
   const aliases: Record<string, string> = {
@@ -152,20 +153,66 @@ function canonicalizeUnitForConversion(value: string | null | undefined): string
     '毫克/分升': 'mg/dl',
     '微摩尔/升': 'umol/l',
     '纳摩尔/升': 'nmol/l',
-    '皮摩尔/升': 'pmol/l'
+    '皮摩尔/升': 'pmol/l',
+    '单位/升': 'u/l',
+    '国际单位/升': 'iu/l',
+    '国际单位/毫升': 'iu/ml',
+    '微国际单位/毫升': 'uiu/ml',
+    '毫国际单位/升': 'miu/l',
+    '10e9/l': '10^9/l',
+    'x10e9/l': '10^9/l',
+    'x10^9/l': '10^9/l',
+    '10e12/l': '10^12/l',
+    'x10e12/l': '10^12/l',
+    'x10^12/l': '10^12/l',
+    '秒': 's',
+    'sec': 's',
+    '次/分钟': '次/分',
+    'beats/min': '次/分',
+    'bpm': '次/分',
+    '/min': '次/分',
+    '厘米': 'cm',
+    '千克': 'kg',
+    '公斤': 'kg',
+    '个/hp': '/hp',
+    '个/hpf': '/hp',
+    '/hpf': '/hp'
   };
   return aliases[normalized] ?? normalized;
 }
 
-/** 识别检验标本大类（同时支持中文与英文标本命名，隔离尿液/粪便/浆膜腔积液与血液序列，不误伤“尿酸”“尿素”） */
+/** 若 valueText 尾部重复携带了与 unit 等价的单位后缀，则剥除后返回干净值文本 */
+export function stripRedundantTrailingUnit(valueText: string, unit: string | null | undefined): string {
+  const trimmed = valueText.trim();
+  if (!trimmed || !unit) return valueText;
+  const targetUnit = canonicalizeUnitForConversion(unit);
+  if (!targetUnit) return valueText;
+
+  const normalized = trimmed.normalize('NFKC');
+  const m = /^([<>≤≥=]?\s*[+-]?(?:\d+\.?\d*|\.\d+))\s*([^\d\s].*)$/.exec(normalized);
+  if (!m) return valueText;
+
+  const numPart = m[1]!.trim();
+  const suffixRaw = m[2]!.trim();
+  const suffixUnit = canonicalizeUnitForConversion(suffixRaw);
+  if (!suffixUnit) return valueText;
+
+  if (suffixUnit === targetUnit) {
+    return numPart;
+  }
+  return valueText;
+}
+
+/** 识别检验标本大类（同时支持中文与英文标本命名，隔离尿液/粪便/浆膜腔积液/生殖道分泌物与血液序列，不误伤“尿酸”“尿素”） */
 export function inferSpecimenGroup(
   specimen: string | null | undefined,
   rawName: string
-): 'urine' | 'stool' | 'fluid' | 'blood' {
+): 'urine' | 'stool' | 'fluid' | 'secretion' | 'blood' {
   const specText = (specimen ?? '').normalize('NFKC').trim();
   if (specText) {
     if (/尿|\burin(?:e|ary|alysis)\b/i.test(specText)) return 'urine';
     if (/粪|大便|\b(?:stool|feces|faeces|fecal|faecal)\b/i.test(specText)) return 'stool';
+    if (/白带|阴道分泌物|分泌物|宫颈|拭子|涂片|\b(?:vaginal|discharge|cervical|swab)\b/i.test(specText)) return 'secretion';
     if (/脑脊液|胸水|胸腔积液|腹水|腹腔积液|关节液|\b(?:csf|cerebrospinal|pleural|ascit(?:es|ic)|peritoneal|synovial)\b/i.test(specText)) {
       return 'fluid';
     }
@@ -173,6 +220,9 @@ export function inferSpecimenGroup(
   const strippedName = rawName.normalize('NFKC').replace(/尿酸(?!碱度)|尿素(?:氮)?/g, '');
   if (/尿|\burin(?:e|ary|alysis)\b/i.test(strippedName)) return 'urine';
   if (/粪|大便|便潜血|\b(?:stool|feces|faeces|fecal|faecal)\b/i.test(strippedName)) return 'stool';
+  if (/白带|阴道分泌物|分泌物|宫颈|拭子|涂片|清洁度|线索细胞|滴虫|霉菌|\b(?:vaginal|discharge|cervical|swab)\b/i.test(strippedName)) {
+    return 'secretion';
+  }
   if (/脑脊液|胸水|胸腔积液|腹水|腹腔积液|关节液|\b(?:csf|cerebrospinal|pleural|ascit(?:es|ic)|peritoneal|synovial)\b/i.test(strippedName)) {
     return 'fluid';
   }

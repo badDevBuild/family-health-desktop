@@ -1,8 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import {
+  buildLabMergeCandidates,
   buildNormalizedLabTrends,
+  normalizeUnit,
+  SEMANTIC_MERGE_VERSION,
   softNormalizeLabResult,
+  validateSemanticLabMerges,
   type AbnormalFlag,
   type ClinicalFindingKind,
   type DocumentStatus,
@@ -10,6 +14,7 @@ import {
   type NormalizedClinicalFinding,
   type NormalizedLabResult,
   type SeverityHint,
+  type StoredSemanticLabMergeCache,
   type ValueComparator
 } from '@engine';
 import {
@@ -79,6 +84,8 @@ interface LabRow {
   user_edited: number;
   created_at: string;
   updated_at: string;
+  doc_exam_date?: string | null;
+  doc_report_date?: string | null;
 }
 
 interface FindingRow {
@@ -103,6 +110,8 @@ interface FindingRow {
   user_edited: number;
   created_at: string;
   updated_at: string;
+  doc_exam_date?: string | null;
+  doc_report_date?: string | null;
 }
 
 interface AttentionRow {
@@ -153,7 +162,9 @@ function mapLabRow(row: LabRow): StoredLabResultV4 {
     attentionReason: row.attention_reason,
     userEdited: row.user_edited === 1,
     createdAt: row.created_at,
-    updatedAt: row.updated_at
+    updatedAt: row.updated_at,
+    docExamDate: row.doc_exam_date ?? null,
+    docReportDate: row.doc_report_date ?? null
   };
 }
 
@@ -238,7 +249,7 @@ export class FactsRepositoryV4 {
       args.push(opts.documentId);
     }
     const sql = `
-      SELECT l.*
+      SELECT l.*, d.exam_date AS doc_exam_date, d.report_date AS doc_report_date
       FROM lab_results l
       JOIN documents d ON d.id = l.document_id
       WHERE ${clauses.join(' AND ')}
@@ -248,13 +259,98 @@ export class FactsRepositoryV4 {
     return rows.map(mapLabRow);
   }
 
-  getNormalizedLabTrends(memberId: string): LabTrendSeries[] {
-    const labs = this.listLabResults(memberId).map((lab) => {
-      if (lab.canonicalCode) return lab;
+  getSemanticLabMergeCache(memberId: string): StoredSemanticLabMergeCache | null {
+    const key = `lab_semantic_merges_v1:${memberId}`;
+    const row = this.db
+      .prepare('SELECT value_json FROM app_settings WHERE key = ?')
+      .get(key) as { value_json: string } | undefined;
+    if (!row) return null;
+    try {
+      const parsed = JSON.parse(row.value_json) as StoredSemanticLabMergeCache;
+      if (!parsed || parsed.version !== SEMANTIC_MERGE_VERSION || !Array.isArray(parsed.rules)) {
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  saveSemanticLabMergeCache(memberId: string, cache: StoredSemanticLabMergeCache): void {
+    const key = `lab_semantic_merges_v1:${memberId}`;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO app_settings (key, value_json, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+      )
+      .run(key, JSON.stringify(cache), now);
+  }
+
+  /**
+   * 读时全量重标准化（兼顾历史旧库升级与防二次换算）：
+   * - 已做过单位换算（convertedFromUnit !== null）的历史行绝不重复换算，仅刷新概念归属、系统映射与单位符号归一；
+   * - 未换算行按最新版软词典与冲突护栏重新标准化，保留人工修正值、原始文本、异常标志与文档日期上下文。
+   */
+  getRenormalizedLabResults(memberId: string): StoredLabResultV4[] {
+    return this.listLabResults(memberId).map((lab) => {
+      if (lab.convertedFromUnit !== null) {
+        const cleanNormUnit = normalizeUnit(lab.normalizedUnit ?? lab.unit);
+        const renormConcept = softNormalizeLabResult(lab.documentId, {
+          ...lab,
+          unit: cleanNormUnit ?? lab.unit,
+          numericValue: lab.normalizedValue,
+          refLow: lab.refLow,
+          refHigh: lab.refHigh,
+          refText: lab.refText
+        });
+        return {
+          ...lab,
+          canonicalCode: renormConcept.canonicalCode,
+          canonicalName: renormConcept.canonicalName,
+          systemIds: renormConcept.systemIds,
+          normalizedUnit: cleanNormUnit
+        };
+      }
+
       const renorm = softNormalizeLabResult(lab.documentId, lab);
-      return renorm.canonicalCode ? { ...lab, ...renorm, id: lab.id } : lab;
+      return {
+        ...lab,
+        canonicalCode: renorm.canonicalCode,
+        canonicalName: renorm.canonicalName,
+        systemIds: renorm.systemIds,
+        normalizedValue: renorm.normalizedValue,
+        normalizedUnit: renorm.normalizedUnit,
+        convertedFromUnit: renorm.convertedFromUnit,
+        normalizedRefLow: renorm.normalizedRefLow,
+        normalizedRefHigh: renorm.normalizedRefHigh,
+        normalizedRefText: renorm.normalizedRefText
+      };
     });
-    return buildNormalizedLabTrends(labs);
+  }
+
+  getNormalizedLabTrends(memberId: string, opts?: { applySemanticMerges?: boolean }): LabTrendSeries[] {
+    const labs = this.getRenormalizedLabResults(memberId);
+    const baseTrends = buildNormalizedLabTrends(labs);
+    if (opts?.applySemanticMerges === false) {
+      return baseTrends;
+    }
+
+    const cached = this.getSemanticLabMergeCache(memberId);
+    if (!cached || cached.rules.length === 0) {
+      return baseTrends;
+    }
+
+    const candidates = buildLabMergeCandidates(baseTrends);
+    const safeRules = validateSemanticLabMerges(
+      cached.rules.map((r) => ({ ...r, confidence: 'high' as const })),
+      candidates
+    );
+    if (safeRules.length === 0) {
+      return baseTrends;
+    }
+    return buildNormalizedLabTrends(labs, { semanticMerges: safeRules });
   }
 
   listClinicalFindings(memberId: string, opts?: { includeExcluded?: boolean; documentId?: string }): StoredClinicalFindingV4[] {
