@@ -139,3 +139,46 @@ dashboardApp/ （V4 目标目录结构与硬预算 ~18,500L）
 - **Phase 0（2～3 天，无 UI 北极星 PoC）**：独立分支落地 `packages/engine` 与 `scripts/run-northstar-benchmark.ts`，0 修改现有 `apps/desktop`。**硬门禁**：18 份有效样张一次完成率 ≥90%、20 份 100% 达终态、坏件/429 连坐 = 0、总调用 ≤65 次、耗时 ≤10 分钟、数值一致率 ≥98%、非化验核心结论召回 ≥90%、安全红线 0 违规。**不达标严禁进 Phase 1。**
 - **Phase 1（1～1.5 周，换核不破壳）**：落地 13 表 V4 存储、`legacy-v3-importer.ts`、单文档独立调度与 150～250 条高价值集成测试，北极星切入真实 SQLite 验证重启续跑与旧版 100% 留存。
 - **Phase 2（1～1.5 周，接壳与物理清债）**：收敛 19 IPC + 3 事件推送，上线 `DocumentsQueuePage`、`ClinicalFindingsList`、`AttentionEditDrawer` 与 3 轻弹窗；先打 `archive/v3-legacy-baseline` 基线标签，再物理删除旧 37 个提取文件、39 个评估文件、697 个 `schemas/codex`、1.45 万行旧存储与 ~4,800+ 条旧补丁单测。
+
+---
+
+## 七、当前 V4 + AI 健康助手完整架构图
+
+![家庭健康桌面看板 V4 系统架构图](../media/v4-system-architecture.svg)
+
+在 V4 重建基线上新增 **AI 健康助手全量上下文模块** 后，存储层演进为 `user_version = 3`（共 **15 张 SQLite 表**，在原有 13 张核心表基础上新增 `chat_threads` 与 `chat_messages`，与 `members` 绑定复合外键并在成员归档删除时级联清理，同时将桌面事件总线扩充至包含 `chatStreamEvent` 的 4 类增量事件）：
+
+```mermaid
+flowchart TB
+  subgraph UI[渲染进程 · React 19 + Light Mode UI]
+    Overview[健康总览与 3 套人体解剖图谱]
+    Axes[身体系统曲线 + 时间轴 + 生活指南]
+    Drawer[原图对照与微调抽屉 AttentionEditDrawer]
+    ChatUI[AI 健康助手抽屉 HealthChatDrawer<br/>成员隔离 · 全屏切换 · 10 图咨询 · 状态提炼]
+  end
+
+  subgraph Bridge[受控 Preload + Zod IPC 校验层]
+    IPC[类型安全 IPC 通道 + 4 类增量事件<br/>docUpdated / jobUpdated / assessmentUpdated / chatStreamEvent]
+  end
+
+  subgraph MainEngine[主进程工作区服务 V4AppService + packages/engine]
+    Ingest[多格式预处理 + 单文档心跳队列<br/>PDF / 图片 / HEIC / 长截图 / Word]
+    Assess[2 步综合评估与轻复核<br/>三重医疗红线 + PII 正则脱敏]
+    ChatEngine[AI 健康助手引擎<br/>全量档案组装 · 10图配额 · 出处跳原页 · 个人状态提炼]
+    Gateway[双轨统一 ModelClient<br/>HTTP SSE 4协议 / Ollama-oMLX / CLI 沙盒]
+  end
+
+  subgraph Persist[本机存储与保险库 SQLite v3 · 15 表]
+    DB[(SQLite WAL: 13 核心表 + chat_threads / chat_messages)]
+    Vault[(SHA-256 不可变原件库 + 聊天图片保险库)]
+    VaultKeys[系统钥匙串 safeStorage / AES-256-GCM]
+  end
+
+  UI <--> Bridge <--> MainEngine
+  Ingest --> DB
+  Ingest --> Vault
+  Assess --> DB
+  ChatEngine --> DB
+  ChatEngine --> Vault
+  Gateway --> VaultKeys
+```

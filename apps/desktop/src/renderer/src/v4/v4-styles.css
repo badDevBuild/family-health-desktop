@@ -2550,8 +2550,10 @@
 
 .v4-chat-identity__meta {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
   min-width: 0;
+  flex: 1 1 auto;
 }
 
 .v4-chat-identity__meta strong {
@@ -2574,7 +2576,9 @@
   position: relative;
   display: inline-flex;
   align-items: center;
+  min-width: 0;
   max-width: 100%;
+  width: 100%;
 }
 
 .v4-chat-member-select {
@@ -2582,14 +2586,19 @@
   appearance: none;
   background-image: none;
   min-height: 34px;
+  width: 100%;
+  min-width: 0;
   max-width: 100%;
   padding: 2px 26px 2px 8px;
   border: 1px solid var(--warm-200);
   border-radius: 10px;
   background: #ffffff;
   color: var(--warm-900);
-  font-size: 15px;
+  font-size: 14.5px;
   font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   cursor: pointer;
 }
 

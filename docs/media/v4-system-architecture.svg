@@ -1,0 +1,241 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1420 940" width="1420" height="940" role="img" aria-label="家庭健康桌面看板 V4 系统架构图">
+  <defs>
+    <style>
+      .sans { font-family: "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .mono { font-family: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace; }
+      .title { font-size: 26px; font-weight: 800; fill: #1F2925; }
+      .subtitle { font-size: 13.5px; font-weight: 500; fill: #5A6862; }
+      .layer-tag { font-size: 12px; font-weight: 700; letter-spacing: 0.4px; }
+      .card-title { font-size: 14.5px; font-weight: 700; fill: #1F2925; }
+      .card-sub { font-size: 11.5px; font-weight: 500; fill: #5A6862; }
+      .code-sub { font-size: 10.6px; font-weight: 600; fill: #2E7D5A; }
+      .code-amber { font-size: 10.6px; font-weight: 600; fill: #9E5E06; }
+      .pill-text { font-size: 11.5px; font-weight: 700; }
+      .edge-label { font-size: 11.5px; font-weight: 600; fill: #4A5A53; }
+    </style>
+    <filter id="cardShadow" x="-4%" y="-6%" width="108%" height="116%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#1F2925" flood-opacity="0.05" />
+    </filter>
+    <marker id="arrowGreen" markerWidth="9" markerHeight="7" refX="7" refY="3.5" orient="auto">
+      <polygon points="0 0, 9 3.5, 0 7" fill="#2E7D5A" />
+    </marker>
+    <marker id="arrowAmber" markerWidth="9" markerHeight="7" refX="7" refY="3.5" orient="auto">
+      <polygon points="0 0, 9 3.5, 0 7" fill="#C47B12" />
+    </marker>
+  </defs>
+
+  <!-- Canvas Background -->
+  <rect width="1420" height="940" rx="20" fill="#FAF8F4" />
+
+  <!-- Top Header -->
+  <g transform="translate(44, 34)">
+    <rect x="0" y="2" width="44" height="44" rx="12" fill="#2E7D5A" />
+    <path d="M22 33 C14 27 11 21 11 16.5 A6.2 6.2 0 0 1 22 13 A6.2 6.2 0 0 1 33 16.5 C33 21 30 27 22 33 Z" fill="none" stroke="#FFFFFF" stroke-width="2.2" />
+    <polyline points="15,21 19.5,21 21.5,17 24,25 26,21 29,21" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+    <text x="58" y="24" class="sans title">家庭健康桌面看板 V4 系统架构</text>
+    <text x="58" y="46" class="sans subtitle">Electron 安全壳 × React 19 器官双轴视图 × 多模态原件直读 × 全量档案 AI 健康助手 × 本机 SQLite v3 保险库</text>
+
+    <!-- Trust pills on top right -->
+    <g transform="translate(918, 6)">
+      <rect x="0" y="0" width="114" height="30" rx="15" fill="#EBF5EF" stroke="#B7DEC7" />
+      <text x="57" y="19" text-anchor="middle" class="sans pill-text" fill="#216346">本机优先存储</text>
+      <rect x="126" y="0" width="136" height="30" rx="15" fill="#FEF6E6" stroke="#F0CF95" />
+      <text x="194" y="19" text-anchor="middle" class="sans pill-text" fill="#9E5E06">PII 脱敏与医疗红线</text>
+      <rect x="274" y="0" width="140" height="30" rx="15" fill="#F1EFE9" stroke="#D8D2C6" />
+      <text x="344" y="19" text-anchor="middle" class="mono pill-text" fill="#3B4742">Zod IPC · 15 表</text>
+    </g>
+  </g>
+
+  <!-- ==================== LAYER 1: RENDERER UI ==================== -->
+  <g transform="translate(44, 108)">
+    <rect width="1332" height="178" rx="16" fill="#FFFFFF" stroke="#E2DDD2" stroke-width="1.5" filter="url(#cardShadow)" />
+    <rect x="18" y="14" width="222" height="24" rx="12" fill="#EBF5EF" />
+    <text x="129" y="30" text-anchor="middle" class="sans layer-tag" fill="#216346">1. 渲染层 · React 19 + TailwindCSS</text>
+    <text x="1310" y="30" text-anchor="end" class="mono card-sub">apps/desktop/src/renderer · Light Mode 适老大字号</text>
+
+    <!-- 5 UI Cards -->
+    <g transform="translate(18, 52)">
+      <rect width="246" height="106" rx="12" fill="#FAF8F4" stroke="#E5DFD3" />
+      <text x="16" y="28" class="sans card-title">健康总览 · 身体图谱</text>
+      <text x="16" y="50" class="sans card-sub">成人 / 女性 / 儿童三套解剖插画</text>
+      <text x="16" y="70" class="sans card-sub">八大器官系统状态温和映射</text>
+      <text x="16" y="90" class="mono code-sub">OverviewPage + BodyHealthMap</text>
+    </g>
+
+    <g transform="translate(280, 52)">
+      <rect width="246" height="106" rx="12" fill="#FAF8F4" stroke="#E5DFD3" />
+      <text x="16" y="28" class="sans card-title">双轴投影 · 详情与指南</text>
+      <text x="16" y="50" class="sans card-sub">身体系统跨年去重趋势曲线</text>
+      <text x="16" y="70" class="sans card-sub">检查时间轴 + 饮食运动生活指南</text>
+      <text x="16" y="90" class="mono code-sub">Systems / Timeline / Lifestyle</text>
+    </g>
+
+    <g transform="translate(542, 52)">
+      <rect width="246" height="106" rx="12" fill="#FAF8F4" stroke="#E5DFD3" />
+      <text x="16" y="28" class="sans card-title">资料整理与原图对照</text>
+      <text x="16" y="50" class="sans card-sub">PDF / 照片 / 长截图 / Word 入队</text>
+      <text x="16" y="70" class="sans card-sub">左高清原图微调、右快速改归成员</text>
+      <text x="16" y="90" class="mono code-sub">AttentionEditDrawer</text>
+    </g>
+
+    <g transform="translate(804, 52)">
+      <rect width="282" height="106" rx="12" fill="#EBF5EF" stroke="#9ACBB0" stroke-width="1.5" />
+      <text x="16" y="28" class="sans card-title" fill="#18543A">AI 健康助手 · 全量上下文对话</text>
+      <text x="16" y="50" class="sans card-sub">随成员切换隔离多会话，支持全屏</text>
+      <text x="16" y="70" class="sans card-sub">10 张附图提问 · [D#] 跳原图 · 状态提炼</text>
+      <text x="16" y="90" class="mono code-sub">HealthChatDrawer (LRU Cache)</text>
+    </g>
+
+    <g transform="translate(1102, 52)">
+      <rect width="212" height="106" rx="12" fill="#FEF6E6" stroke="#EED096" />
+      <text x="16" y="28" class="sans card-title" fill="#7D4903">同意门禁与模型设置</text>
+      <text x="16" y="50" class="sans card-sub">按用途隔离首次知情同意弹窗</text>
+      <text x="16" y="70" class="sans card-sub">HTTP API / 本机订阅 CLI 切换</text>
+      <text x="16" y="90" class="mono code-amber">LightModals + bridge.ts</text>
+    </g>
+  </g>
+
+  <!-- Vertical Arrow 1 -> 2 (IPC Bridge) -->
+  <g transform="translate(44, 294)">
+    <rect x="296" y="6" width="740" height="42" rx="10" fill="#F1EFE9" stroke="#D5CEC0" />
+    <text x="666" y="26" text-anchor="middle" class="sans card-title" style="font-size:13.5px;">受控预加载沙盒桥接 · Preload ContextBridge + Zod Schema 强校验（仅暴露授权 IPC 与 4 类增量事件推送）</text>
+    <text x="666" y="42" text-anchor="middle" class="mono card-sub" style="font-size:10.5px;">contextIsolation: true · sandbox: true · ipcOriginGuard · docUpdated / jobUpdated / assessmentUpdated / chatStreamEvent</text>
+    <line x1="666" y1="-8" x2="666" y2="6" stroke="#2E7D5A" stroke-width="2.2" marker-end="url(#arrowGreen)" />
+    <line x1="666" y1="48" x2="666" y2="64" stroke="#2E7D5A" stroke-width="2.2" marker-end="url(#arrowGreen)" />
+  </g>
+
+  <!-- ==================== LAYER 2: MAIN SERVICE & CORE ENGINE ==================== -->
+  <g transform="translate(44, 360)">
+    <rect width="1332" height="290" rx="16" fill="#FFFFFF" stroke="#E2DDD2" stroke-width="1.5" filter="url(#cardShadow)" />
+    <rect x="18" y="14" width="290" height="24" rx="12" fill="#EBF5EF" />
+    <text x="163" y="30" text-anchor="middle" class="sans layer-tag" fill="#216346">2. 主进程服务与核心引擎层 · Main + Engine</text>
+    <text x="1310" y="30" text-anchor="end" class="mono card-sub">V4AppService + packages/engine + packages/contracts</text>
+
+    <!-- Left column: Ingestion & Extraction -->
+    <g transform="translate(18, 52)">
+      <rect width="312" height="218" rx="12" fill="#FAF8F4" stroke="#E5DFD3" />
+      <rect x="14" y="14" width="100" height="20" rx="10" fill="#DDF0E5" />
+      <text x="64" y="28" text-anchor="middle" class="sans pill-text" fill="#216346">资料预处理与提取</text>
+      <text x="14" y="54" class="sans card-title">多格式转码与单文档队列</text>
+      <text x="14" y="76" class="sans card-sub">• PDF 矢量层 + 原页渲染（禁本机 OCR）</text>
+      <text x="14" y="96" class="sans card-sub">• HEIC 解码 / 长截图 15% 重叠切片</text>
+      <text x="14" y="116" class="sans card-sub">• Docx / Doc 内置 A4 离屏转页</text>
+      <text x="14" y="136" class="sans card-sub">• 租约心跳调度，坏件 0 连坐，断点续跑</text>
+      <text x="14" y="156" class="sans card-sub">• 身份冲突保留分片结果，改归 0 重读</text>
+      <text x="14" y="182" class="mono code-sub">ingestion/ + scheduler/ + extraction/</text>
+      <text x="14" y="200" class="mono card-sub" style="font-size:10.5px;">normalize/ (软词典 · Top12 换算 · 同日去重)</text>
+    </g>
+
+    <!-- Center-Left: Assessment & Redlines -->
+    <g transform="translate(346, 52)">
+      <rect width="302" height="218" rx="12" fill="#FAF8F4" stroke="#E5DFD3" />
+      <rect x="14" y="14" width="114" height="20" rx="10" fill="#DDF0E5" />
+      <text x="71" y="28" text-anchor="middle" class="sans pill-text" fill="#216346">全量综合与安全护栏</text>
+      <text x="14" y="54" class="sans card-title">2 步综合评估 + 守卫防线</text>
+      <text x="14" y="76" class="sans card-sub">• 读取成员全量事实 + 跨器官趋势 + 笔记</text>
+      <text x="14" y="96" class="sans card-sub">• 独立轻复核（覆盖引用与前提一致性）</text>
+      <text x="14" y="116" class="sans card-sub">• 三重医疗红线：禁新确诊 / 处方 / 中药</text>
+      <text x="14" y="136" class="sans card-sub">• 发前正则脱敏：姓名、证件号、+86 手机</text>
+      <text x="14" y="156" class="sans card-sub">• 版本化发布快照（新败不清空旧解读）</text>
+      <text x="14" y="182" class="mono code-sub">assessment/assess-member.ts</text>
+      <text x="14" y="200" class="mono card-sub" style="font-size:10.5px;">safety-guard.ts (流式句界即时阻断)</text>
+    </g>
+
+    <!-- Center-Right: Health Chat Engine -->
+    <g transform="translate(664, 52)">
+      <rect width="334" height="218" rx="12" fill="#EBF5EF" stroke="#9ACBB0" stroke-width="1.5" />
+      <rect x="14" y="14" width="122" height="20" rx="10" fill="#2E7D5A" />
+      <text x="75" y="28" text-anchor="middle" class="sans pill-text" fill="#FFFFFF">AI 健康助手专用管线</text>
+      <text x="14" y="54" class="sans card-title" fill="#18543A">全量上下文 + 状态提炼引擎</text>
+      <text x="14" y="76" class="sans card-sub">• 自动挂载：指标 / 临床小结 / 笔记 / 综合解读</text>
+      <text x="14" y="96" class="sans card-sub">• 近 16 轮历史窗口 + 近 2 轮最多 10 图配额</text>
+      <text x="14" y="116" class="sans card-sub">• 文档改归/排除即时中止流并遮罩旧引用</text>
+      <text x="14" y="136" class="sans card-sub">• 「记入个人记录」二次请求 + 原文锚定校对</text>
+      <text x="14" y="156" class="sans card-sub">• 急症红旗触发即时人工就医提示横幅</text>
+      <text x="14" y="182" class="mono code-sub">packages/engine/src/chat/health-chat.ts</text>
+      <text x="14" y="200" class="mono card-sub" style="font-size:10.5px;">EXIF 擦除缩放 + 并发 &lt;= 2 惰性加载</text>
+    </g>
+
+    <!-- Right column: Unified Model Client -->
+    <g transform="translate(1014, 52)">
+      <rect width="300" height="218" rx="12" fill="#FEF6E6" stroke="#EED096" />
+      <rect x="14" y="14" width="114" height="20" rx="10" fill="#D48A1A" />
+      <text x="71" y="28" text-anchor="middle" class="sans pill-text" fill="#FFFFFF">双轨模型通信网关</text>
+      <text x="14" y="54" class="sans card-title" fill="#7D4903">无状态统一 ModelClient</text>
+      <text x="14" y="76" class="sans card-sub">• HTTP SSE 四协议全兼容：</text>
+      <text x="14" y="94" class="mono card-sub" style="font-size:10.4px;">OpenAI Chat / Responses / Gemini / Claude</text>
+      <text x="14" y="116" class="sans card-sub">• 本地算力与订阅 CLI（最小沙盒隔离）：</text>
+      <text x="14" y="134" class="mono card-sub" style="font-size:10.4px;">Ollama / oMLX / Codex / Claude / agy</text>
+      <text x="14" y="156" class="sans card-sub">• TTFB / 空闲 / 总时长三段超时与终态校对</text>
+      <text x="14" y="182" class="mono code-amber">ai/http-sse-driver.ts</text>
+      <text x="14" y="200" class="mono card-sub" style="font-size:10.5px;">ai/cli-agent-driver.ts</text>
+    </g>
+
+    <!-- Horizontal connectors inside Layer 2 -->
+    <line x1="330" y1="160" x2="346" y2="160" stroke="#2E7D5A" stroke-width="2" marker-end="url(#arrowGreen)" />
+    <line x1="648" y1="160" x2="664" y2="160" stroke="#2E7D5A" stroke-width="2" marker-end="url(#arrowGreen)" />
+    <line x1="998" y1="160" x2="1014" y2="160" stroke="#C47B12" stroke-width="2" marker-end="url(#arrowAmber)" />
+  </g>
+
+  <!-- Vertical Arrow 2 -> 3 & External Providers -->
+  <g transform="translate(44, 656)">
+    <line x1="440" y1="-6" x2="440" y2="42" stroke="#2E7D5A" stroke-width="2.2" marker-end="url(#arrowGreen)" />
+    <text x="454" y="24" class="sans edge-label">SQLite WAL 原子事务 &amp; 按 SHA-256 不可变落盘</text>
+    <line x1="1164" y1="-6" x2="1164" y2="42" stroke="#C47B12" stroke-width="2.2" marker-end="url(#arrowAmber)" />
+    <text x="1178" y="24" class="sans edge-label">显式知情同意后脱敏直连</text>
+  </g>
+
+  <!-- ==================== LAYER 3: STORAGE + VAULT + SECURITY + EXTERNAL ==================== -->
+  <g transform="translate(44, 700)">
+    <!-- Left Storage Box -->
+    <rect width="932" height="202" rx="16" fill="#FFFFFF" stroke="#E2DDD2" stroke-width="1.5" filter="url(#cardShadow)" />
+    <rect x="18" y="14" width="242" height="24" rx="12" fill="#EBF5EF" />
+    <text x="139" y="30" text-anchor="middle" class="sans layer-tag" fill="#216346">3. 本机持久化与隐私保险库 · Storage</text>
+    <text x="912" y="30" text-anchor="end" class="mono card-sub">packages/storage/src/v4 · user_version = 3</text>
+
+    <g transform="translate(18, 52)">
+      <rect width="348" height="130" rx="12" fill="#FAF8F4" stroke="#E5DFD3" />
+      <text x="16" y="28" class="sans card-title">SQLite v3 核心库（15 张规范化表）</text>
+      <text x="16" y="50" class="sans card-sub">• 成员、原件、页预览、提取分片、化验、临床所见</text>
+      <text x="16" y="70" class="sans card-sub">• 版本化综合快照、个人备注、复查行动、任务租约</text>
+      <text x="16" y="90" class="sans card-sub">• 对话线程 &amp; 消息（复合外键 + 级联清除）</text>
+      <text x="16" y="112" class="mono code-sub">chat_threads / chat_messages (FK→members)</text>
+    </g>
+
+    <g transform="translate(382, 52)">
+      <rect width="256" height="130" rx="12" fill="#FAF8F4" stroke="#E5DFD3" />
+      <text x="16" y="28" class="sans card-title">不可变原件与附件保险库</text>
+      <text x="16" y="50" class="sans card-sub">• 原始体检单据按 SHA-256 寻址存入</text>
+      <text x="16" y="70" class="sans card-sub">• 聊天附图与缩略图沙盒路径隔离清理</text>
+      <text x="16" y="90" class="sans card-sub">• 支持 .fhbackup 全量本机备份与恢复</text>
+      <text x="16" y="112" class="mono code-sub">vault.ts (0600 权限 + 孤儿回收)</text>
+    </g>
+
+    <g transform="translate(654, 52)">
+      <rect width="258" height="130" rx="12" fill="#FAF8F4" stroke="#E5DFD3" />
+      <text x="16" y="28" class="sans card-title">系统钥匙串凭证托管</text>
+      <text x="16" y="50" class="sans card-sub">• macOS Keychain / Win DPAPI 优先</text>
+      <text x="16" y="70" class="sans card-sub">• 降级使用 AES-256-GCM 随机主密钥</text>
+      <text x="16" y="90" class="sans card-sub">• API Key 永不回传前端渲染层</text>
+      <text x="16" y="112" class="mono code-sub">api-key-vault.ts + safeStorage</text>
+    </g>
+
+    <!-- Right External Models Box -->
+    <g transform="translate(948, 0)">
+      <rect width="384" height="202" rx="16" fill="#FFFDF9" stroke="#EED096" stroke-width="1.5" filter="url(#cardShadow)" />
+      <rect x="18" y="14" width="234" height="24" rx="12" fill="#FEF6E6" />
+      <text x="135" y="30" text-anchor="middle" class="sans layer-tag" fill="#9E5E06">4. 用户自选模型算力端点（可纯本地）</text>
+
+      <g transform="translate(18, 52)">
+        <rect width="348" height="60" rx="10" fill="#FFFFFF" stroke="#E5DFD3" />
+        <text x="14" y="24" class="sans card-title" style="font-size:13.5px;">云端多模态模型 API</text>
+        <text x="14" y="44" class="sans card-sub">Gemini · OpenAI · Claude · DeepSeek · 百炼 · Kimi</text>
+      </g>
+      <g transform="translate(18, 122)">
+        <rect width="348" height="60" rx="10" fill="#EBF5EF" stroke="#B7DEC7" />
+        <text x="14" y="24" class="sans card-title" style="font-size:13.5px;" fill="#216346">本机与局域网零外传通道</text>
+        <text x="14" y="44" class="sans card-sub">Ollama · oMLX · Codex / Claude / Gemini / agy CLI</text>
+      </g>
+    </g>
+  </g>
+</svg>

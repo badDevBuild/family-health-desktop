@@ -2,6 +2,8 @@
 
 冻结规范保存在 [`../../family-health-desktop-spec-v1/`](../../family-health-desktop-spec-v1/)；实现不会修改规范原文。当前产物是 **macOS arm64 未签名本机测试版**，不是已签名的公开发行包。
 
+- [使用教程（V4 桌面端）](user-guide.md)：安装、模型配置、资料导入、原图核对与 AI 助手操作指南。
+- [V4 核心重建与完整架构图](v4-core-rebuild-architecture.md)：V4 主线流程、双画幅架构图与模块设计。
 - [实施状态](implementation-status.md)：逐任务说明代码、测试、成品和外部阻断。
 - [验收结果](acceptance-results.md)：区分 PASS、NOT_RUN 与 BLOCKED。
 - [AT001–AT104 逐项矩阵](acceptance-matrix-AT001-AT104.md)：每一项的状态、当前证据和缺失条件。
