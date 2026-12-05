@@ -53,6 +53,7 @@ export interface MemberAnalysisInputV4 {
     referenceRange: string | null;
     seriesLine: string;
     hasAbnormal: boolean;
+    statusLabel: '含异常' | '待核对' | '正常' | '状态未知';
   }>;
   normalLabSummaries: string[];
   clinicalFindings: Array<{
@@ -134,11 +135,12 @@ function isAtLeastYearsOld(baseDate: string, targetDate: string | null, years: n
   return (baseMs - targetMs) >= years * 365 * 24 * 60 * 60 * 1_000;
 }
 
-/** 自由文本脱敏：替换已知姓名、18位身份证号及11位大陆手机号 */
+/** 自由文本脱敏：替换已知姓名、18位身份证号、11位大陆手机号及邮箱地址 */
 export function redactPiiText(text: string, knownNames: readonly string[]): string {
   let out = text
     .replace(/\b\d{17}[\dXx]\b/g, '[已脱敏证件号]')
-    .replace(/(?<!\d)1[3-9]\d{9}(?!\d)/g, '[已脱敏手机号]');
+    .replace(/(?<!\d)(?:\+?86[\s-]?)?1[3-9]\d(?:[\s-]?\d{4}){2}(?!\d)/g, '[已脱敏手机号]')
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[已脱敏邮箱]');
   for (const rawName of knownNames) {
     const name = rawName.trim();
     if (name.length >= 2) {
@@ -218,13 +220,18 @@ export function buildMemberAnalysisInput(params: {
   });
 
   const labTrends: MemberAnalysisInputV4['labTrends'] = [];
-  const normalCountByDoc = new Map<string, number>();
+  const normalItemsByDoc = new Map<string, string[]>();
 
   for (const trend of params.trends) {
     if (canFoldNormalTrend(trend)) {
       for (const pt of trend.points) {
+        const ptSummary = `${redact(trend.displayName)} ${redact(pt.valueText)}${pt.unit ? ` ${redact(pt.unit)}` : ''}`;
         for (const docId of pt.sourceDocIds) {
-          normalCountByDoc.set(docId, (normalCountByDoc.get(docId) ?? 0) + 1);
+          const list = normalItemsByDoc.get(docId) ?? [];
+          if (!list.includes(ptSummary)) {
+            list.push(ptSummary);
+          }
+          normalItemsByDoc.set(docId, list);
         }
       }
       continue;
@@ -235,7 +242,9 @@ export function buildMemberAnalysisInput(params: {
         .map((id) => docIdToRef.get(id))
         .filter((r): r is string => Boolean(r));
       const refTag = mappedRefs.length > 0 ? `[${mappedRefs.join(',')}]` : '';
-      const flag = pt.abnormalFlag !== 'normal' && pt.abnormalFlag !== 'unknown' ? `(${pt.abnormalFlag})` : '';
+      const flag = pt.abnormalFlag !== 'normal' && pt.abnormalFlag !== 'unknown'
+        ? `(${pt.abnormalFlag})`
+        : (pt.abnormalFlag === 'unknown' ? '(未判读)' : '');
       const attn = pt.needsAttention ? '[待核]' : '';
       return `${pt.date}: ${pt.valueText}${pt.unit ? ` ${pt.unit}` : ''}${flag}${attn}${refTag}`;
     });
@@ -244,6 +253,16 @@ export function buildMemberAnalysisInput(params: {
       ? `${trend.refLow ?? ''}~${trend.refHigh ?? ''}`
       : null);
     const systemHint = trend.systemIds[0];
+    const hasNeedsAttention = trend.points.some((p) => p.needsAttention);
+    const allConfirmedNormal = trend.points.length > 0
+      && trend.points.every((p) => p.abnormalFlag === 'normal' || p.abnormalFlag === 'negative');
+    const statusLabel: MemberAnalysisInputV4['labTrends'][number]['statusLabel'] = trend.hasAbnormal
+      ? '含异常'
+      : hasNeedsAttention
+        ? '待核对'
+        : allConfirmedNormal
+          ? '正常'
+          : '状态未知';
 
     labTrends.push({
       name: redact(trend.displayName),
@@ -251,15 +270,16 @@ export function buildMemberAnalysisInput(params: {
       unit: trend.unit ? redact(trend.unit) : null,
       referenceRange: refRange ? redact(refRange) : null,
       seriesLine: redact(seriesParts.join(' → ')),
-      hasAbnormal: trend.hasAbnormal
+      hasAbnormal: trend.hasAbnormal,
+      statusLabel
     });
   }
 
   const normalLabSummaries: string[] = [];
   for (const src of sources) {
-    const cnt = normalCountByDoc.get(src.documentId) ?? 0;
-    if (cnt > 0) {
-      normalLabSummaries.push(`${src.ref}(${src.date ?? '未知日期'}) ${src.title} 中另有 ${cnt} 项常规化验指标均已确认在参考范围`);
+    const items = normalItemsByDoc.get(src.documentId) ?? [];
+    if (items.length > 0) {
+      normalLabSummaries.push(`${src.ref}(${src.date ?? '未知日期'}) ${src.title} 中另有 ${items.length} 项常规化验指标均已确认在参考范围（${items.join('、')}）`);
     }
   }
 
@@ -324,7 +344,7 @@ export function buildMemberAnalysisInput(params: {
     noteRefMap.set(ref, n.noteId);
     return {
       ref,
-      kind: n.kind,
+      kind: redact(n.kind),
       effectiveDate: n.effectiveDate,
       text: redact(n.text)
     };
@@ -334,7 +354,7 @@ export function buildMemberAnalysisInput(params: {
   const safeMember: MemberAssessmentProfile = {
     relation: redact(params.member.relation),
     birthYear: params.member.birthYear,
-    genderContext: params.member.genderContext,
+    genderContext: params.member.genderContext ? redact(params.member.genderContext) : null,
     ...(params.member.familyContextNote ? { familyContextNote: redact(params.member.familyContextNote) } : {})
   };
 

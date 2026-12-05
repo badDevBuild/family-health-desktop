@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import {
+  buildChatProtocolPayload,
   buildProtocolEndpoint,
   buildProtocolPayload,
   clampMaxOutputTokens,
@@ -93,7 +94,7 @@ describe('DirectHttpModelClient & 4 种多模态 SSE / 非流式协议', () => {
         return createSseResponse([
           // 思考块（thought: true）必须跳过，且验证多行 data: 组帧
           'data: {"candidates":[{"content":{"parts":[{"text":"思考过程{broken","thought":true},',
-          '\ndata: {"text":"```json\\n{\\"ok\\":true,\\"value\\":42}\\n```"}]}}]}\n\n'
+          '\ndata: {"text":"```json\\n{\\"ok\\":true,\\"value\\":42}\\n```"}]},"finishReason":"STOP"}]}\n\n'
         ]);
       }
     });
@@ -225,11 +226,13 @@ describe('DirectHttpModelClient & 4 种多模态 SSE / 非流式协议', () => {
         callCount += 1;
         if (callCount === 1) {
           return createSseResponse([
-            'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"{broken json"}}\n\n'
+            'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"{broken json"}}\n\n',
+            'data: {"type":"message_stop"}\n\n'
           ]);
         }
         return createSseResponse([
-          'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"{\\"ok\\":true,\\"value\\":7}"}}\n\n'
+          'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"{\\"ok\\":true,\\"value\\":7}"}}\n\n',
+          'data: {"type":"message_stop"}\n\n'
         ]);
       }
     });
@@ -1199,5 +1202,566 @@ describe('DirectHttpModelClient & 4 种多模态 SSE / 非流式协议', () => {
       })
     ).rejects.toMatchObject({ code: 'fatal', retryable: false, httpCallsMade: 0 });
     expect(fetchCalls).toBe(0);
+  });
+
+  it('streamChat 支持 4 协议多轮自由对话流式吐字（无 JSON 约束）、纯文本拒图与 AbortSignal 中止', async () => {
+    const sampleImg = [{ mimeType: 'image/png', base64: 'AAAA' }];
+
+    // 1. 校验 4 种协议多轮对话 payload 绝不夹带 response_format / responseMimeType / JSON 强迫后缀
+    const oaiCompat = buildChatProtocolPayload({
+      protocol: 'openai_compatible',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-chat',
+      model: 'gpt-4o',
+      systemPrompt: '健康咨询系统提示',
+      turns: [
+        { role: 'user', content: '上一轮提问', encodedImages: sampleImg },
+        { role: 'assistant', content: '上一轮回答', encodedImages: [] },
+        { role: 'user', content: '这一轮追问', encodedImages: [] }
+      ],
+      maxOutputTokens: 2048,
+      temperature: 0.3
+    });
+    expect(oaiCompat.body).not.toHaveProperty('response_format');
+    expect((oaiCompat.body.messages as Array<unknown>)).toHaveLength(4);
+
+    const oaiResp = buildChatProtocolPayload({
+      protocol: 'openai_responses',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-chat',
+      model: 'gpt-5-mini',
+      systemPrompt: '健康咨询系统提示',
+      turns: [
+        { role: 'user', content: '问药', encodedImages: sampleImg },
+        { role: 'assistant', content: '已核对', encodedImages: [] }
+      ],
+      maxOutputTokens: 2048,
+      temperature: 0.3
+    });
+    expect(oaiResp.body).not.toHaveProperty('text');
+    expect((oaiResp.body.input as Array<{ role: string; content: unknown }>)[1]).toEqual({
+      role: 'assistant',
+      content: '已核对'
+    });
+
+    const geminiChat = buildChatProtocolPayload({
+      protocol: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: 'gm-chat',
+      model: 'gemini-3.8-flash',
+      systemPrompt: '健康咨询系统提示',
+      turns: [
+        { role: 'user', content: '问症状', encodedImages: [] },
+        { role: 'assistant', content: '回答', encodedImages: [] }
+      ],
+      maxOutputTokens: 2048,
+      temperature: 0.3
+    });
+    expect((geminiChat.body.generationConfig as Record<string, unknown>)).not.toHaveProperty('responseMimeType');
+    expect((geminiChat.body.contents as Array<{ role: string }>)[1]!.role).toBe('model');
+
+    const anthropicChat = buildChatProtocolPayload({
+      protocol: 'anthropic',
+      baseUrl: 'https://api.anthropic.com',
+      apiKey: 'ant-chat',
+      model: 'claude-3-7-sonnet',
+      systemPrompt: '健康咨询系统提示',
+      turns: [{ role: 'user', content: '问饮食', encodedImages: sampleImg }],
+      maxOutputTokens: 2048,
+      temperature: 0.3
+    });
+    expect(anthropicChat.body.system).toBe('健康咨询系统提示');
+
+    // 2. streamChat 实时回调 onDelta 并拼接完整回复
+    const deltas: string[] = [];
+    const client = new DirectHttpModelClient({
+      protocol: 'openai_compatible',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-chat-stream',
+      model: 'gpt-4o',
+      fetchImpl: async () => createSseResponse([
+        'data: {"choices":[{"delta":{"content":"结合您的档案，"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"建议多喝水并观察。"},"finish_reason":"stop"}]}\n\n',
+        'data: [DONE]\n\n'
+      ])
+    });
+
+    const streamRes = await client.streamChat({
+      systemPrompt: '家庭健康顾问',
+      messages: [{ role: 'user', content: '今天有点累怎么办' }],
+      onDelta: (d) => deltas.push(d)
+    });
+    expect(deltas).toEqual(['结合您的档案，', '建议多喝水并观察。']);
+    expect(streamRes.text).toBe('结合您的档案，建议多喝水并观察。');
+
+    // 3. 已知纯文本模型聊天发图前置拦截（0 次 fetch）
+    let textOnlyFetchCalls = 0;
+    const textOnlyClient = new DirectHttpModelClient({
+      protocol: 'openai_compatible',
+      baseUrl: 'https://api.deepseek.com/v1',
+      apiKey: 'sk-ds-text',
+      model: 'deepseek-chat',
+      fetchImpl: async () => {
+        textOnlyFetchCalls += 1;
+        return createSseResponse([]);
+      }
+    });
+    await expect(
+      textOnlyClient.streamChat({
+        systemPrompt: '家庭健康顾问',
+        messages: [{
+          role: 'user',
+          content: '帮我看药盒',
+          images: [{ path: '/tmp/nonexistent-chat.png', mimeType: 'image/png' }]
+        }]
+      })
+    ).rejects.toMatchObject({ code: 'fatal', httpCallsMade: 0 });
+    expect(textOnlyFetchCalls).toBe(0);
+
+    // 4. 异常流强校验：中途 error 事件、提前 EOF、length 截断、纯空响应均失败，非流式也不把 thinking JSON 当正文
+    const sseErrorClient = new DirectHttpModelClient({
+      protocol: 'openai_compatible',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-err',
+      model: 'gpt-4o',
+      fetchImpl: async () => createSseResponse([
+        'data: {"choices":[{"delta":{"content":"部分正文"}}]}\n\n',
+        'data: {"error":{"message":"upstream failed"}}\n\n'
+      ])
+    });
+    await expect(
+      sseErrorClient.streamChat({ systemPrompt: 's', messages: [{ role: 'user', content: 'u' }] })
+    ).rejects.toBeTruthy();
+
+    const eofClient = new DirectHttpModelClient({
+      protocol: 'openai_responses',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-eof',
+      model: 'gpt-5-mini',
+      fetchImpl: async () => createSseResponse([
+        'data: {"type":"response.output_text.delta","delta":"说到一半断开了"}\n\n'
+      ])
+    });
+    await expect(
+      eofClient.streamChat({ systemPrompt: 's', messages: [{ role: 'user', content: 'u' }] })
+    ).rejects.toThrow();
+
+    const truncatedClient = new DirectHttpModelClient({
+      protocol: 'openai_compatible',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-trunc',
+      model: 'gpt-4o',
+      fetchImpl: async () => createSseResponse([
+        'data: {"choices":[{"delta":{"content":"被截断的内容"},"finish_reason":"length"}]}\n\n',
+        'data: [DONE]\n\n'
+      ])
+    });
+    await expect(
+      truncatedClient.streamChat({ systemPrompt: 's', messages: [{ role: 'user', content: 'u' }] })
+    ).rejects.toThrow(/截断/);
+
+    const thinkingLeakJsonClient = new DirectHttpModelClient({
+      protocol: 'openai_compatible',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-json',
+      model: 'gpt-4o',
+      fetchImpl: async () => new Response(JSON.stringify({ thinking: 'internal thoughts', status: 'ok' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    });
+    await expect(
+      thinkingLeakJsonClient.streamChat({ systemPrompt: 's', messages: [{ role: 'user', content: 'u' }] })
+    ).rejects.toThrow();
+
+    // 5. Responses 非 completed 状态（缺失 status、incomplete 未识别原因、in_progress / cancelled）与截断 JSON 均失败且不推 onDelta
+    for (const badPayload of [
+      { output_text: '缺少 status 的文本' },
+      { status: 'incomplete', incomplete_details: { reason: 'weird_reason' }, output_text: '未识别原因文本' },
+      { status: 'in_progress', output_text: '半截文本' },
+      { status: 'cancelled', output_text: '半截文本' }
+    ]) {
+      const leakedDeltas: string[] = [];
+      const incompleteRespClient = new DirectHttpModelClient({
+        protocol: 'openai_responses',
+        baseUrl: 'https://api.openai.com/v1',
+        apiKey: 'sk-inc',
+        model: 'gpt-5-mini',
+        fetchImpl: async () => new Response(JSON.stringify(badPayload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })
+      });
+      await expect(
+        incompleteRespClient.streamChat({
+          systemPrompt: 's',
+          messages: [{ role: 'user', content: 'u' }],
+          onDelta: (d) => leakedDeltas.push(d)
+        })
+      ).rejects.toThrow();
+      expect(leakedDeltas).toEqual([]);
+    }
+
+    const deltasBeforeTruncatedError: string[] = [];
+    const nonStreamTruncatedClient = new DirectHttpModelClient({
+      protocol: 'openai_compatible',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-nt',
+      model: 'gpt-4o',
+      fetchImpl: async () => new Response(JSON.stringify({
+        choices: [{ message: { content: '未过校验的截断文本' }, finish_reason: 'length' }]
+      }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    });
+    await expect(
+      nonStreamTruncatedClient.streamChat({
+        systemPrompt: 's',
+        messages: [{ role: 'user', content: 'u' }],
+        onDelta: (d) => deltasBeforeTruncatedError.push(d)
+      })
+    ).rejects.toThrow(/截断/);
+    expect(deltasBeforeTruncatedError).toEqual([]);
+
+    const invalidNonJsonClient = new DirectHttpModelClient({
+      protocol: 'openai_compatible',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-raw',
+      model: 'gpt-4o',
+      fetchImpl: async () => new Response('not-json-body', {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    });
+    await expect(
+      invalidNonJsonClient.streamChat({ systemPrompt: 's', messages: [{ role: 'user', content: 'u' }] })
+    ).rejects.toThrow();
+
+    const corruptSseClient = new DirectHttpModelClient({
+      protocol: 'openai_compatible',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-corrupt',
+      model: 'gpt-4o',
+      fetchImpl: async () => createSseResponse([
+        'data: {"choices":[{"delta":{"content":"正常片段"}}]}\n\n',
+        'data: {corrupt-json-frame\n\n',
+        'data: [DONE]\n\n'
+      ])
+    });
+    await expect(
+      corruptSseClient.streamChat({ systemPrompt: 's', messages: [{ role: 'user', content: 'u' }] })
+    ).rejects.toThrow(/损坏数据帧/);
+
+    const unknownIncompleteSseClient = new DirectHttpModelClient({
+      protocol: 'openai_responses',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-sse-inc',
+      model: 'gpt-5-mini',
+      fetchImpl: async () => createSseResponse([
+        'data: {"type":"response.output_text.delta","delta":"半截未完内容"}\n\n',
+        'data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"custom_unknown"}}}\n\n'
+      ])
+    });
+    await expect(
+      unknownIncompleteSseClient.streamChat({ systemPrompt: 's', messages: [{ role: 'user', content: 'u' }] })
+    ).rejects.toThrow();
+
+    // 若流内先收到 response.incomplete（含空字符串 reason），即使随后再发 response.completed 与 [DONE] 也绝不可洗白为成功
+    for (const reason of ['custom_unknown', 'max_output_tokens', '']) {
+      const stickyIncompleteClient = new DirectHttpModelClient({
+        protocol: 'openai_responses',
+        baseUrl: 'https://api.openai.com/v1',
+        apiKey: 'sk-sse-sticky',
+        model: 'gpt-5-mini',
+        fetchImpl: async () => createSseResponse([
+          'data: {"type":"response.output_text.delta","delta":"半截正文"}\n\n',
+          `data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":${JSON.stringify(reason)}}}}\n\n`,
+          'data: {"type":"response.completed","response":{"status":"completed"}}\n\n',
+          'data: [DONE]\n\n'
+        ])
+      });
+      await expect(
+        stickyIncompleteClient.streamChat({ systemPrompt: 's', messages: [{ role: 'user', content: 'u' }] })
+      ).rejects.toThrow();
+    }
+
+    // 非流式 Responses 结构化调用若返回 incomplete(未知原因/空原因) 或 content_filter / refusal，即使含合法 JSON 也必须拒绝
+    for (const reason of ['', 'weird_reason', 'content_filter', 'refusal']) {
+      const badStructClient = new DirectHttpModelClient({
+        protocol: 'openai_responses',
+        baseUrl: 'https://api.openai.com/v1',
+        apiKey: 'sk-struct-inc',
+        model: 'gpt-5-mini',
+        fetchImpl: async () => new Response(JSON.stringify({
+          status: 'incomplete',
+          incomplete_details: { reason },
+          output_text: '{"ok":true,"value":1}'
+        }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })
+      });
+      await expect(
+        badStructClient.generateStructured({
+          purpose: 'extract',
+          systemPrompt: 's',
+          userPrompt: 'u',
+          schema: SimpleSchema
+        })
+      ).rejects.toThrow();
+    }
+
+    // Responses 流在 response.in_progress 后仅收到 [DONE]（缺失 response.completed）时，对话与结构化均必拒绝
+    const inProgressDoneFetch = async () => createSseResponse([
+      'data: {"type":"response.in_progress","response":{"status":"in_progress"}}\n\n',
+      'data: {"type":"response.output_text.delta","delta":"{\\"ok\\":true,\\"value\\":9}"}\n\n',
+      'data: [DONE]\n\n'
+    ]);
+    const inProgressClient = new DirectHttpModelClient({
+      protocol: 'openai_responses',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-sse-ip',
+      model: 'gpt-5-mini',
+      fetchImpl: inProgressDoneFetch
+    });
+    await expect(
+      inProgressClient.streamChat({ systemPrompt: 's', messages: [{ role: 'user', content: 'u' }] })
+    ).rejects.toThrow();
+    await expect(
+      inProgressClient.generateStructured({
+        purpose: 'extract',
+        systemPrompt: 's',
+        userPrompt: 'u',
+        schema: SimpleSchema
+      })
+    ).rejects.toThrow();
+
+    // openai_responses 收到跨协议 message_stop（缺少 response.completed）时，对话与结构化均必拒绝
+    const crossProtoMsgStopClient = new DirectHttpModelClient({
+      protocol: 'openai_responses',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-sse-ms',
+      model: 'gpt-5-mini',
+      fetchImpl: async () => createSseResponse([
+        'data: {"type":"response.output_text.delta","delta":"{\\"ok\\":true,\\"value\\":11}"}\n\n',
+        'data: {"type":"message_stop"}\n\n'
+      ])
+    });
+    await expect(
+      crossProtoMsgStopClient.streamChat({ systemPrompt: 's', messages: [{ role: 'user', content: 'u' }] })
+    ).rejects.toThrow();
+    await expect(
+      crossProtoMsgStopClient.generateStructured({
+        purpose: 'extract',
+        systemPrompt: 's',
+        userPrompt: 'u',
+        schema: SimpleSchema
+      })
+    ).rejects.toThrow();
+
+    // Round-9 P1-10：Anthropic 与 Gemini 模拟流若正文后仅有 [DONE]、缺少各自的 message_stop / finishReason，双入口均必拒绝
+    const anthropicDoneOnlyClient = new DirectHttpModelClient({
+      protocol: 'anthropic',
+      baseUrl: 'https://api.anthropic.com',
+      apiKey: 'sk-ant-done-only',
+      model: 'claude-3-7-sonnet',
+      fetchImpl: async () => createSseResponse([
+        'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"{\\"ok\\":true,\\"value\\":13}"}}\n\n',
+        'data: [DONE]\n\n'
+      ])
+    });
+    await expect(
+      anthropicDoneOnlyClient.streamChat({ systemPrompt: 's', messages: [{ role: 'user', content: 'u' }] })
+    ).rejects.toThrow();
+    await expect(
+      anthropicDoneOnlyClient.generateStructured({
+        purpose: 'extract',
+        systemPrompt: 's',
+        userPrompt: 'u',
+        schema: SimpleSchema
+      })
+    ).rejects.toThrow();
+
+    const geminiDoneOnlyClient = new DirectHttpModelClient({
+      protocol: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: 'AIzaDoneOnlyTestKey',
+      model: 'gemini-3.8-flash',
+      fetchImpl: async () => createSseResponse([
+        'data: {"candidates":[{"content":{"parts":[{"text":"{\\"ok\\":true,\\"value\\":14}"}]}}]}\n\n',
+        'data: [DONE]\n\n'
+      ])
+    });
+    await expect(
+      geminiDoneOnlyClient.streamChat({ systemPrompt: 's', messages: [{ role: 'user', content: 'u' }] })
+    ).rejects.toThrow();
+    await expect(
+      geminiDoneOnlyClient.generateStructured({
+        purpose: 'extract',
+        systemPrompt: 's',
+        userPrompt: 'u',
+        schema: SimpleSchema
+      })
+    ).rejects.toThrow();
+
+    // Round-10 P1-10：Anthropic 在 message_delta 后缺少 message_stop 断流，及 Gemini JSON 数组缺 finishReason 均必拒绝
+    const anthropicDeltaNoStopClient = new DirectHttpModelClient({
+      protocol: 'anthropic',
+      baseUrl: 'https://api.anthropic.com',
+      apiKey: 'sk-ant-delta-no-stop',
+      model: 'claude-3-7-sonnet',
+      fetchImpl: async () => createSseResponse([
+        'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"{\\"ok\\":true,\\"value\\":15}"}}\n\n',
+        'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n'
+      ])
+    });
+    await expect(
+      anthropicDeltaNoStopClient.streamChat({ systemPrompt: 's', messages: [{ role: 'user', content: 'u' }] })
+    ).rejects.toThrow();
+    await expect(
+      anthropicDeltaNoStopClient.generateStructured({
+        purpose: 'extract',
+        systemPrompt: 's',
+        userPrompt: 'u',
+        schema: SimpleSchema
+      })
+    ).rejects.toThrow();
+
+    const geminiArrayNoFinishClient = new DirectHttpModelClient({
+      protocol: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: 'AIzaArrayNoFinish',
+      model: 'gemini-3.8-flash',
+      fetchImpl: async () => new Response(
+        JSON.stringify([{ candidates: [{ content: { parts: [{ text: '{"ok":true,"value":16}' }] } }] }]),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    });
+    await expect(
+      geminiArrayNoFinishClient.streamChat({ systemPrompt: 's', messages: [{ role: 'user', content: 'u' }] })
+    ).rejects.toThrow();
+    await expect(
+      geminiArrayNoFinishClient.generateStructured({
+        purpose: 'extract',
+        systemPrompt: 's',
+        userPrompt: 'u',
+        schema: SimpleSchema
+      })
+    ).rejects.toThrow();
+
+    // Round-11 P1-10：Gemini/Anthropic 非流式 JSON 终态原因仅含空格时，双入口均必拒绝
+    const geminiWhitespaceFinishClient = new DirectHttpModelClient({
+      protocol: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: 'AIzaSpaceFinish',
+      model: 'gemini-3.8-flash',
+      fetchImpl: async () => new Response(
+        JSON.stringify([{ candidates: [{ content: { parts: [{ text: '{"ok":true,"value":17}' }] }, finishReason: '   ' }] }]),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    });
+    await expect(
+      geminiWhitespaceFinishClient.streamChat({ systemPrompt: 's', messages: [{ role: 'user', content: 'u' }] })
+    ).rejects.toThrow();
+    await expect(
+      geminiWhitespaceFinishClient.generateStructured({
+        purpose: 'extract',
+        systemPrompt: 's',
+        userPrompt: 'u',
+        schema: SimpleSchema
+      })
+    ).rejects.toThrow();
+
+    const anthropicWhitespaceStopClient = new DirectHttpModelClient({
+      protocol: 'anthropic',
+      baseUrl: 'https://api.anthropic.com',
+      apiKey: 'sk-ant-space-stop',
+      model: 'claude-3-7-sonnet',
+      fetchImpl: async () => new Response(
+        JSON.stringify({ type: 'message', content: [{ type: 'text', text: '{"ok":true,"value":18}' }], stop_reason: ' ' }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    });
+    await expect(
+      anthropicWhitespaceStopClient.streamChat({ systemPrompt: 's', messages: [{ role: 'user', content: 'u' }] })
+    ).rejects.toThrow();
+    await expect(
+      anthropicWhitespaceStopClient.generateStructured({
+        purpose: 'extract',
+        systemPrompt: 's',
+        userPrompt: 'u',
+        schema: SimpleSchema
+      })
+    ).rejects.toThrow();
+
+    // Round-12 P1-10：Anthropic SSE 空白 stop_reason 后跟 message_stop 及 OpenAI 兼容 JSON 带空格截断原因 " length " 均必拒绝
+    const anthropicSseBlankStopThenMsgStopClient = new DirectHttpModelClient({
+      protocol: 'anthropic',
+      baseUrl: 'https://api.anthropic.com',
+      apiKey: 'sk-ant-sse-blank',
+      model: 'claude-3-7-sonnet',
+      fetchImpl: async () => createSseResponse([
+        'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"{\\"ok\\":true,\\"value\\":19}"}}\n\n',
+        'data: {"type":"message_delta","delta":{"stop_reason":"   "}}\n\n',
+        'data: {"type":"message_stop"}\n\n'
+      ])
+    });
+    await expect(
+      anthropicSseBlankStopThenMsgStopClient.streamChat({ systemPrompt: 's', messages: [{ role: 'user', content: 'u' }] })
+    ).rejects.toThrow();
+    await expect(
+      anthropicSseBlankStopThenMsgStopClient.generateStructured({
+        purpose: 'extract',
+        systemPrompt: 's',
+        userPrompt: 'u',
+        schema: SimpleSchema
+      })
+    ).rejects.toThrow();
+
+    const anthropicSseNullStopThenMsgStopClient = new DirectHttpModelClient({
+      protocol: 'anthropic',
+      baseUrl: 'https://api.anthropic.com',
+      apiKey: 'sk-ant-sse-null',
+      model: 'claude-3-7-sonnet',
+      fetchImpl: async () => createSseResponse([
+        'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"{\\"ok\\":true,\\"value\\":19}"}}\n\n',
+        'data: {"type":"message_delta","delta":{"stop_reason":null}}\n\n',
+        'data: {"type":"message_stop"}\n\n'
+      ])
+    });
+    await expect(
+      anthropicSseNullStopThenMsgStopClient.streamChat({ systemPrompt: 's', messages: [{ role: 'user', content: 'u' }] })
+    ).rejects.toThrow();
+    await expect(
+      anthropicSseNullStopThenMsgStopClient.generateStructured({
+        purpose: 'extract',
+        systemPrompt: 's',
+        userPrompt: 'u',
+        schema: SimpleSchema
+      })
+    ).rejects.toThrow();
+
+    const openaiSpaceTruncatedJsonClient = new DirectHttpModelClient({
+      protocol: 'openai_compatible',
+      baseUrl: 'https://mock.local/v1',
+      apiKey: 'sk-oai-space-len',
+      model: 'gpt-4o',
+      fetchImpl: async () => new Response(
+        JSON.stringify({ choices: [{ message: { content: '{"ok":true,"value":20}' }, finish_reason: ' length ' }] }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    });
+    await expect(
+      openaiSpaceTruncatedJsonClient.streamChat({ systemPrompt: 's', messages: [{ role: 'user', content: 'u' }] })
+    ).rejects.toThrow();
+    await expect(
+      openaiSpaceTruncatedJsonClient.generateStructured({
+        purpose: 'extract',
+        systemPrompt: 's',
+        userPrompt: 'u',
+        schema: SimpleSchema
+      })
+    ).rejects.toMatchObject({ code: 'context_too_large' });
   });
 });

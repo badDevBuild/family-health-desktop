@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   FileStack,
   HeartPulse,
+  MessageCircle,
   Plus,
   Settings,
   ShieldCheck,
@@ -11,6 +12,8 @@ import {
 } from 'lucide-react';
 import type {
   V4AiSettingsView,
+  V4ChatCitationView,
+  V4ChatExtractedNoteCandidate,
   V4DocumentsQueuePayload,
   V4MemberOverview,
   V4MemberSummary
@@ -18,6 +21,7 @@ import type {
 import { getDesktopV4Bridge } from './bridge.js';
 import { AttentionEditDrawer, type AttentionEditTarget } from './AttentionEditDrawer.js';
 import { DocumentsQueuePage } from './DocumentsQueuePage.js';
+import { HealthChatDrawer, type ChatPrefillRequest } from './HealthChatDrawer.js';
 import { AiConsentModal, AiSettingsModal } from './LightModals.js';
 import { OverviewPage, type OverviewNoteDraft, type OverviewSubtab } from './OverviewPage.js';
 import { localTodayIso, setAppReducedMotion, SmoothDisclosure } from './v4-motion.js';
@@ -106,8 +110,11 @@ export function AppV4() {
     recipientLabel: string;
     endpointUrl: string | null;
     endpointKey: string | null;
+    scope: 'documents' | 'chat' | 'chat_extract';
+    action:
+      | { kind: 'documents'; opts: { includeFailed?: boolean; triggerAssessmentForMemberId?: string } }
+      | { kind: 'chat'; onAccepted: (accepted: { recipientLabel: string; endpointKey: string | null }) => void };
   } | null>(null);
-  const [pendingProcessOpts, setPendingProcessOpts] = useState<{ includeFailed?: boolean; triggerAssessmentForMemberId?: string } | null>(null);
   const [addingMember, setAddingMember] = useState(false);
   const [newMemberName, setNewMemberName] = useState('');
   const [newMemberRelation, setNewMemberRelation] = useState('家人');
@@ -115,6 +122,13 @@ export function AppV4() {
   const [toastText, setToastText] = useState<string | null>(null);
   const [overviewError, setOverviewError] = useState<string | null>(null);
   const [noteDrafts, setNoteDrafts] = useState<Record<string, OverviewNoteDraft>>({});
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatHasActiveStream, setChatHasActiveStream] = useState(false);
+  const [chatPrefill, setChatPrefill] = useState<ChatPrefillRequest | null>(null);
+  const [exitChatFullscreenSeq, setExitChatFullscreenSeq] = useState(0);
+  const [focusNoteRequest, setFocusNoteRequest] = useState<{ id: number; memberId: string; noteId: string } | null>(null);
+  const focusNoteSeqRef = useRef(0);
+  const chatPrefillSeqRef = useRef(0);
   const activeMemberIdRef = useRef<string | null>(null);
   const overviewReqIdRef = useRef(0);
   const aiSettingsVersionRef = useRef(0);
@@ -187,7 +201,7 @@ export function AppV4() {
     }
   }, [bridge]);
 
-  const refreshAll = useCallback(async (preferredMemberId?: string | null) => {
+  const refreshAll = useCallback(async (preferredMemberId?: string | null, updatedDocId?: string) => {
     const settingsVerBefore = aiSettingsVersionRef.current;
     const [membersRes, docsRes, aiRes] = await Promise.all([
       bridge.listMembers(),
@@ -206,7 +220,25 @@ export function AppV4() {
       setActiveMemberId(nextActive);
       await loadMemberOverview(nextActive);
     }
-    if (docsRes.ok) setQueueData(docsRes.data);
+    if (docsRes.ok) {
+      setQueueData(docsRes.data);
+      if (updatedDocId) {
+        setEditDrawerTarget((current) => {
+          if (!current) return null;
+          const targetDocId = current.kind === 'document_only' ? current.documentId : current.item.documentId;
+          if (targetDocId !== updatedDocId) return current;
+          const matched = docsRes.data.documents.find((d) => d.id === updatedDocId);
+          if (!matched || matched.excluded) return null;
+          if (current.kind === 'document_only' && current.expectedMemberId && matched.memberId !== current.expectedMemberId) {
+            return null;
+          }
+          if (current.kind !== 'document_only' && activeMemberIdRef.current && matched.memberId !== activeMemberIdRef.current) {
+            return null;
+          }
+          return current;
+        });
+      }
+    }
     if (aiRes.ok && settingsVerBefore === aiSettingsVersionRef.current) setAiSettings(aiRes.data);
   }, [bridge, loadMemberOverview]);
 
@@ -231,8 +263,8 @@ export function AppV4() {
       if (mounted) setLoading(false);
     });
 
-    const offDoc = bridge.onDocumentUpdated(() => {
-      void refreshAll();
+    const offDoc = bridge.onDocumentUpdated((payload) => {
+      void refreshAll(undefined, payload.documentId);
     });
     const offJob = bridge.onJobUpdated(() => {
       void bridge.listDocuments(null).then((d) => {
@@ -283,11 +315,12 @@ export function AppV4() {
     const res = await bridge.processAll(opts);
     if (!res.ok) {
       if (res.error.code === 'CONSENT_REQUIRED') {
-        setPendingProcessOpts(opts ?? {});
         setConsentPrompt({
           recipientLabel: res.error.recipientLabel ?? aiSettings?.recipientLabel ?? '已配置的模型服务',
           endpointUrl: res.error.endpointUrl ?? null,
-          endpointKey: res.error.endpointKey ?? null
+          endpointKey: res.error.endpointKey ?? null,
+          scope: 'documents',
+          action: { kind: 'documents', opts: opts ?? {} }
         });
         return;
       }
@@ -303,25 +336,143 @@ export function AppV4() {
   };
 
   const handleConsentConfirm = async (payload: { recipientLabel: string; endpointKey: string | null }) => {
+    const activeConsent = consentPrompt;
     setConsentPrompt(null);
-    const opts = pendingProcessOpts ?? {};
-    setPendingProcessOpts(null);
+    if (!activeConsent) return;
+
+    if (activeConsent.action.kind === 'chat') {
+      activeConsent.action.onAccepted(payload);
+      return;
+    }
+
+    const opts = activeConsent.action.opts;
     const res = await bridge.processAll({
       ...opts,
       consentAcceptedRecipient: payload.recipientLabel,
       ...(payload.endpointKey ? { consentAcceptedEndpointKey: payload.endpointKey } : {})
     });
     if (!res.ok && res.error.code === 'CONSENT_REQUIRED') {
-      setPendingProcessOpts(opts);
       setConsentPrompt({
         recipientLabel: res.error.recipientLabel ?? payload.recipientLabel,
         endpointUrl: res.error.endpointUrl ?? null,
-        endpointKey: res.error.endpointKey ?? null
+        endpointKey: res.error.endpointKey ?? null,
+        scope: 'documents',
+        action: { kind: 'documents', opts }
       });
       return;
     }
     await refreshAll();
   };
+
+  const handleAskAiAboutMetric = useCallback((metricName: string) => {
+    const memberId = activeMemberIdRef.current;
+    if (!memberId) return;
+    chatPrefillSeqRef.current += 1;
+    setChatOpen(true);
+    setChatPrefill({
+      id: chatPrefillSeqRef.current,
+      memberId,
+      text: `我看到近期的「${metricName}」变化，能结合我的全部档案帮我通俗解释一下需要注意什么吗？`
+    });
+  }, []);
+
+  const handleOpenChatCitation = useCallback((citation: V4ChatCitationView) => {
+    const curMemberId = activeMemberIdRef.current;
+    if (!curMemberId || !overview || overview.member.id !== curMemberId) return;
+
+    if (citation.targetType === 'document_page' && citation.documentId) {
+      const matchedDoc = (overview.documents ?? []).find(
+        (d) => d.id === citation.documentId && (d.status === 'ready' || d.status === 'ready_with_attention')
+      );
+      if (!matchedDoc) {
+        showToast('该参考资料已移除或改归其他成员档案');
+        return;
+      }
+      const maxPages = Math.max(1, matchedDoc.pageCount);
+      if (citation.pageNumber !== undefined && (citation.pageNumber < 1 || citation.pageNumber > maxPages)) {
+        showToast(`该参考引用页码（第 ${citation.pageNumber} 页）超出档案实际页数（共 ${maxPages} 页）`);
+        return;
+      }
+      const targetPage = citation.pageNumber ?? 1;
+      setEditDrawerTarget({
+        kind: 'document_only',
+        documentId: matchedDoc.id,
+        title: citation.label,
+        pageNumber: targetPage,
+        expectedMemberId: overview.member.id
+      });
+      return;
+    }
+    if (citation.targetType === 'note') {
+      const matchedNote = citation.noteId
+        ? overview.notes.find((n) => n.id === citation.noteId)
+        : undefined;
+      if (citation.noteId && !matchedNote) {
+        showToast('该条个人记录已被删除或不在当前成员档案中');
+        return;
+      }
+      setExitChatFullscreenSeq((s) => s + 1);
+      if (typeof window !== 'undefined' && window.innerWidth < 1120) {
+        setChatOpen(false);
+      }
+      setPage('overview');
+      setViewTab('overview');
+      if (matchedNote) {
+        focusNoteSeqRef.current += 1;
+        setFocusNoteRequest({
+          id: focusNoteSeqRef.current,
+          memberId: overview.member.id,
+          noteId: matchedNote.id
+        });
+        showToast('已为您定位到对应的“个人补充记录”');
+      } else {
+        showToast('已为您切换至成员档案，可在下方“个人补充记录”查看原文');
+      }
+    }
+  }, [overview, showToast]);
+
+  const handleSaveExtractedChatNotes = useCallback(async (
+    memberId: string,
+    notes: ReadonlyArray<V4ChatExtractedNoteCandidate & { key: string }>
+  ): Promise<{ savedKeys: string[]; failedKeys: string[]; lastError: string | null }> => {
+    const savedKeys: string[] = [];
+    const failedKeys: string[] = [];
+    let lastError: string | null = null;
+    for (const note of notes) {
+      try {
+        const res = await bridge.saveNote({
+          memberId,
+          kind: note.kind,
+          effectiveDate: note.effectiveDate || localTodayIso(),
+          content: note.content
+        });
+        if (res.ok) {
+          savedKeys.push(note.key);
+        } else {
+          failedKeys.push(note.key);
+          lastError = res.error.message;
+        }
+      } catch (err) {
+        failedKeys.push(note.key);
+        lastError = err instanceof Error && err.message.trim() ? err.message.trim() : '保存记录失败';
+      }
+    }
+    if (savedKeys.length > 0) {
+      try {
+        await refreshAll();
+      } catch {
+        // 刷新失败不应掩盖已保存成功清单，以免用户重试重复写入
+      }
+      showToast(
+        failedKeys.length > 0
+          ? `已记入 ${savedKeys.length} 条记录，另有 ${failedKeys.length} 条未保存，请检查后重试`
+          : `已记入 ${savedKeys.length} 条个人记录，重跑综合解读后将纳入分析`
+      );
+    } else if (lastError) {
+      showToast(lastError);
+    }
+    return { savedKeys, failedKeys, lastError };
+  }, [bridge, refreshAll, showToast]);
 
   const pendingBadgeCount = queueData.stats.queuedCount + queueData.stats.needsMemberCount + queueData.stats.needsAttentionCount;
   const displayedOverview = overview && !overviewError ? overview : null;
@@ -341,8 +492,10 @@ export function AppV4() {
     );
   }
 
+  const activeMember = members.find((m) => m.id === activeMemberId) ?? null;
+
   return (
-    <div className={reduceMotion ? 'app-shell reduce-motion' : 'app-shell'}>
+    <div className={`app-shell${reduceMotion ? ' reduce-motion' : ''}${chatOpen ? ' has-chat-open' : ''}`}>
       <aside className="sidebar">
         <div className="brand">
           <div className="brand__mark"><HeartPulse size={22} /></div>
@@ -502,6 +655,19 @@ export function AppV4() {
           </div>
 
           <div className="topbar__actions">
+            {members.length > 0 && (
+              <button
+                type="button"
+                className={`secondary-button v4-chat-trigger ${chatOpen ? 'is-active' : ''}`}
+                aria-expanded={chatOpen}
+                aria-label="打开或收起 AI 健康助手"
+                onClick={() => setChatOpen((v) => !v)}
+              >
+                <MessageCircle size={17} />
+                <span>问健康助手</span>
+                {chatHasActiveStream && <span className="v4-chat-trigger__dot" aria-hidden="true" />}
+              </button>
+            )}
             <button
               type="button"
               className={`ai-state ${aiSettings?.configured ? 'is-connected' : 'is-error'}`}
@@ -555,7 +721,9 @@ export function AppV4() {
                 }}
                 onOpenEditDrawer={(target) => setEditDrawerTarget(target)}
                 onOpenDocuments={() => setPage('documents')}
+                onAskAiAboutMetric={handleAskAiAboutMetric}
                 onToast={showToast}
+                focusNoteRequest={focusNoteRequest}
               />
             </div>
           )}
@@ -612,6 +780,32 @@ export function AppV4() {
         </main>
       </div>
 
+      <HealthChatDrawer
+        open={chatOpen}
+        onClose={() => setChatOpen(false)}
+        members={members}
+        activeMember={activeMember}
+        avatarLabels={avatarLabelMap}
+        aiSettings={aiSettings}
+        onSelectMember={handleSelectMember}
+        onOpenCitation={handleOpenChatCitation}
+        onSaveExtractedNotes={handleSaveExtractedChatNotes}
+        onOpenAiSettings={openAiSettings}
+        onRequestConsent={({ recipientLabel, endpointUrl, endpointKey, consentScope, onAccepted }) => {
+          setConsentPrompt({
+            recipientLabel,
+            endpointUrl,
+            endpointKey,
+            scope: consentScope ?? 'chat',
+            action: { kind: 'chat', onAccepted }
+          });
+        }}
+        prefillRequest={chatPrefill}
+        exitFullscreenSignal={exitChatFullscreenSeq}
+        onStreamingStateChange={setChatHasActiveStream}
+        onToast={showToast}
+      />
+
       <AttentionEditDrawer
         target={editDrawerTarget}
         members={members}
@@ -628,9 +822,9 @@ export function AppV4() {
         recipientLabel={consentPrompt?.recipientLabel ?? ''}
         endpointUrl={consentPrompt?.endpointUrl ?? null}
         endpointKey={consentPrompt?.endpointKey ?? null}
+        scope={consentPrompt?.scope ?? 'documents'}
         onCancel={() => {
           setConsentPrompt(null);
-          setPendingProcessOpts(null);
         }}
         onConfirm={(payload) => void handleConsentConfirm(payload)}
       />

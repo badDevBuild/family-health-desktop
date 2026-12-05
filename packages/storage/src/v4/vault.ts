@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   appendFileSync,
   chmodSync,
@@ -65,11 +65,28 @@ function tightenMode(filePath: string): void {
   }
 }
 
+function atomicWriteFile(absPath: string, buf: Buffer): void {
+  const tmpPath = `${absPath}.tmp-${process.pid}-${Date.now()}-${randomUUID().slice(0, 8)}`;
+  try {
+    writeFileSync(tmpPath, buf, { mode: 0o600 });
+    renameSync(tmpPath, absPath);
+  } catch (error) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // 清理临时文件失败时保留原始写入或重命名错误
+    }
+    throw error;
+  }
+  tightenMode(absPath);
+}
+
 /** V4 原件保险箱、页预览缓存与本地轮转事件日志 */
 export class V4Vault {
   readonly workspaceDir: string;
   readonly vaultDir: string;
   readonly pagesDir: string;
+  readonly chatAttachmentsDir: string;
   readonly logsDir: string;
   readonly backupsDir: string;
 
@@ -77,10 +94,11 @@ export class V4Vault {
     this.workspaceDir = resolve(workspaceDir);
     this.vaultDir = join(this.workspaceDir, 'vault');
     this.pagesDir = join(this.workspaceDir, 'pages');
+    this.chatAttachmentsDir = join(this.workspaceDir, 'chat-attachments');
     this.logsDir = join(this.workspaceDir, 'logs');
     this.backupsDir = join(this.workspaceDir, 'backups');
 
-    for (const dir of [this.workspaceDir, this.vaultDir, this.pagesDir, this.logsDir, this.backupsDir]) {
+    for (const dir of [this.workspaceDir, this.vaultDir, this.pagesDir, this.chatAttachmentsDir, this.logsDir, this.backupsDir]) {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
     }
   }
@@ -115,10 +133,7 @@ export class V4Vault {
 
     if (!existsSync(absPath)) {
       mkdirSync(join(this.vaultDir, prefix), { recursive: true, mode: 0o700 });
-      const tmpPath = `${absPath}.tmp-${process.pid}-${Date.now()}`;
-      writeFileSync(tmpPath, buf, { mode: 0o600 });
-      renameSync(tmpPath, absPath);
-      tightenMode(absPath);
+      atomicWriteFile(absPath, buf);
     }
 
     return {
@@ -195,10 +210,7 @@ export class V4Vault {
     const relPath = join('pages', safeDocId, `page-${String(pageNumber).padStart(3, '0')}.jpg`).replace(/\\/g, '/');
     const absPath = this.resolveSafePath(relPath);
     mkdirSync(join(this.pagesDir, safeDocId), { recursive: true, mode: 0o700 });
-    const tmpPath = `${absPath}.tmp-${process.pid}-${Date.now()}`;
-    writeFileSync(tmpPath, imageBytes, { mode: 0o600 });
-    renameSync(tmpPath, absPath);
-    tightenMode(absPath);
+    atomicWriteFile(absPath, imageBytes);
     return relPath;
   }
 
@@ -206,6 +218,32 @@ export class V4Vault {
     const safeDocId = documentId.replace(/[^a-zA-Z0-9_-]/g, '_');
     const targetDir = join(this.pagesDir, safeDocId);
     rmSync(targetDir, { recursive: true, force: true });
+  }
+
+  /** 按会话线程隔离存储聊天提问附图，返回相对 workspaceDir 的安全路径 */
+  storeChatAttachmentBuffer(threadId: string, bytes: Buffer | Uint8Array, extInput = '.jpg'): string {
+    const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
+    const safeThreadId = threadId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const ext = sanitizeExtension(extInput);
+    const fileName = `${randomUUID()}${ext}`;
+    const relPath = join('chat-attachments', safeThreadId, fileName).replace(/\\/g, '/');
+    const absPath = this.resolveSafePath(relPath);
+    mkdirSync(join(this.chatAttachmentsDir, safeThreadId), { recursive: true, mode: 0o700 });
+    atomicWriteFile(absPath, buf);
+    return relPath;
+  }
+
+  /** 删除对话线程时清理磁盘上的聊天附图目录，返回是否已彻底清理（含目录原本不存在） */
+  removeChatAttachmentThreadDir(threadId: string): boolean {
+    const safeThreadId = threadId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    if (!safeThreadId) return true;
+    const targetDir = join(this.chatAttachmentsDir, safeThreadId);
+    try {
+      rmSync(targetDir, { recursive: true, force: true });
+      return !existsSync(targetDir);
+    } catch {
+      return false;
+    }
   }
 
   removeVaultBlob(vaultRelPath: string): void {

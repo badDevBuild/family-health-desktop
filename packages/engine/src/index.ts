@@ -13,5 +13,6 @@ export * from './normalize/semantic-lab-merge.js';
 export * from './assessment/safety-guard.js';
 export * from './assessment/prompts.js';
 export * from './assessment/assess-member.js';
+export * from './chat/health-chat.js';
 export * from './scheduler/batch-runner.js';
 export * from './scheduler/persistent-scheduler.js';

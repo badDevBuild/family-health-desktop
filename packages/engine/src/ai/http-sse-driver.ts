@@ -5,6 +5,9 @@ import { z } from 'zod';
 import { parseStructuredJson } from '../contracts.js';
 import {
   ModelError,
+  type ChatStreamRequest,
+  type ChatStreamResponse,
+  type ChatTurnMessage,
   type ConnectionCheckResult,
   type ModelClient,
   type ModelImageInput,
@@ -915,6 +918,198 @@ export function buildProtocolPayload(params: {
   };
 }
 
+/** 构造自由文本多轮对话的各协议 Headers 与 JSON Body（支持纯文本与多模态附带图片，绝不注入 JSON 约束） */
+export function buildChatProtocolPayload(params: {
+  protocol: DirectApiProtocol;
+  baseUrl?: string;
+  apiKey: string;
+  model: string;
+  systemPrompt: string;
+  turns: ReadonlyArray<{
+    role: 'user' | 'assistant';
+    content: string;
+    encodedImages: ReadonlyArray<{ mimeType: string; base64: string }>;
+  }>;
+  maxOutputTokens: number;
+  temperature: number;
+  capabilities?: ProviderCapabilities;
+  degradation?: PayloadDegradationOptions;
+}): { headers: Record<string, string>; body: Record<string, unknown> } {
+  const {
+    protocol,
+    baseUrl = '',
+    apiKey,
+    model,
+    systemPrompt,
+    turns,
+    maxOutputTokens,
+    temperature,
+    degradation
+  } = params;
+  assertValidProtocol(protocol);
+
+  const capabilities = params.capabilities ?? resolveProviderCapabilities(protocol, baseUrl, model);
+  let effectiveMaxOutputTokens = clampMaxOutputTokens(maxOutputTokens, capabilities);
+  if (degradation?.maxOutputTokensCap !== undefined) {
+    effectiveMaxOutputTokens = clampMaxOutputTokens(effectiveMaxOutputTokens, degradation.maxOutputTokensCap);
+  }
+
+  const includeTemperature = capabilities.supportsTemperature && !degradation?.omitTemperature;
+  const clampedTemperature = capabilities.temperatureRange
+    ? Math.min(capabilities.temperatureRange.max, Math.max(capabilities.temperatureRange.min, temperature))
+    : temperature;
+  const includeImageDetail = capabilities.supportsImageDetail && !degradation?.omitImageDetail;
+
+  if (protocol === 'openai_compatible') {
+    const includeStreamOptions = capabilities.supportsStreamOptions && !degradation?.omitStreamOptions;
+    const messages: Array<Record<string, unknown>> = [{ role: 'system', content: systemPrompt }];
+    for (const turn of turns) {
+      if (turn.role === 'user' && turn.encodedImages.length > 0) {
+        const parts: Array<Record<string, unknown>> = [
+          { type: 'text', text: turn.content.trim() || '请结合附带图片与我的健康档案为我解答。' }
+        ];
+        for (const img of turn.encodedImages) {
+          const dataUrl = `data:${img.mimeType};base64,${img.base64}`;
+          parts.push({
+            type: 'image_url',
+            image_url: includeImageDetail ? { url: dataUrl, detail: 'high' } : { url: dataUrl }
+          });
+        }
+        messages.push({ role: 'user', content: parts });
+      } else {
+        messages.push({ role: turn.role, content: turn.content });
+      }
+    }
+
+    return {
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${apiKey}`,
+        ...capabilities.extraHeaders
+      },
+      body: {
+        model,
+        stream: true,
+        ...(includeStreamOptions ? { stream_options: { include_usage: true } } : {}),
+        ...(capabilities.useMaxCompletionTokens
+          ? { max_completion_tokens: effectiveMaxOutputTokens }
+          : { max_tokens: effectiveMaxOutputTokens }),
+        ...(includeTemperature ? { temperature: clampedTemperature } : {}),
+        messages
+      }
+    };
+  }
+
+  if (protocol === 'openai_responses') {
+    const input = turns.map((turn) => {
+      if (turn.role === 'assistant') {
+        return {
+          role: 'assistant',
+          content: turn.content
+        };
+      }
+      const parts: Array<Record<string, unknown>> = [
+        { type: 'input_text', text: turn.content.trim() || (turn.encodedImages.length > 0 ? '请结合附带图片与我的健康档案为我解答。' : '') }
+      ];
+      for (const img of turn.encodedImages) {
+        parts.push({
+          type: 'input_image',
+          image_url: `data:${img.mimeType};base64,${img.base64}`,
+          ...(includeImageDetail ? { detail: 'high' } : {})
+        });
+      }
+      return { role: 'user', content: parts };
+    });
+
+    return {
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${apiKey}`,
+        ...capabilities.extraHeaders
+      },
+      body: {
+        model,
+        stream: true,
+        store: false,
+        instructions: systemPrompt,
+        max_output_tokens: effectiveMaxOutputTokens,
+        input
+      }
+    };
+  }
+
+  if (protocol === 'gemini') {
+    const contents = turns.map((turn) => {
+      const parts: Array<Record<string, unknown>> = [];
+      const textValue = turn.content.trim() || (turn.role === 'user' && turn.encodedImages.length > 0 ? '请结合附带图片与我的健康档案为我解答。' : '');
+      if (textValue) {
+        parts.push({ text: textValue });
+      }
+      if (turn.role === 'user') {
+        for (const img of turn.encodedImages) {
+          parts.push({ inlineData: { mimeType: img.mimeType, data: img.base64 } });
+        }
+      }
+      return {
+        role: turn.role === 'assistant' ? 'model' : 'user',
+        parts
+      };
+    });
+
+    return {
+      headers: {
+        'content-type': 'application/json',
+        'x-goog-api-key': apiKey,
+        ...capabilities.extraHeaders
+      },
+      body: {
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents,
+        generationConfig: {
+          ...(includeTemperature ? { temperature: clampedTemperature } : {}),
+          maxOutputTokens: effectiveMaxOutputTokens
+        }
+      }
+    };
+  }
+
+  // anthropic
+  const messages = turns.map((turn) => {
+    if (turn.role === 'user' && turn.encodedImages.length > 0) {
+      const content: Array<Record<string, unknown>> = [];
+      for (const img of turn.encodedImages) {
+        content.push({
+          type: 'image',
+          source: { type: 'base64', media_type: img.mimeType, data: img.base64 }
+        });
+      }
+      content.push({
+        type: 'text',
+        text: turn.content.trim() || '请结合附带图片与我的健康档案为我解答。'
+      });
+      return { role: 'user', content };
+    }
+    return { role: turn.role, content: turn.content };
+  });
+
+  return {
+    headers: {
+      'content-type': 'application/json',
+      'x-api-key': apiKey,
+      'anthropic-version': '2023-06-01',
+      ...capabilities.extraHeaders
+    },
+    body: {
+      model,
+      stream: true,
+      max_tokens: effectiveMaxOutputTokens,
+      ...(includeTemperature ? { temperature: clampedTemperature } : {}),
+      system: systemPrompt,
+      messages
+    }
+  };
+}
+
 type ParameterDegradationDecision =
   | { kind: 'degrade'; next: PayloadDegradationOptions }
   | { kind: 'fatal_output_cap_too_small' }
@@ -928,8 +1123,9 @@ function computeParameterDegradation(params: {
   currentDegradation: PayloadDegradationOptions;
   hasImages: boolean;
   requestedMaxOutputTokens: number;
+  chatMode?: boolean;
 }): ParameterDegradationDecision {
-  const { bodyText, protocol, capabilities, currentDegradation, hasImages, requestedMaxOutputTokens } = params;
+  const { bodyText, protocol, capabilities, currentDegradation, hasImages, requestedMaxOutputTokens, chatMode } = params;
   const lower = bodyText.toLowerCase();
   const detailSearchTarget = extractDetailSearchTarget(bodyText, lower);
 
@@ -953,12 +1149,14 @@ function computeParameterDegradation(params: {
   }
 
   const sentResponseFormat =
-    protocol === 'anthropic'
+    chatMode
       ? false
-      : protocol === 'gemini'
-        ? !currentDegradation.omitResponseFormat
-        : (hasImages ? capabilities.supportsVisionJsonObject : capabilities.supportsJsonObject)
-          && !currentDegradation.omitResponseFormat;
+      : protocol === 'anthropic'
+        ? false
+        : protocol === 'gemini'
+          ? !currentDegradation.omitResponseFormat
+          : (hasImages ? capabilities.supportsVisionJsonObject : capabilities.supportsJsonObject)
+            && !currentDegradation.omitResponseFormat;
   const sentStreamOptions =
     protocol === 'openai_compatible'
     && capabilities.supportsStreamOptions
@@ -1033,6 +1231,7 @@ interface ParsedProtocolResult {
   finishReason: string | null;
   inputTokens: number | null;
   outputTokens: number | null;
+  sawTerminalEvent?: boolean;
 }
 
 /** 统一检查 Gemini parts（显式跳过 thought: true 思考段落） */
@@ -1072,7 +1271,9 @@ export function extractSseDelta(
     const first = choices[0] as Record<string, unknown> | undefined;
     const delta = first?.delta as Record<string, unknown> | undefined;
     if (typeof delta?.content === 'string') deltaText = delta.content;
-    if (typeof first?.finish_reason === 'string') finishReason = first.finish_reason;
+    if (typeof first?.finish_reason === 'string' && first.finish_reason.trim()) {
+      finishReason = first.finish_reason.trim();
+    }
     const usage = payload.usage as Record<string, unknown> | undefined;
     if (typeof usage?.prompt_tokens === 'number') inputTokens = usage.prompt_tokens;
     if (typeof usage?.completion_tokens === 'number') outputTokens = usage.completion_tokens;
@@ -1085,6 +1286,9 @@ export function extractSseDelta(
       deltaText = payload.delta;
     } else if (eventType === 'response.output_text.done' && typeof payload.text === 'string' && !alreadyHasText) {
       deltaText = payload.text;
+    } else if (eventType === 'error') {
+      const errObj = (payload.error && typeof payload.error === 'object' ? payload.error : payload) as Record<string, unknown>;
+      throw classifyProviderErrorPayload(errObj);
     } else if (eventType === 'response.failed') {
       const resp = payload.response as Record<string, unknown> | undefined;
       const respErr = resp?.error as Record<string, unknown> | undefined;
@@ -1093,10 +1297,18 @@ export function extractSseDelta(
     } else if (eventType === 'response.incomplete') {
       const resp = payload.response as Record<string, unknown> | undefined;
       const details = resp?.incomplete_details as Record<string, unknown> | undefined;
-      finishReason = typeof details?.reason === 'string' ? details.reason : 'max_output_tokens';
+      const rawReason = typeof details?.reason === 'string' ? details.reason.trim() : '';
+      finishReason = rawReason || 'incomplete_unknown';
+    } else if (eventType === 'response.cancelled') {
+      finishReason = 'cancelled';
+    } else if (eventType === 'response.in_progress' || eventType === 'response.created' || eventType === 'response.queued') {
+      const resp = payload.response as Record<string, unknown> | undefined;
+      const status = typeof resp?.status === 'string' ? resp.status.trim() : '';
+      finishReason = status || 'in_progress';
     } else if (eventType === 'response.completed') {
       const resp = payload.response as Record<string, unknown> | undefined;
-      finishReason = typeof resp?.status === 'string' ? resp.status : 'completed';
+      const status = typeof resp?.status === 'string' ? resp.status.trim() : '';
+      finishReason = status || 'completed';
       const usage = resp?.usage as Record<string, unknown> | undefined;
       if (typeof usage?.input_tokens === 'number') inputTokens = usage.input_tokens;
       if (typeof usage?.output_tokens === 'number') outputTokens = usage.output_tokens;
@@ -1118,7 +1330,9 @@ export function extractSseDelta(
     const content = first?.content as Record<string, unknown> | undefined;
     const parts = Array.isArray(content?.parts) ? content.parts : [];
     deltaText = extractGeminiPartsText(parts);
-    if (typeof first?.finishReason === 'string') finishReason = first.finishReason;
+    if (typeof first?.finishReason === 'string' && first.finishReason.trim()) {
+      finishReason = first.finishReason.trim();
+    }
     const usage = payload.usageMetadata as Record<string, unknown> | undefined;
     if (typeof usage?.promptTokenCount === 'number') inputTokens = usage.promptTokenCount;
     if (typeof usage?.candidatesTokenCount === 'number') outputTokens = usage.candidatesTokenCount;
@@ -1126,6 +1340,10 @@ export function extractSseDelta(
   }
 
   // anthropic
+  if (payload.type === 'error') {
+    const errObj = (payload.error && typeof payload.error === 'object' ? payload.error : payload) as Record<string, unknown>;
+    throw classifyProviderErrorPayload(errObj);
+  }
   if (payload.type === 'content_block_delta') {
     const delta = payload.delta as Record<string, unknown> | undefined;
     if (delta?.type === 'text_delta' && typeof delta.text === 'string') {
@@ -1133,7 +1351,9 @@ export function extractSseDelta(
     }
   } else if (payload.type === 'message_delta') {
     const delta = payload.delta as Record<string, unknown> | undefined;
-    if (typeof delta?.stop_reason === 'string') finishReason = delta.stop_reason;
+    if (typeof delta?.stop_reason === 'string' && delta.stop_reason.trim()) {
+      finishReason = delta.stop_reason.trim();
+    }
     const usage = payload.usage as Record<string, unknown> | undefined;
     if (typeof usage?.output_tokens === 'number') outputTokens = usage.output_tokens;
   } else if (payload.type === 'message_start') {
@@ -1154,7 +1374,11 @@ export function extractNonStreamingResponse(
   try {
     raw = JSON.parse(rawJson);
   } catch {
-    return { text: rawJson, finishReason: null, inputTokens: null, outputTokens: null };
+    throw new ModelError({
+      code: 'invalid_output',
+      retryable: true,
+      safeMessage: '模型非流式响应并非合法 JSON 格式，请重试'
+    });
   }
 
   const normalizedObj: Record<string, unknown> | null = Array.isArray(raw)
@@ -1171,14 +1395,17 @@ export function extractNonStreamingResponse(
     const choices = Array.isArray(normalizedObj.choices) ? normalizedObj.choices : [];
     const first = choices[0] as Record<string, unknown> | undefined;
     const msg = first?.message as Record<string, unknown> | undefined;
-    const text = typeof msg?.content === 'string' ? msg.content : rawJson;
-    const finishReason = typeof first?.finish_reason === 'string' ? first.finish_reason : null;
+    const text = typeof msg?.content === 'string' ? msg.content : '';
+    const finishReason = typeof first?.finish_reason === 'string' && first.finish_reason.trim()
+      ? first.finish_reason.trim()
+      : null;
     const usage = normalizedObj.usage as Record<string, unknown> | undefined;
     return {
       text,
       finishReason,
       inputTokens: typeof usage?.prompt_tokens === 'number' ? usage.prompt_tokens : null,
-      outputTokens: typeof usage?.completion_tokens === 'number' ? usage.completion_tokens : null
+      outputTokens: typeof usage?.completion_tokens === 'number' ? usage.completion_tokens : null,
+      sawTerminalEvent: true
     };
   }
 
@@ -1193,22 +1420,34 @@ export function extractNonStreamingResponse(
         const content = (item as Record<string, unknown>).content;
         if (!Array.isArray(content)) continue;
         for (const block of content) {
-          if (block && typeof block === 'object' && typeof (block as Record<string, unknown>).text === 'string') {
+          if (block && typeof block === 'object' && (block as Record<string, unknown>).type === 'output_text' && typeof (block as Record<string, unknown>).text === 'string') {
+            text += (block as Record<string, unknown>).text as string;
+          } else if (block && typeof block === 'object' && (block as Record<string, unknown>).type === undefined && typeof (block as Record<string, unknown>).text === 'string') {
             text += (block as Record<string, unknown>).text as string;
           }
         }
       }
     }
+    const respStatus = typeof normalizedObj.status === 'string' ? normalizedObj.status : null;
     const details = normalizedObj.incomplete_details as Record<string, unknown> | undefined;
-    const finishReason = normalizedObj.status === 'incomplete'
-      ? (typeof details?.reason === 'string' ? details.reason : 'max_output_tokens')
-      : (typeof normalizedObj.status === 'string' ? normalizedObj.status : null);
+    const rawIncompleteReason = typeof details?.reason === 'string' && details.reason.trim()
+      ? details.reason.trim()
+      : null;
+    const finishReason = respStatus === 'incomplete'
+      ? (rawIncompleteReason ?? 'incomplete_unknown')
+      : (respStatus === 'completed' ? 'stop' : respStatus);
+    const isKnownIncompleteTerminal = respStatus === 'incomplete'
+      && rawIncompleteReason !== null
+      && (TRUNCATION_REASONS.has(rawIncompleteReason)
+        || rawIncompleteReason === 'content_filter'
+        || rawIncompleteReason === 'refusal');
     const usage = normalizedObj.usage as Record<string, unknown> | undefined;
     return {
-      text: text || rawJson,
+      text,
       finishReason,
       inputTokens: typeof usage?.input_tokens === 'number' ? usage.input_tokens : null,
-      outputTokens: typeof usage?.output_tokens === 'number' ? usage.output_tokens : null
+      outputTokens: typeof usage?.output_tokens === 'number' ? usage.output_tokens : null,
+      sawTerminalEvent: respStatus === 'completed' || isKnownIncompleteTerminal
     };
   }
 
@@ -1226,11 +1465,11 @@ export function extractNonStreamingResponse(
       }
       const delta = extractSseDelta('gemini', obj, text.length > 0);
       if (delta.deltaText) text += delta.deltaText;
-      if (delta.finishReason) finishReason = delta.finishReason;
+      if (delta.finishReason?.trim()) finishReason = delta.finishReason.trim();
       if (delta.inputTokens !== null) inputTokens = delta.inputTokens;
       if (delta.outputTokens !== null) outputTokens = delta.outputTokens;
     }
-    return { text: text || rawJson, finishReason, inputTokens, outputTokens };
+    return { text, finishReason, inputTokens, outputTokens, sawTerminalEvent: Boolean(finishReason?.trim()) };
   }
 
   // anthropic
@@ -1240,17 +1479,20 @@ export function extractNonStreamingResponse(
       .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === 'object' && (b as Record<string, unknown>).type === 'text'))
       .map((b) => (typeof b.text === 'string' ? b.text : ''))
       .join('');
-    const finishReason = typeof normalizedObj.stop_reason === 'string' ? normalizedObj.stop_reason : null;
+    const finishReason = typeof normalizedObj.stop_reason === 'string' && normalizedObj.stop_reason.trim()
+      ? normalizedObj.stop_reason.trim()
+      : null;
     const usage = normalizedObj.usage as Record<string, unknown> | undefined;
     return {
-      text: text || rawJson,
+      text,
       finishReason,
       inputTokens: typeof usage?.input_tokens === 'number' ? usage.input_tokens : null,
-      outputTokens: typeof usage?.output_tokens === 'number' ? usage.output_tokens : null
+      outputTokens: typeof usage?.output_tokens === 'number' ? usage.output_tokens : null,
+      sawTerminalEvent: Boolean(finishReason)
     };
   }
 
-  return { text: rawJson, finishReason: null, inputTokens: null, outputTokens: null };
+  return { text: '', finishReason: null, inputTokens: null, outputTokens: null, sawTerminalEvent: true };
 }
 
 /** 按 SSE 规范空行组帧并合并多行 data: 字段，含 EOF flush */
@@ -1261,6 +1503,7 @@ export async function consumeSseStream(params: {
   abortController: AbortController;
   onTimeout: (reason: 'idle') => void;
   onProgress?: (bytes: number) => void;
+  onDelta?: (deltaText: string) => void;
 }): Promise<ParsedProtocolResult> {
   const reader = params.body.getReader();
   const decoder = new TextDecoder('utf-8');
@@ -1270,6 +1513,9 @@ export async function consumeSseStream(params: {
   let inputTokens: number | null = null;
   let outputTokens: number | null = null;
   let receivedBytes = 0;
+  let sawTerminalEvent = false;
+  let stickyIncompleteReason: string | null = null;
+  let sawInvalidStopReason = false;
 
   const processEventBlock = (block: string) => {
     const dataLines: string[] = [];
@@ -1280,17 +1526,72 @@ export async function consumeSseStream(params: {
     }
     if (dataLines.length === 0) return;
     const dataStr = dataLines.join('\n').trim();
-    if (!dataStr || dataStr === '[DONE]') return;
+    if (!dataStr) return;
+    if (dataStr === '[DONE]') {
+      if (params.protocol === 'openai_compatible' && !stickyIncompleteReason) {
+        sawTerminalEvent = true;
+      }
+      return;
+    }
 
     let parsed: Record<string, unknown>;
     try {
       parsed = JSON.parse(dataStr) as Record<string, unknown>;
     } catch {
-      return;
+      throw new ModelError({
+        code: 'invalid_output',
+        retryable: true,
+        safeMessage: '模型流式响应出现损坏数据帧，请重试'
+      });
+    }
+    if (params.protocol === 'anthropic' && parsed.type === 'message_delta') {
+      const rawDelta = parsed.delta as Record<string, unknown> | undefined;
+      if (
+        rawDelta
+        && 'stop_reason' in rawDelta
+        && (rawDelta.stop_reason === null || (typeof rawDelta.stop_reason === 'string' && !rawDelta.stop_reason.trim()))
+      ) {
+        sawInvalidStopReason = true;
+      }
     }
     const delta = extractSseDelta(params.protocol, parsed, text.length > 0);
-    if (delta.deltaText) text += delta.deltaText;
-    if (delta.finishReason) finishReason = delta.finishReason;
+    if (params.protocol === 'anthropic' && delta.finishReason) {
+      sawInvalidStopReason = false;
+    }
+    if (
+      !stickyIncompleteReason
+      && !sawInvalidStopReason
+      && (
+        (params.protocol === 'anthropic' && parsed.type === 'message_stop')
+        || (params.protocol === 'openai_responses' && parsed.type === 'response.completed' && (!delta.finishReason || delta.finishReason === 'completed'))
+      )
+    ) {
+      sawTerminalEvent = true;
+    }
+    if (delta.deltaText) {
+      text += delta.deltaText;
+      params.onDelta?.(delta.deltaText);
+    }
+    if (parsed.type === 'response.incomplete') {
+      const reason = delta.finishReason?.trim() || 'incomplete_unknown';
+      stickyIncompleteReason = reason;
+      finishReason = reason;
+      const isKnownIncomplete = TRUNCATION_REASONS.has(reason)
+        || reason === 'content_filter'
+        || reason === 'refusal';
+      if (isKnownIncomplete) {
+        sawTerminalEvent = true;
+      }
+    } else if (delta.finishReason && !stickyIncompleteReason) {
+      finishReason = delta.finishReason;
+      if (
+        params.protocol === 'openai_compatible'
+        || params.protocol === 'gemini'
+        || (params.protocol === 'openai_responses' && parsed.type === 'response.completed' && (delta.finishReason === 'completed' || delta.finishReason === 'stop'))
+      ) {
+        sawTerminalEvent = true;
+      }
+    }
     if (delta.inputTokens !== null) inputTokens = delta.inputTokens;
     if (delta.outputTokens !== null) outputTokens = delta.outputTokens;
   };
@@ -1331,7 +1632,7 @@ export async function consumeSseStream(params: {
     reader.releaseLock();
   }
 
-  return { text, finishReason, inputTokens, outputTokens };
+  return { text, finishReason, inputTokens, outputTokens, sawTerminalEvent };
 }
 
 export class DirectHttpModelClient implements ModelClient {
@@ -1555,11 +1856,40 @@ export class DirectHttpModelClient implements ModelClient {
           httpCallsMade
         });
       }
-      if (pass.finishReason === 'SAFETY' || pass.finishReason === 'RECITATION') {
+      if (
+        pass.finishReason === 'SAFETY'
+        || pass.finishReason === 'RECITATION'
+        || pass.finishReason === 'content_filter'
+        || pass.finishReason === 'refusal'
+        || pass.finishReason === 'PROHIBITED_CONTENT'
+        || pass.finishReason === 'BLOCKLIST'
+        || pass.finishReason === 'SPII'
+      ) {
         throw new ModelError({
           code: 'invalid_output',
           retryable: false,
           safeMessage: `模型响应因安全策略终止（${pass.finishReason}）`,
+          httpCallsMade
+        });
+      }
+      if (pass.sawTerminalEvent === false) {
+        throw new ModelError({
+          code: 'invalid_output',
+          retryable: true,
+          safeMessage: '模型输出未收到正常结束信号，请重试',
+          httpCallsMade
+        });
+      }
+      if (
+        this.config.protocol === 'openai_responses'
+        && pass.finishReason
+        && pass.finishReason !== 'stop'
+        && pass.finishReason !== 'completed'
+      ) {
+        throw new ModelError({
+          code: 'invalid_output',
+          retryable: true,
+          safeMessage: `模型响应未正常完成（${pass.finishReason}），请重试`,
           httpCallsMade
         });
       }
@@ -1604,6 +1934,269 @@ export class DirectHttpModelClient implements ModelClient {
         });
       }
     }
+  }
+
+  async streamChat(req: ChatStreamRequest): Promise<ChatStreamResponse> {
+    const startAt = Date.now();
+    const modelId = req.modelOverride?.trim() || this.config.model;
+    const totalImagesCount = req.messages.reduce((sum, turn) => sum + (turn.images?.length ?? 0), 0);
+    if (totalImagesCount > 0 && isKnownTextOnlyModel(modelId)) {
+      throw new ModelError({
+        code: 'fatal',
+        retryable: false,
+        httpCallsMade: 0,
+        safeMessage: TEXT_ONLY_MODEL_PREFLIGHT_SAFE_MESSAGE
+      });
+    }
+
+    const encodedTurns: Array<{
+      role: ChatTurnMessage['role'];
+      content: string;
+      encodedImages: Array<{ mimeType: string; base64: string }>;
+    }> = [];
+    for (const turn of req.messages) {
+      const encodedImages = await encodeImagesBase64(turn.images);
+      encodedTurns.push({
+        role: turn.role,
+        content: turn.content,
+        encodedImages
+      });
+    }
+
+    const capabilities = resolveProviderCapabilities(this.config.protocol, this.config.baseUrl, modelId);
+    const requestedMaxOutputTokens = req.maxOutputTokens ?? 4_096;
+    let httpCallsMade = 0;
+    let hasDegradedParams = false;
+    let activeDegradation: PayloadDegradationOptions = {};
+
+    const executeAttempt = async (): Promise<
+      { kind: 'ok'; value: ParsedProtocolResult; deferredNonStreamDelta: string | null } | { kind: 'retry_degraded' }
+    > => {
+      const controller = new AbortController();
+      let timeoutKind: 'ttfb' | 'idle' | 'total' | null = null;
+
+      const onExternalAbort = () => controller.abort();
+      if (req.signal) {
+        if (req.signal.aborted) {
+          throw new ModelError({ code: 'fatal', retryable: false, safeMessage: '对话生成已停止', httpCallsMade });
+        }
+        req.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+
+      const ttfbMs = req.timeouts?.ttfbMs ?? this.config.defaultTimeouts?.ttfbMs ?? DEFAULT_TTFB_MS;
+      const idleMs = req.timeouts?.idleMs ?? this.config.defaultTimeouts?.idleMs ?? DEFAULT_IDLE_MS;
+      const totalMs = req.timeouts?.totalMs ?? this.config.defaultTimeouts?.totalMs ?? DEFAULT_TOTAL_MS;
+
+      const ttfbTimer = setTimeout(() => {
+        timeoutKind = 'ttfb';
+        controller.abort();
+      }, ttfbMs);
+      const totalTimer = setTimeout(() => {
+        timeoutKind = 'total';
+        controller.abort();
+      }, totalMs);
+
+      try {
+        const endpoint = buildProtocolEndpoint(this.config, modelId);
+        const { headers, body } = buildChatProtocolPayload({
+          protocol: this.config.protocol,
+          baseUrl: this.config.baseUrl,
+          apiKey: this.config.apiKey,
+          model: modelId,
+          systemPrompt: req.systemPrompt,
+          turns: encodedTurns,
+          maxOutputTokens: requestedMaxOutputTokens,
+          temperature: req.temperature ?? 0.3,
+          capabilities,
+          degradation: activeDegradation
+        });
+        const fetchInit: RequestInit = {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(body),
+          redirect: 'error',
+          signal: controller.signal
+        };
+
+        httpCallsMade += 1;
+        const response = await this.fetchImpl(endpoint, fetchInit);
+        clearTimeout(ttfbTimer);
+
+        if (!response.ok) {
+          const errText = await response.text().catch(() => '');
+          if ((response.status === 400 || response.status === 422) && !isExplicitContextTooLargeError(errText) && !hasDegradedParams) {
+            const decision = computeParameterDegradation({
+              bodyText: errText,
+              protocol: this.config.protocol,
+              capabilities,
+              currentDegradation: activeDegradation,
+              hasImages: totalImagesCount > 0,
+              requestedMaxOutputTokens,
+              chatMode: true
+            });
+            if (decision?.kind === 'fatal_output_cap_too_small') {
+              throw new ModelError({
+                code: 'fatal',
+                retryable: false,
+                httpStatus: response.status,
+                httpCallsMade,
+                safeMessage: '当前模型允许的输出上限过小，无法完成回复'
+              });
+            }
+            if (decision?.kind === 'degrade') {
+              hasDegradedParams = true;
+              activeDegradation = decision.next;
+              return { kind: 'retry_degraded' };
+            }
+          }
+
+          const classified = classifyHttpFailure(response.status, errText, response.headers);
+          throw new ModelError({
+            code: classified.code,
+            retryable: classified.retryable,
+            safeMessage: classified.safeMessage,
+            httpCallsMade,
+            ...(classified.retryAfterMs !== undefined ? { retryAfterMs: classified.retryAfterMs } : {}),
+            ...(classified.httpStatus !== undefined ? { httpStatus: classified.httpStatus } : {})
+          });
+        }
+
+        const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
+        if (!response.body || contentType.includes('application/json')) {
+          const jsonText = await response.text();
+          const parsed = extractNonStreamingResponse(this.config.protocol, jsonText, response.headers);
+          return { kind: 'ok', value: parsed, deferredNonStreamDelta: parsed.text };
+        }
+
+        const streamed = await consumeSseStream({
+          protocol: this.config.protocol,
+          body: response.body,
+          idleMs,
+          abortController: controller,
+          onTimeout: (reason) => {
+            timeoutKind = reason;
+          },
+          onProgress: (receivedBytes) => {
+            req.onProgress?.({ receivedBytes, elapsedMs: Date.now() - startAt });
+          },
+          ...(req.onDelta ? { onDelta: req.onDelta } : {})
+        });
+        return { kind: 'ok', value: streamed, deferredNonStreamDelta: null };
+      } catch (error) {
+        if (error instanceof ModelError) {
+          if (error.httpCallsMade === httpCallsMade) throw error;
+          throw new ModelError({
+            code: error.code,
+            retryable: error.retryable,
+            safeMessage: error.safeMessage,
+            httpCallsMade,
+            ...(error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}),
+            ...(error.httpStatus !== undefined ? { httpStatus: error.httpStatus } : {}),
+            cause: error
+          });
+        }
+        if (req.signal?.aborted) {
+          throw new ModelError({ code: 'fatal', retryable: false, safeMessage: '对话生成已停止', httpCallsMade, cause: error });
+        }
+        if (timeoutKind === 'ttfb' || timeoutKind === 'idle' || timeoutKind === 'total') {
+          const label = timeoutKind === 'ttfb' ? '首字响应超时' : timeoutKind === 'idle' ? '流式响应中断超时' : '单次调用总时长超时';
+          throw new ModelError({
+            code: 'timeout',
+            retryable: true,
+            safeMessage: `模型调用${label}，请稍后重试`,
+            httpCallsMade,
+            cause: error
+          });
+        }
+        throw new ModelError({
+          code: 'server_busy',
+          retryable: true,
+          safeMessage: '连接模型接口时发生网络波动，请稍后重试',
+          httpCallsMade,
+          cause: error
+        });
+      } finally {
+        clearTimeout(ttfbTimer);
+        clearTimeout(totalTimer);
+        req.signal?.removeEventListener('abort', onExternalAbort);
+      }
+    };
+
+    let result: ParsedProtocolResult;
+    let deferredNonStreamDelta: string | null;
+    while (true) {
+      const attempt = await executeAttempt();
+      if (attempt.kind === 'ok') {
+        result = attempt.value;
+        deferredNonStreamDelta = attempt.deferredNonStreamDelta;
+        break;
+      }
+    }
+
+    if (result.finishReason && TRUNCATION_REASONS.has(result.finishReason)) {
+      throw new ModelError({
+        code: 'invalid_output',
+        retryable: true,
+        safeMessage: `模型回答因达到输出长度上限被截断（${result.finishReason}），请分段提问或重试`,
+        httpCallsMade
+      });
+    }
+    if (
+      result.finishReason === 'SAFETY'
+      || result.finishReason === 'RECITATION'
+      || result.finishReason === 'content_filter'
+      || result.finishReason === 'refusal'
+      || result.finishReason === 'PROHIBITED_CONTENT'
+      || result.finishReason === 'BLOCKLIST'
+      || result.finishReason === 'SPII'
+    ) {
+      throw new ModelError({
+        code: 'invalid_output',
+        retryable: false,
+        safeMessage: `模型响应因安全策略终止（${result.finishReason}）`,
+        httpCallsMade
+      });
+    }
+    if (!result.sawTerminalEvent) {
+      throw new ModelError({
+        code: 'server_busy',
+        retryable: true,
+        safeMessage: '模型流式回答未正常结束（连接提前中断），请重新发送尝试',
+        httpCallsMade
+      });
+    }
+    if (
+      this.config.protocol === 'openai_responses'
+      && result.finishReason
+      && result.finishReason !== 'stop'
+      && result.finishReason !== 'completed'
+    ) {
+      throw new ModelError({
+        code: 'invalid_output',
+        retryable: true,
+        safeMessage: `模型响应未正常完成（${result.finishReason}），请重试`,
+        httpCallsMade
+      });
+    }
+    if (!result.text.trim()) {
+      throw new ModelError({
+        code: 'invalid_output',
+        retryable: true,
+        safeMessage: '模型返回了空内容，未产生有效回答，请重试',
+        httpCallsMade
+      });
+    }
+    if (deferredNonStreamDelta) {
+      req.onDelta?.(deferredNonStreamDelta);
+    }
+
+    return {
+      text: result.text,
+      modelId,
+      latencyMs: Date.now() - startAt,
+      httpCallsMade,
+      usage: { inputTokens: result.inputTokens, outputTokens: result.outputTokens }
+    };
   }
 
   async checkConnection(signal?: AbortSignal): Promise<ConnectionCheckResult> {

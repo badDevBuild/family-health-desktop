@@ -1,6 +1,7 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ChunkExtractionOutputSchema,
@@ -23,19 +24,19 @@ afterEach(() => {
   }
 });
 
-describe('V4 13表 SQLite Schema、Vault 保险箱、行内微调、行动项状态继承与级联删除', () => {
-  it('建表严格收敛至 13 张表、启用 WAL 与 FK、限制 0o600 权限且阻断目录穿越', () => {
+describe('V4 15表 SQLite Schema、Vault 保险箱、行内微调、行动项状态继承、多会话对话与级联删除', () => {
+  it('建表严格收敛至 15 张表、启用 WAL 与 FK、限制 0o600 权限且阻断目录穿越', () => {
     const store = createTempStore();
     try {
       const tables = store.db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
         .all() as Array<{ name: string }>;
       expect(tables.map((t) => t.name).sort()).toEqual([...V4_TABLE_NAMES].sort());
-      expect(tables).toHaveLength(13);
+      expect(tables).toHaveLength(15);
 
       expect((store.db.pragma('journal_mode', { simple: true }) as string).toLowerCase()).toBe('wal');
       expect(store.db.pragma('foreign_keys', { simple: true })).toBe(1);
-      expect(store.db.pragma('user_version', { simple: true })).toBe(1);
+      expect(store.db.pragma('user_version', { simple: true })).toBe(3);
 
       if (process.platform !== 'win32') {
         const mode = statSync(store.dbPath).mode & 0o777;
@@ -1184,6 +1185,234 @@ describe('V4 13表 SQLite Schema、Vault 保险箱、行内微调、行动项状
       expect(tables.map((t) => t.name).sort()).toEqual([...V4_TABLE_NAMES].sort());
     } finally {
       store.close();
+    }
+  });
+
+  it('ChatRepositoryV4 支持按成员隔离的多会话 CRUD、附件存储清理与启动恢复中断流', () => {
+    const store = createTempStore();
+    try {
+      const m1 = store.members.createMember({ id: 'm-chat-1', displayName: '成员甲', relation: '本人' });
+      const m2 = store.members.createMember({ id: 'm-chat-2', displayName: '成员乙', relation: '配偶' });
+
+      const t1 = store.chat.createThread(m1.id, '肠胃不适咨询');
+      const t2 = store.chat.createThread(m1.id, '饮食建议咨询');
+      const tOther = store.chat.createThread(m2.id, '成员乙的咨询');
+
+      expect(store.chat.listThreads(m1.id).map((t) => t.id)).toEqual(expect.arrayContaining([t1.id, t2.id]));
+      expect(store.chat.listThreads(m1.id)).toHaveLength(2);
+      expect(store.chat.listThreads(m2.id)).toHaveLength(1);
+
+      const attRel = store.vault.storeChatAttachmentBuffer(t1.id, Buffer.from('png-mock'), '.png');
+      expect(existsSync(store.vault.resolveSafePath(attRel))).toBe(true);
+
+      const uMsg = store.chat.appendMessage({
+        threadId: t1.id,
+        memberId: m1.id,
+        role: 'user',
+        content: '帮我看下这盒药',
+        attachments: [{ id: 'att-1', displayName: 'box.png', mimeType: 'image/png', relPath: attRel }],
+        status: 'completed'
+      });
+      const aMsg = store.chat.appendMessage({
+        threadId: t1.id,
+        memberId: m1.id,
+        role: 'assistant',
+        content: '生成中…',
+        status: 'streaming'
+      });
+      expect(uMsg.attachments).toHaveLength(1);
+      expect(store.chat.listMessages(t1.id)).toHaveLength(2);
+
+      // 重启恢复中断中的 streaming 消息
+      const recovered = store.chat.markInterruptedStreamsAborted();
+      expect(recovered).toBe(1);
+      expect(store.chat.getMessage(aMsg.id)?.status).toBe('aborted');
+
+      // 删除 t1 同步级联删除消息与磁盘附图目录，且不影响 m2 的对话
+      expect(store.chat.deleteThread(t1.id)).toBe(true);
+      expect(existsSync(store.vault.resolveSafePath(attRel))).toBe(false);
+      expect(store.chat.listMessages(t1.id)).toHaveLength(0);
+      expect(store.chat.listThreads(m2.id).map((t) => t.id)).toEqual([tOther.id]);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('回归：复合外键防跨成员窜消息、v2→v3 迁移与高版本拒开、事务级联与清理队列重启补删', () => {
+    const store = createTempStore();
+    try {
+      const m1 = store.members.createMember({ id: 'm-fk-1', displayName: '成员甲', relation: '本人' });
+      const m2 = store.members.createMember({ id: 'm-fk-2', displayName: '成员乙', relation: '配偶' });
+
+      const committed = store.chat.commitChatTurnPair({
+        memberId: m1.id,
+        threadId: null,
+        newThreadId: 't-atomic-1',
+        newThreadTitle: '血压提问',
+        user: { content: '早起头晕', attachments: [], redFlagDetected: false },
+        assistant: { modelId: 'm', redFlagDetected: false }
+      });
+      expect(committed.thread.id).toBe('t-atomic-1');
+      expect(store.chat.listMessages('t-atomic-1', { limit: 1 })).toHaveLength(1);
+      expect(store.chat.listMessages('t-atomic-1', { limit: 1 })[0]!.id).toBe(committed.assistantMessage.id);
+
+      // 复合外键阻止跨成员写入 chat_messages
+      expect(() =>
+        store.chat.appendMessage({
+          threadId: 't-atomic-1',
+          memberId: m2.id,
+          role: 'user',
+          content: '越权消息',
+          status: 'completed'
+        })
+      ).toThrow();
+
+      // wrong memberId 无权获取或删除他人会话
+      expect(store.chat.getThread('t-atomic-1', m2.id)).toBeNull();
+      expect(store.chat.deleteThread('t-atomic-1', m2.id)).toBe(false);
+      expect(store.chat.getThread('t-atomic-1', m1.id)).not.toBeNull();
+
+      // 模拟清理失败写入 pending_chat_attachment_cleanups_v4 后，重启 store 自动补删残余目录
+      const staleDir = store.vault.resolveSafePath('chat-attachments/t-orphan-dir');
+      mkdirSync(staleDir, { recursive: true });
+      writeFileSync(join(staleDir, 'leftover.jpg'), Buffer.from('jpg'));
+      store.db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES ('pending_chat_attachment_cleanups_v4', ?, '2026-01-01T00:00:00Z')"
+      ).run(JSON.stringify(['t-orphan-dir']));
+      store.close();
+
+      const reopened = openV4HealthStore({ workspaceDir: store.vault.workspaceDir });
+      try {
+        expect(existsSync(staleDir)).toBe(false);
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      store.close();
+    }
+
+    // 验证 schema v2 -> v3 迁移保留历史消息并启用复合 FK，以及高版本拒开
+    const migDir = mkdtempSync(join(tmpdir(), 'v4-mig-v2-'));
+    tempDirs.push(migDir);
+    const dbPath = join(migDir, 'health-v4.db');
+    const rawDb = new Database(dbPath);
+    rawDb.pragma('foreign_keys = OFF');
+    rawDb.exec(`
+      CREATE TABLE members (id TEXT PRIMARY KEY, display_name TEXT NOT NULL, relation TEXT NOT NULL DEFAULT '本人', birth_year INTEGER, gender_context TEXT, family_context_note TEXT, aliases_json TEXT NOT NULL DEFAULT '[]', archived_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      INSERT INTO members (id, display_name, created_at, updated_at) VALUES ('m1', '测试甲', '2026-01-01', '2026-01-01'), ('m2', '测试乙', '2026-01-01', '2026-01-01');
+      CREATE TABLE chat_threads (id TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE chat_messages (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES chat_threads(id) ON DELETE CASCADE, member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE, role TEXT NOT NULL, content TEXT NOT NULL, attachments_json TEXT NOT NULL DEFAULT '[]', citations_json TEXT NOT NULL DEFAULT '[]', model_id TEXT, status TEXT NOT NULL DEFAULT 'completed', error_message TEXT, safety_flagged INTEGER NOT NULL DEFAULT 0, safety_notice TEXT, red_flag_detected INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+      INSERT INTO chat_threads (id, member_id, title, created_at, updated_at) VALUES ('th-1', 'm1', '旧对话', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+      INSERT INTO chat_threads (id, member_id, title, created_at, updated_at) VALUES ('th-orphan', 'm-missing', '无主孤儿对话', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+      INSERT INTO chat_messages (id, thread_id, member_id, role, content, created_at) VALUES ('msg-1', 'th-1', 'm1', 'user', '旧消息内容', '2026-01-01T00:00:00Z');
+      INSERT INTO chat_messages (id, thread_id, member_id, role, content, created_at) VALUES ('msg-conflict', 'th-1', 'm2', 'user', '跨成员冲突历史消息', '2026-01-01T00:05:00Z');
+      INSERT INTO chat_messages (id, thread_id, member_id, role, content, created_at) VALUES ('msg-orphan', 'th-orphan', 'm-missing', 'user', '无主线程消息', '2026-01-01T00:06:00Z');
+    `);
+    rawDb.pragma('user_version = 2');
+    rawDb.close();
+
+    const migrated = openV4HealthStore({ workspaceDir: migDir });
+    try {
+      expect(migrated.db.pragma('user_version', { simple: true })).toBe(3);
+      expect(migrated.db.pragma('foreign_key_check')).toEqual([]);
+      expect(migrated.chat.listMessages('th-1').map((m) => m.content)).toEqual(['旧消息内容']);
+      expect(migrated.chat.getThread('th-orphan')).toBeNull();
+      const quarantine = migrated.jobs.getSetting<Array<{
+        orphanThreads?: Array<{ id: string }>;
+        rows: Array<{ id: string; content: string }>;
+      }>>(
+        'v3_chat_migration_quarantine_v4'
+      );
+      expect(quarantine).toHaveLength(1);
+      expect(quarantine![0]!.orphanThreads?.map((t) => t.id)).toEqual(['th-orphan']);
+      expect(quarantine![0]!.rows.map((r) => r.content).sort()).toEqual(['无主线程消息', '跨成员冲突历史消息']);
+
+      // commitChatTurnPair 事务内回读失败时整事务回滚，不留半提交线程或消息
+      vi.spyOn(migrated.chat, 'getMessage').mockReturnValueOnce(null);
+      expect(() =>
+        migrated.chat.commitChatTurnPair({
+          memberId: 'm1',
+          newThreadTitle: '回滚事务测试',
+          user: { content: '测试半提交', attachments: [], redFlagDetected: false },
+          assistant: { modelId: 'mock', redFlagDetected: false }
+        })
+      ).toThrow(/CHAT_COMMIT_READBACK_FAILED/);
+      expect(migrated.chat.listThreads('m1').some((t) => t.title === '回滚事务测试')).toBe(false);
+
+      // updateMessage 事务内回读失败同样整体回滚，不留孤儿附件引用
+      const origMsg = migrated.chat.getMessage('msg-1')!;
+      vi.spyOn(migrated.chat, 'getMessage')
+        .mockReturnValueOnce(origMsg)
+        .mockReturnValueOnce(null);
+      expect(() =>
+        migrated.chat.updateMessage('msg-1', { content: '不应被部分提交的更新' })
+      ).toThrow(/CHAT_UPDATE_READBACK_FAILED/);
+      expect(migrated.chat.getMessage('msg-1')?.content).toBe('旧消息内容');
+
+      expect(() =>
+        migrated.chat.appendMessage({
+          threadId: 'th-1',
+          memberId: 'm2',
+          role: 'user',
+          content: '升级后禁止跨成员插入',
+          status: 'completed'
+        })
+      ).toThrow();
+
+      // 模拟已升至 v3 的旧库仍遗留无主孤儿线程/消息（含空字符串主键 ''）时，重新打开幂等隔离且不再重复写入审计批次
+      migrated.db.pragma('foreign_keys = OFF');
+      migrated.db
+        .prepare("INSERT INTO chat_threads (id, member_id, title, created_at, updated_at) VALUES ('th-v3-orphan', 'm-gone', '遗留孤儿', '2026-01-01', '2026-01-01')")
+        .run();
+      migrated.db
+        .prepare("INSERT INTO chat_threads (id, member_id, title, created_at, updated_at) VALUES ('', 'm-gone-empty', '空主键孤儿', '2026-01-01', '2026-01-01')")
+        .run();
+      migrated.db
+        .prepare("INSERT INTO chat_messages (id, thread_id, member_id, role, content, status, created_at) VALUES ('msg-v3-orphan', 'th-v3-orphan', 'm-gone', 'user', '遗留孤儿消息', 'completed', '2026-01-01')")
+        .run();
+      migrated.close();
+
+      const reopenedV3 = openV4HealthStore({ workspaceDir: migDir });
+      try {
+        expect(reopenedV3.db.pragma('foreign_key_check')).toEqual([]);
+        expect(reopenedV3.chat.getThread('th-v3-orphan')).toBeNull();
+        expect(reopenedV3.chat.getThread('')).toBeNull();
+        expect(reopenedV3.jobs.getSetting<unknown[]>('v3_chat_migration_quarantine_v4')).toHaveLength(2);
+      } finally {
+        reopenedV3.close();
+      }
+
+      // 第二次重开已无遗留孤儿：审计批次保持 2 不增，foreign_key_check 仍为空；且写盘异常时不留 .tmp-*
+      const reopenedAgain = openV4HealthStore({ workspaceDir: migDir });
+      try {
+        expect(reopenedAgain.db.pragma('foreign_key_check')).toEqual([]);
+        expect(reopenedAgain.jobs.getSetting<unknown[]>('v3_chat_migration_quarantine_v4')).toHaveLength(2);
+
+        const roRel = reopenedAgain.vault.storeChatAttachmentBuffer('th-ro', Buffer.from('ok-init'), '.jpg');
+        const roDir = join(reopenedAgain.vault.chatAttachmentsDir, 'th-ro');
+        expect(existsSync(reopenedAgain.vault.resolveSafePath(roRel))).toBe(true);
+        chmodSync(roDir, 0o500);
+        try {
+          expect(() =>
+            reopenedAgain.vault.storeChatAttachmentBuffer('th-ro', Buffer.from('fail-write'), '.jpg')
+          ).toThrow();
+        } finally {
+          chmodSync(roDir, 0o700);
+        }
+        expect(readdirSync(roDir).some((f) => f.includes('.tmp-'))).toBe(false);
+
+        reopenedAgain.db.pragma('user_version = 999');
+      } finally {
+        reopenedAgain.close();
+      }
+      expect(() => openV4HealthStore({ workspaceDir: migDir })).toThrow(/高于当前应用支持范围/);
+      return;
+    } finally {
+      try {
+        migrated.close();
+      } catch {
+        // 已手动关闭
+      }
     }
   });
 });

@@ -6,6 +6,7 @@ import {
   type V4SchedulerStore
 } from '@engine';
 import { AssessmentsRepositoryV4 } from './assessments-repo.js';
+import { ChatRepositoryV4 } from './chat-repo.js';
 import { DocumentsRepositoryV4 } from './documents-repo.js';
 import { FactsRepositoryV4 } from './facts-repo.js';
 import { JobsRepositoryV4 } from './jobs-repo.js';
@@ -20,9 +21,10 @@ export * from './facts-repo.js';
 export * from './assessments-repo.js';
 export * from './jobs-repo.js';
 export * from './documents-repo.js';
+export * from './chat-repo.js';
 export * from './legacy-v3-importer.js';
 
-/** V4 精简存储总入口（单 SQLite 文件 + Vault 保险箱 + 5 领域仓储） */
+/** V4 精简存储总入口（单 SQLite 文件 + Vault 保险箱 + 6 领域仓储） */
 export interface V4HealthStore {
   readonly workspaceDir: string;
   readonly dbPath: string;
@@ -33,6 +35,7 @@ export interface V4HealthStore {
   readonly facts: FactsRepositoryV4;
   readonly assessments: AssessmentsRepositoryV4;
   readonly jobs: JobsRepositoryV4;
+  readonly chat: ChatRepositoryV4;
   close(): void;
 }
 
@@ -46,6 +49,8 @@ export function openV4HealthStore(params: { workspaceDir: string; dbPath?: strin
   const documents = new DocumentsRepositoryV4(db, vault, members, jobs);
   const facts = new FactsRepositoryV4(db);
   const assessments = new AssessmentsRepositoryV4(db);
+  const chat = new ChatRepositoryV4(db, vault);
+  chat.flushPendingAttachmentCleanups();
 
   return {
     workspaceDir: vault.workspaceDir,
@@ -57,6 +62,7 @@ export function openV4HealthStore(params: { workspaceDir: string; dbPath?: strin
     facts,
     assessments,
     jobs,
+    chat,
     close() {
       db.close();
     }

@@ -1,9 +1,10 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCanvas } from '@napi-rs/canvas';
-import { afterEach, describe, expect, it } from 'vitest';
-import type { ModelClient, StructuredRequest } from '@engine';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { v4ChatSendMessageInputSchema } from '@contracts';
+import { MemberAssessmentDraftV4Schema, type ChatStreamRequest, type ModelClient, type StructuredRequest } from '@engine';
 import { openV4HealthStore } from '@storage';
 import { V4AppService } from './v4-app-service.js';
 
@@ -1601,4 +1602,1787 @@ describe('V4AppService 主进程薄服务：加密存 Key、知情同意门禁�
       svc.shutdown();
     }
   });
+
+  it('健康 AI 对话遵守知情同意门禁、支持发图与流式推送、红线过滤、纯文本拒图以及多成员会话严格隔离', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'v4-app-chat-'));
+    tempDirs.push(dir);
+    const sampleImgPath = join(dir, 'med-box.png');
+    const sampleImgBytes = makePngBytes('Med Box');
+    writeFileSync(sampleImgPath, sampleImgBytes);
+    const sampleImgDataUrl = `data:image/png;base64,${sampleImgBytes.toString('base64')}`;
+
+    const capturedSystemPrompts: string[] = [];
+    const capturedExtractPrompts: string[] = [];
+    const emitted: Array<{ event: string; payload: unknown }> = [];
+    let abortObserved = false;
+
+    const svc = new V4AppService({
+      workspaceDir: join(dir, 'ws'),
+      secretsDir: join(dir, 'sec'),
+      safeStorage: null,
+      enableBackgroundSemanticMerge: false,
+      onEvent: (event, payload) => emitted.push({ event, payload }),
+      clientFactory: () => ({
+        channelKey: 'mock:chat',
+        recipient: 'Mock AI',
+        defaultConcurrency: 2,
+        checkConnection: async () => ({ ok: true, latencyMs: 1, recipient: 'Mock AI', modelId: 'gpt-4o', message: 'ok' }),
+        generateStructured: async <T>(req: StructuredRequest<T>) => {
+          if (req.purpose === 'chat_note') {
+            capturedExtractPrompts.push(req.userPrompt);
+            return {
+              data: req.schema.parse({
+                items: [
+                  {
+                    kind: '症状与习惯',
+                    effectiveDate: '2026-03-19',
+                    content: '近期偶发头晕并咨询退烧药使用注意事项',
+                    sourceMessageId: 'U1',
+                    sourceQuote: '头晕'
+                  }
+                ],
+                reasonIfEmpty: null
+              }),
+              modelId: 'gpt-4o',
+              latencyMs: 8,
+              httpCallsMade: 1
+            };
+          }
+          throw new Error(`unexpected structured: ${req.purpose}`);
+        },
+        async streamChat(req: ChatStreamRequest) {
+          capturedSystemPrompts.push(req.systemPrompt);
+          if (req.messages.some((m) => m.content.includes('慢速'))) {
+            await new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, 500);
+              req.signal?.addEventListener('abort', () => {
+                clearTimeout(t);
+                abortObserved = true;
+                resolve();
+              }, { once: true });
+            });
+            req.onDelta?.('部分回答');
+            return { text: '部分回答', modelId: 'gpt-4o', latencyMs: 10, httpCallsMade: 1 };
+          }
+          const delta1 = '结合您的检查档案[D1#p1]，血压近期基本稳定。\n';
+          const delta2 = '建议服用阿托伐他汀 20mg 每晚一片。\n';
+          const delta3 = '今天饮食宜清淡少盐，如有胸闷加重请及时就医[D1#p1]。';
+          req.onDelta?.(delta1);
+          req.onDelta?.(delta2);
+          req.onDelta?.(delta3);
+          return { text: `${delta1}${delta2}${delta3}`, modelId: 'gpt-4o', latencyMs: 15, httpCallsMade: 1 };
+        }
+      })
+    });
+
+    try {
+      const m1 = svc.saveMember({ displayName: '测试成员甲', relation: '本人' });
+      const m2 = svc.saveMember({ displayName: '测试成员乙', relation: '配偶' });
+      expect(m1.ok && m2.ok).toBe(true);
+      if (!m1.ok || !m2.ok) return;
+
+      const docPath = join(dir, 'm1-checkup.pdf');
+      writeFileSync(docPath, '%PDF-1.4 m1');
+      const d1 = svc.store.documents.ingestDocument({ memberId: m1.data.id, filePath: docPath, displayName: 'm1-checkup.pdf' }).document;
+      svc.store.documents.commitExtractionResult({
+        documentId: d1.id,
+        expectedMemberId: m1.data.id,
+        result: {
+          documentId: d1.id,
+          pageCount: 2,
+          preparationWarnings: [],
+          isMedicalDocument: true,
+          nonMedicalReason: null,
+          documentMeta: {
+            docType: 'checkup',
+            title: '2026 年度体检',
+            organization: '示例医院',
+            department: null,
+            examDate: '2026-03-18',
+            reportDate: null,
+            patientName: '测试成员甲',
+            patientGender: '男',
+            patientAge: '40'
+          },
+          labResults: [{
+            rawName: '低密度脂蛋白胆固醇',
+            valueText: '4.1',
+            numericValue: 4.1,
+            comparator: 'eq',
+            unit: 'mmol/L',
+            refLow: null,
+            refHigh: 3.4,
+            refText: '<3.4',
+            abnormalFlag: 'high',
+            examDate: '2026-03-18',
+            specimen: '血清',
+            method: null,
+            pageNumber: 1,
+            regionHint: null,
+            needsAttention: false,
+            attentionReason: null
+          }],
+          clinicalFindings: [],
+          identityResolution: {
+            status: 'matched',
+            reportedName: '测试成员甲',
+            reportedNames: ['测试成员甲'],
+            matchedMemberId: m1.data.id,
+            reason: null
+          },
+          needsAttentionCount: 0,
+          callsMade: 1,
+          chunksCompleted: 1
+        }
+      });
+
+      await svc.saveAndTestAiSettings({
+        protocol: 'openai_compatible',
+        baseUrl: 'https://api.openai.com/v1',
+        apiKey: 'sk-chat-test',
+        model: 'gpt-4o',
+        concurrency: 2,
+        runConnectionTest: true
+      });
+
+      // 1. 未确认知情同意前直接拦截并返回 CONSENT_REQUIRED (带 scope = 'chat')
+      const blocked = await svc.sendChatMessage({ memberId: m1.data.id, text: '测试成员甲最近能吃什么' });
+      expect(blocked.ok).toBe(false);
+      if (blocked.ok) return;
+      expect(blocked.error.code).toBe('CONSENT_REQUIRED');
+      expect(blocked.error.consentScope).toBe('chat');
+
+      // 拒绝渲染层直传任意 file_path
+      const legacyFilePathRejected = await svc.sendChatMessage({
+        memberId: m1.data.id,
+        text: '旧式文件路径应被契约拒绝',
+        attachments: [{ kind: 'file_path', path: sampleImgPath }]
+      });
+      expect(legacyFilePathRejected.ok).toBe(false);
+      if (!legacyFilePathRejected.ok) {
+        expect(legacyFilePathRejected.error.code).toBe('INVALID_INPUT');
+      }
+
+      // 在 m1 名下插入一个未就绪(queued)文档和一个未认领(needs_member)文档，验证它们绝不会进入 AI 对话上下文
+      const queuedDocPath = join(dir, 'm1-queued.pdf');
+      writeFileSync(queuedDocPath, '%PDF-1.4 queued');
+      svc.store.documents.ingestDocument({ memberId: m1.data.id, filePath: queuedDocPath, displayName: '待处理密件_NOT_IN_CHAT.pdf' });
+
+      // 2. 带同意凭证 + data_url 图片发送成功，Canvas 清洗去 EXIF 并流式完成与按需读取原图
+      const sent = await svc.sendChatMessage({
+        memberId: m1.data.id,
+        text: '测试成员甲今天头晕，能看下药盒吗？',
+        attachments: [{ kind: 'data_url', dataUrl: sampleImgDataUrl, displayName: 'med-box.png' }],
+        consentAcceptedRecipient: blocked.error.recipientLabel,
+        consentAcceptedEndpointKey: blocked.error.endpointKey
+      });
+      expect(sent.ok).toBe(true);
+      if (!sent.ok) return;
+
+      await svc.waitForChatIdle();
+      const threadDetail = await svc.getChatThread({ memberId: m1.data.id, threadId: sent.data.thread.id });
+      expect(threadDetail.ok).toBe(true);
+      if (!threadDetail.ok) return;
+      expect(threadDetail.data.messages).toHaveLength(2);
+      const userMsg = threadDetail.data.messages[0]!;
+      const assistantMsg = threadDetail.data.messages[1]!;
+      expect(userMsg.attachments[0]?.dataUrl).toMatch(/^data:image\/jpeg;base64,/);
+      const fullAtt = await svc.getChatAttachment({
+        memberId: m1.data.id,
+        threadId: sent.data.thread.id,
+        attachmentId: userMsg.attachments[0]!.id
+      });
+      expect(fullAtt.ok).toBe(true);
+      if (fullAtt.ok) {
+        expect(fullAtt.data.dataUrl).toMatch(/^data:image\/jpeg;base64,/);
+      }
+      expect(assistantMsg.status).toBe('completed');
+      expect(assistantMsg.safetyFlagged).toBe(true);
+      expect(assistantMsg.content).not.toContain('阿托伐他汀 20mg');
+      expect(assistantMsg.citations.map((c) => c.ref)).toEqual(['D1#p1']);
+      expect(capturedSystemPrompts[0]).not.toContain('测试成员甲');
+      expect(capturedSystemPrompts[0]).not.toContain('待处理密件_NOT_IN_CHAT');
+      expect(capturedSystemPrompts[0]).toContain('低密度脂蛋白胆固醇');
+
+      // 3. 成员间会严格隔离：禁止跨成员读写/删除/取图/中止 m1 的 threadId
+      const crossMemberBlocked = await svc.sendChatMessage({
+        memberId: m2.data.id,
+        threadId: sent.data.thread.id,
+        text: '跨成员尝试'
+      });
+      expect(crossMemberBlocked.ok).toBe(false);
+      if (!crossMemberBlocked.ok) {
+        expect(crossMemberBlocked.error.code).toBe('THREAD_NOT_FOUND');
+      }
+      const crossGetThread = await svc.getChatThread({ memberId: m2.data.id, threadId: sent.data.thread.id });
+      expect(crossGetThread.ok).toBe(false);
+      const crossGetAtt = await svc.getChatAttachment({
+        memberId: m2.data.id,
+        threadId: sent.data.thread.id,
+        attachmentId: userMsg.attachments[0]!.id
+      });
+      expect(crossGetAtt.ok).toBe(false);
+      const crossDelThread = svc.deleteChatThread({ memberId: m2.data.id, threadId: sent.data.thread.id });
+      expect(crossDelThread.ok && crossDelThread.data.deleted).toBe(false);
+
+      // 4. 成员乙独立多会话创建与停止流式生成
+      const slowSent = await svc.sendChatMessage({ memberId: m2.data.id, text: '慢速流式测试' });
+      expect(slowSent.ok).toBe(true);
+      if (slowSent.ok) {
+        const abortRes = svc.abortChatStream({ memberId: m2.data.id, threadId: slowSent.data.thread.id });
+        expect(abortRes.ok && abortRes.data.aborted).toBe(true);
+        await svc.waitForChatIdle();
+        expect(abortObserved).toBe(true);
+        const m2Detail = await svc.getChatThread({ memberId: m2.data.id, threadId: slowSent.data.thread.id });
+        expect(m2Detail.ok && m2Detail.data.messages[1]?.status).toBe('aborted');
+      }
+
+      // 5. 纯文本模型（deepseek-chat）在带图发送前直接拦截
+      await svc.saveAndTestAiSettings({
+        protocol: 'openai_compatible',
+        baseUrl: 'https://api.deepseek.com/v1',
+        apiKey: 'sk-ds-text',
+        model: 'deepseek-chat',
+        concurrency: 2,
+        runConnectionTest: true
+      });
+      const consent2 = await svc.sendChatMessage({ memberId: m1.data.id, text: '同意切换端点' });
+      expect(consent2.ok).toBe(false);
+      if (!consent2.ok && consent2.error.code === 'CONSENT_REQUIRED') {
+        const rejectedImg = await svc.sendChatMessage({
+          memberId: m1.data.id,
+          text: '带图问纯文本模型',
+          attachments: [{ kind: 'data_url', dataUrl: sampleImgDataUrl, displayName: 'med-box.png' }],
+          consentAcceptedRecipient: consent2.error.recipientLabel,
+          consentAcceptedEndpointKey: consent2.error.endpointKey
+        });
+        expect(rejectedImg.ok).toBe(false);
+        if (!rejectedImg.ok) {
+          expect(rejectedImg.error.code).toBe('CHAT_VISION_UNSUPPORTED');
+        }
+      }
+      // 6. 从整段对话提炼个人近期状态与情况：遵循跨成员隔离、独立 chat_extract 知情同意与附件名脱敏
+      const emptyThread = svc.createChatThread({ memberId: m1.data.id, title: '空会话' });
+      expect(emptyThread.ok).toBe(true);
+      if (emptyThread.ok) {
+        const emptyExtract = await svc.extractChatNotes({
+          memberId: m1.data.id,
+          threadId: emptyThread.data.id
+        });
+        expect(emptyExtract.ok).toBe(true);
+        if (emptyExtract.ok) {
+          expect(emptyExtract.data.items).toEqual([]);
+        }
+      }
+
+      const crossExtract = await svc.extractChatNotes({
+        memberId: m2.data.id,
+        threadId: sent.data.thread.id
+      });
+      expect(crossExtract.ok).toBe(false);
+      if (!crossExtract.ok) {
+        expect(crossExtract.error.code).toBe('THREAD_NOT_FOUND');
+      }
+
+      // 切换到纯文本模型后，extractChatNotes 需先获取独立 chat_extract 知情同意，再正常提炼且仅输出中性图片数量
+      const extractConsentReq = await svc.extractChatNotes({
+        memberId: m1.data.id,
+        threadId: sent.data.thread.id
+      });
+      expect(extractConsentReq.ok).toBe(false);
+      if (!extractConsentReq.ok) {
+        expect(extractConsentReq.error.code).toBe('CONSENT_REQUIRED');
+        expect(extractConsentReq.error.consentScope).toBe('chat_extract');
+        const extracted = await svc.extractChatNotes({
+          memberId: m1.data.id,
+          threadId: sent.data.thread.id,
+          consentAcceptedRecipient: extractConsentReq.error.recipientLabel,
+          consentAcceptedEndpointKey: extractConsentReq.error.endpointKey
+        });
+        expect(extracted.ok).toBe(true);
+        if (extracted.ok) {
+          expect(extracted.data.items).toEqual([{
+            kind: '症状与习惯',
+            effectiveDate: '2026-03-19',
+            content: '近期偶发头晕并咨询退烧药使用注意事项',
+            sourceMessageId: 'U1',
+            evidenceQuote: '头晕'
+          }]);
+          expect(capturedExtractPrompts[0]).not.toContain('测试成员甲');
+          expect(capturedExtractPrompts[0]).not.toContain('med-box.png');
+          expect(capturedExtractPrompts[0]).toContain('附带 1 张图片');
+        }
+      }
+
+      // 7. 单次聊天附带图片上限为 10 张：prepareChatImagePreviews 截断至 10 张，sendChatMessage 拒绝 11 张
+      const previewRes = await svc.prepareChatImagePreviews(Array.from({ length: 11 }, () => sampleImgPath));
+      expect(previewRes.ok).toBe(true);
+      if (previewRes.ok) {
+        expect(previewRes.data).toHaveLength(10);
+      }
+      expect(v4ChatSendMessageInputSchema.safeParse({
+        memberId: m1.data.id,
+        text: '10 张图片边界测试',
+        attachments: Array.from({ length: 10 }, (_, idx) => ({
+          kind: 'data_url' as const,
+          dataUrl: sampleImgDataUrl,
+          displayName: `img-${idx}.png`
+        }))
+      }).success).toBe(true);
+      const elevenRejected = await svc.sendChatMessage({
+        memberId: m1.data.id,
+        text: '超过 10 张应拦截',
+        attachments: Array.from({ length: 11 }, () => ({ kind: 'data_url' as const, dataUrl: sampleImgDataUrl }))
+      });
+      expect(elevenRejected.ok).toBe(false);
+      if (!elevenRejected.ok) {
+        expect(elevenRejected.error.code).toBe('INVALID_INPUT');
+      }
+
+      // 8. 归档成员时中止正在进行中的流式对话，并严格拒绝后续列/读/删/取图/中止请求
+      const consentedM2 = await svc.sendChatMessage({
+        memberId: m2.data.id,
+        text: '慢速流式归档测试'
+      });
+      expect(consentedM2.ok).toBe(true);
+      if (consentedM2.ok) {
+        const archived = svc.archiveMember(m2.data.id);
+        expect(archived.ok).toBe(true);
+        await svc.waitForChatIdle();
+        expect(svc.store.chat.getMessage(consentedM2.data.assistantMessage.id)?.status).toBe('aborted');
+        expect(svc.listChatThreads(m2.data.id)).toMatchObject({ ok: false, error: { code: 'MEMBER_ARCHIVED' } });
+        expect(await svc.getChatThread({ memberId: m2.data.id, threadId: consentedM2.data.thread.id })).toMatchObject({
+          ok: false,
+          error: { code: 'MEMBER_ARCHIVED' }
+        });
+        expect(svc.deleteChatThread({ memberId: m2.data.id, threadId: consentedM2.data.thread.id })).toMatchObject({
+          ok: false,
+          error: { code: 'MEMBER_ARCHIVED' }
+        });
+        expect(svc.abortChatStream({ memberId: m2.data.id, threadId: consentedM2.data.thread.id })).toMatchObject({
+          ok: false,
+          error: { code: 'MEMBER_ARCHIVED' }
+        });
+        expect(await svc.getChatAttachment({
+          memberId: m2.data.id,
+          threadId: consentedM2.data.thread.id,
+          attachmentId: 'any'
+        })).toMatchObject({ ok: false, error: { code: 'MEMBER_ARCHIVED' } });
+      }
+
+      expect(emitted.some((e) => e.event === 'chatStreamEvent')).toBe(true);
+    } finally {
+      svc.shutdown();
+    }
+  });
+
+  it('回归：终态门控不泄未放行尾句、声明 JPEG 实为 PNG 拒收、needs_member/过期快照隔离、原件成员核验与 CLI 纯文本拒图', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'v4-app-chat-r2-'));
+    tempDirs.push(dir);
+    const pngBytes = makePngBytes('Disguised PNG');
+    const pngAsJpegDataUrl = `data:image/jpeg;base64,${pngBytes.toString('base64')}`;
+    const validPngDataUrl = `data:image/png;base64,${pngBytes.toString('base64')}`;
+    const prompts: string[] = [];
+
+    const svc = new V4AppService({
+      workspaceDir: join(dir, 'ws'),
+      secretsDir: join(dir, 'sec'),
+      safeStorage: null,
+      enableBackgroundSemanticMerge: false,
+      clientFactory: () => ({
+        channelKey: 'mock:r2',
+        recipient: 'Mock R2',
+        defaultConcurrency: 1,
+        checkConnection: async () => ({ ok: true, latencyMs: 1, recipient: 'Mock R2', modelId: 'gpt-4o', message: 'ok' }),
+        generateStructured: async () => {
+          throw new Error('unused');
+        },
+        async streamChat(req: ChatStreamRequest) {
+          prompts.push(req.systemPrompt);
+          req.onDelta?.('第一句安全提示。');
+          req.onDelta?.('尚未放行的危险尾巴直接服用阿托伐他汀 20mg');
+          throw new ModelErrorFallback('upstream boom');
+        }
+      })
+    });
+
+    try {
+      const m1 = svc.saveMember({ displayName: '成员一', relation: '本人' });
+      const m2 = svc.saveMember({ displayName: '成员二', relation: '配偶' });
+      if (!m1.ok || !m2.ok) return;
+
+      // 放入 needs_member 文档与 m2 的文档（验证隔离与 getPagePreview 越权校验）
+      const unownedPath = join(dir, 'needs-member.pdf');
+      writeFileSync(unownedPath, '%PDF-1.4 unowned');
+      svc.store.documents.ingestDocument({ memberId: null, filePath: unownedPath, displayName: '未认领秘密报告.pdf' });
+
+      const m2DocPath = join(dir, 'm2.pdf');
+      writeFileSync(m2DocPath, '%PDF-1.4 m2');
+      const m2Doc = svc.store.documents.ingestDocument({ memberId: m2.data.id, filePath: m2DocPath, displayName: 'm2-doc.pdf' }).document;
+      const previewWrongMember = await svc.getPagePreview(m2Doc.id, 1, m1.data.id);
+      expect(previewWrongMember).toMatchObject({ ok: false, error: { code: 'DOC_NOT_FOUND' } });
+
+      // 为 m1 发布一份快照后新增笔记，使该快照变为 isOutdated: true，验证过期快照绝不进入聊天上下文
+      const outdatedDraft = MemberAssessmentDraftV4Schema.parse({
+        overview: { headline: '过期旧解读绝不进聊天', summary: '过期总结内容', limitations: [] },
+        systems: [],
+        crossSystemInsights: [],
+        actions: []
+      });
+      svc.store.assessments.publishSnapshot({
+        memberId: m1.data.id,
+        basedOnDataVersion: svc.store.members.getMember(m1.data.id)!.dataVersion,
+        reviewStatus: 'verified_passed',
+        modelId: 'gpt-4o',
+        callsMade: 1,
+        safetyRemovedCount: 0,
+        draft: outdatedDraft
+      });
+      svc.store.members.addNote({ memberId: m1.data.id, kind: '居家记录', content: '触发快照过期的新增备注' });
+      expect(svc.store.assessments.getPublishedSnapshot(m1.data.id)?.isOutdated).toBe(true);
+
+      await svc.saveAndTestAiSettings({
+        protocol: 'openai_compatible',
+        baseUrl: 'https://api.openai.com/v1',
+        apiKey: 'sk-r2',
+        model: 'gpt-4o',
+        concurrency: 1,
+        runConnectionTest: true
+      });
+      const consent = await svc.sendChatMessage({ memberId: m1.data.id, text: '触发同意' });
+      expect(consent.ok).toBe(false);
+      if (consent.ok) return;
+
+      // 1. 声明为 image/jpeg 但字节为 PNG 时必须拒绝
+      const mismatchRes = await svc.sendChatMessage({
+        memberId: m1.data.id,
+        text: '测试格式伪装',
+        attachments: [{ kind: 'data_url', dataUrl: pngAsJpegDataUrl, displayName: 'fake.jpg' }],
+        consentAcceptedRecipient: consent.error.recipientLabel,
+        consentAcceptedEndpointKey: consent.error.endpointKey
+      });
+      expect(mismatchRes).toMatchObject({ ok: false, error: { code: 'CHAT_IMAGE_INVALID' } });
+
+      // 2. 流途中报错时，failed 终态绝不能包含未放行的尾巴（且 needs_member 文档未进入上下文）
+      const failedTurn = await svc.sendChatMessage({
+        memberId: m1.data.id,
+        text: '流中途失败测试',
+        consentAcceptedRecipient: consent.error.recipientLabel,
+        consentAcceptedEndpointKey: consent.error.endpointKey
+      });
+      expect(failedTurn.ok).toBe(true);
+      await svc.waitForChatIdle();
+      if (failedTurn.ok) {
+        const savedFailed = svc.store.chat.getMessage(failedTurn.data.assistantMessage.id);
+        expect(savedFailed?.status).toBe('failed');
+        expect(savedFailed?.content).not.toContain('阿托伐他汀');
+        expect(savedFailed?.content).not.toContain('尚未放行');
+      }
+      expect(prompts[0]).not.toContain('未认领秘密报告');
+      expect(prompts[0]).not.toContain('过期旧解读绝不进聊天');
+
+      // 3. CLI 频道若填写已知纯文本模型，同样前置拒绝带图
+      await svc.saveAndTestAiSettings({
+        protocol: 'cli_agent',
+        baseUrl: 'cli://codex',
+        model: 'deepseek-chat',
+        concurrency: 1,
+        runConnectionTest: false
+      });
+      const cliConsent = await svc.sendChatMessage({ memberId: m1.data.id, text: 'CLI 授权' });
+      expect(cliConsent.ok).toBe(false);
+      if (!cliConsent.ok && cliConsent.error.code === 'CONSENT_REQUIRED') {
+        const cliTextOnlyImg = await svc.sendChatMessage({
+          memberId: m1.data.id,
+          text: 'CLI 纯文本拒图',
+          attachments: [{ kind: 'data_url', dataUrl: validPngDataUrl, displayName: 'box.png' }],
+          consentAcceptedRecipient: cliConsent.error.recipientLabel,
+          consentAcceptedEndpointKey: cliConsent.error.endpointKey
+        });
+        expect(cliTextOnlyImg).toMatchObject({ ok: false, error: { code: 'CHAT_VISION_UNSUPPORTED' } });
+      }
+    } finally {
+      svc.shutdown();
+    }
+  });
+
+  it('Round-3 回归：失效文档历史结论隔离、冷启动 CLI 寻址锁定与旧附件写库失败保留原文件', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'v4-app-chat-r3-'));
+    tempDirs.push(dir);
+    const pngBytes = makePngBytes('Legacy Uncleaned');
+    const capturedTurnMessages: Array<ChatStreamRequest['messages']> = [];
+    const capturedExtractPrompts: string[] = [];
+    const seenFactoryExecPaths: Array<string | null | undefined> = [];
+
+    const svc = new V4AppService({
+      workspaceDir: join(dir, 'ws'),
+      secretsDir: join(dir, 'sec'),
+      safeStorage: null,
+      enableBackgroundSemanticMerge: false,
+      clientFactory: (cfg) => {
+        seenFactoryExecPaths.push(cfg.cliExecutablePath);
+        return {
+          channelKey: `${cfg.protocol}:${cfg.baseUrl}`,
+          recipient: cfg.recipient,
+          defaultConcurrency: 1,
+          checkConnection: async () => ({ ok: true, latencyMs: 1, recipient: cfg.recipient, modelId: 'gpt-4o', message: 'ok' }),
+          generateStructured: async <T>(req: StructuredRequest<T>) => {
+            if (req.purpose === 'chat_note') {
+              capturedExtractPrompts.push(req.userPrompt);
+              return {
+                data: req.schema.parse({ items: [], reasonIfEmpty: '无新增个人状态' }),
+                modelId: 'gpt-4o',
+                latencyMs: 5,
+                httpCallsMade: 1
+              };
+            }
+            throw new Error('unused');
+          },
+          async streamChat(req: ChatStreamRequest) {
+            capturedTurnMessages.push([...req.messages]);
+            const hasActiveDoc = req.systemPrompt.includes('可引用报告.pdf');
+            return {
+              text: hasActiveDoc ? '结合该报告结论显示空腹血糖 9.9[D1#p1][D1#p9]。' : '当前重新按有效档案解答。',
+              modelId: cfg.model || 'gpt-4o',
+              latencyMs: 5,
+              httpCallsMade: 1
+            };
+          }
+        };
+      }
+    });
+
+    try {
+      const m1 = svc.saveMember({ displayName: '成员丙', relation: '本人' });
+      if (!m1.ok) return;
+
+      const docPath = join(dir, 'valid-report.pdf');
+      writeFileSync(docPath, '%PDF-1.4 valid');
+      const doc = svc.store.documents.ingestDocument({
+        memberId: m1.data.id,
+        filePath: docPath,
+        displayName: '可引用报告.pdf'
+      }).document;
+      svc.store.documents.commitExtractionResult({
+        documentId: doc.id,
+        expectedMemberId: m1.data.id,
+        result: {
+          documentId: doc.id,
+          pageCount: 2,
+          preparationWarnings: [],
+          isMedicalDocument: true,
+          nonMedicalReason: null,
+          documentMeta: {
+            docType: 'lab',
+            title: '可引用报告.pdf',
+            organization: null,
+            department: null,
+            examDate: '2026-03-01',
+            reportDate: null,
+            patientName: '成员丙',
+            patientGender: null,
+            patientAge: null
+          },
+          labResults: [],
+          clinicalFindings: [],
+          identityResolution: { status: 'matched', reportedName: '成员丙', reportedNames: ['成员丙'], matchedMemberId: m1.data.id, reason: '一致' },
+          needsAttentionCount: 0,
+          callsMade: 1,
+          chunksCompleted: 1
+        }
+      });
+
+      await svc.saveAndTestAiSettings({
+        protocol: 'openai_compatible',
+        baseUrl: 'https://api.openai.com/v1',
+        apiKey: 'sk-r3',
+        model: 'gpt-4o',
+        concurrency: 1,
+        runConnectionTest: true
+      });
+      const consent = await svc.sendChatMessage({ memberId: m1.data.id, text: '看报告' });
+      expect(consent.ok).toBe(false);
+      if (consent.ok) return;
+
+      const turn1 = await svc.sendChatMessage({
+        memberId: m1.data.id,
+        text: '先看这份报告',
+        consentAcceptedRecipient: consent.error.recipientLabel,
+        consentAcceptedEndpointKey: consent.error.endpointKey
+      });
+      expect(turn1.ok).toBe(true);
+      await svc.waitForChatIdle();
+      if (!turn1.ok) return;
+
+      // 新回复中越界页码 [D1#p9] 在落库正文即已剥离
+      const savedA1 = svc.store.chat.getMessage(turn1.data.assistantMessage.id)!;
+      expect(savedA1.content).not.toContain('D1#p9');
+      expect(savedA1.content).toContain('[D1#p1]');
+
+      // 随后将该文档排除：下一轮历史中曾引用失效文档的旧结论整条隔离
+      svc.setDocumentExcluded(doc.id, true);
+      const turn2 = await svc.sendChatMessage({
+        memberId: m1.data.id,
+        threadId: turn1.data.thread.id,
+        text: '再帮我确认一下'
+      });
+      expect(turn2.ok).toBe(true);
+      await svc.waitForChatIdle();
+      const historyTurnForA1 = capturedTurnMessages[1]!.find((m) => m.role === 'assistant');
+      expect(historyTurnForA1?.content).toContain('原结论已自动隔离');
+      expect(historyTurnForA1?.content).not.toContain('9.9');
+
+      // 在同一线程调用提炼个人记录，传给模型的上下文同样已隔离失效文档的助手旧结论
+      const extractNeedConsent = await svc.extractChatNotes({
+        memberId: m1.data.id,
+        threadId: turn1.data.thread.id
+      });
+      if (!extractNeedConsent.ok && extractNeedConsent.error.code === 'CONSENT_REQUIRED') {
+        const extractedRes = await svc.extractChatNotes({
+          memberId: m1.data.id,
+          threadId: turn1.data.thread.id,
+          consentAcceptedRecipient: extractNeedConsent.error.recipientLabel,
+          consentAcceptedEndpointKey: extractNeedConsent.error.endpointKey
+        });
+        expect(extractedRes.ok).toBe(true);
+      }
+      expect(capturedExtractPrompts).toHaveLength(1);
+      expect(capturedExtractPrompts[0]).toContain('原结论已自动隔离');
+      expect(capturedExtractPrompts[0]).not.toContain('9.9');
+
+      // 构造历史未清洗旧附件（无 thumbRelPath），模拟 updateMessage 写库异常：必须保留原文件且不发送未清洗图
+      const legacyRel = svc.store.vault.storeChatAttachmentBuffer(turn1.data.thread.id, pngBytes, '.png');
+      const legacyAbs = svc.store.vault.resolveSafePath(legacyRel);
+      const legacyUserMsg = svc.store.chat.appendMessage({
+        threadId: turn1.data.thread.id,
+        memberId: m1.data.id,
+        role: 'user',
+        content: '旧版未清图提问',
+        status: 'completed',
+        attachments: [{ id: 'att-legacy', displayName: 'old.png', mimeType: 'image/png', relPath: legacyRel }]
+      });
+      const origUpdate = svc.store.chat.updateMessage.bind(svc.store.chat);
+      const spyUpdate = vi.spyOn(svc.store.chat, 'updateMessage').mockImplementation((msgId, patch) => {
+        if (msgId === legacyUserMsg.id && patch.attachments) {
+          throw new Error('simulated db error');
+        }
+        return origUpdate(msgId, patch);
+      });
+      const turn3 = await svc.sendChatMessage({
+        memberId: m1.data.id,
+        threadId: turn1.data.thread.id,
+        text: '结合上面旧图看看'
+      });
+      expect(turn3.ok).toBe(true);
+      await svc.waitForChatIdle();
+      spyUpdate.mockRestore();
+      expect(existsSync(legacyAbs)).toBe(true);
+      const sentUserMsgWithLegacyImg = capturedTurnMessages[2]!.find((m) => m.content === '旧版未清图提问');
+      expect(sentUserMsgWithLegacyImg?.images).toBeUndefined();
+    } finally {
+      svc.shutdown();
+    }
+
+    // 冷启动未完成缓存填充时调用 cli://codex，resolveAuthorizedChatModel 必须等待异步探测绑定执行路径
+    const coldSvc = new V4AppService({
+      workspaceDir: join(dir, 'ws-cold'),
+      secretsDir: join(dir, 'sec-cold'),
+      safeStorage: null,
+      enableBackgroundSemanticMerge: false,
+      cliDetector: async () => {
+        await new Promise((r) => setTimeout(r, 20));
+        return [{
+          id: 'codex',
+          label: 'Codex CLI',
+          installed: true,
+          executablePath: '/opt/cold/bin/codex',
+          version: '1.0.0',
+          diagnostic: null
+        }];
+      },
+      clientFactory: (cfg) => {
+        seenFactoryExecPaths.push(cfg.cliExecutablePath);
+        return {
+          channelKey: `${cfg.protocol}:${cfg.baseUrl}`,
+          recipient: cfg.recipient,
+          defaultConcurrency: 1,
+          checkConnection: async () => ({ ok: true, latencyMs: 1, recipient: cfg.recipient, modelId: 'codex', message: 'ok' }),
+          generateStructured: async () => {
+            throw new Error('unused');
+          },
+          async streamChat() {
+            return { text: 'ok', modelId: 'codex', latencyMs: 1, httpCallsMade: 1 };
+          }
+        };
+      }
+    });
+    try {
+      const mc = coldSvc.saveMember({ displayName: '冷启动成员', relation: '本人' });
+      if (!mc.ok) return;
+      await coldSvc.saveAndTestAiSettings({
+        protocol: 'cli_agent',
+        baseUrl: 'cli://codex',
+        model: '',
+        concurrency: 1,
+        runConnectionTest: false
+      });
+      const coldConsent = await coldSvc.sendChatMessage({ memberId: mc.data.id, text: '冷启动询问' });
+      expect(coldConsent.ok).toBe(false);
+      if (coldConsent.ok) return;
+      expect(coldConsent.error.endpointKey).toMatch(/^v4:cli_agent:cli:\/\/codex\|bin=[0-9a-f]{16}$/);
+      const coldSend = await coldSvc.sendChatMessage({
+        memberId: mc.data.id,
+        text: '冷启动询问',
+        consentAcceptedRecipient: coldConsent.error.recipientLabel,
+        consentAcceptedEndpointKey: coldConsent.error.endpointKey
+      });
+      expect(coldSend.ok).toBe(true);
+      await coldSvc.waitForChatIdle();
+      expect(seenFactoryExecPaths[seenFactoryExecPaths.length - 1]).toBe('/opt/cold/bin/codex');
+    } finally {
+      coldSvc.shutdown();
+    }
+  });
+
+  it('Round-5 回归：extractChatNotes 冷启动删会话/归档零外发、无文档时隔离旧 [D1] 结论，流式与终态拦截无主语诊断及加粗停药', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'v4-app-chat-r5-'));
+    tempDirs.push(dir);
+    const wsDir = join(dir, 'ws');
+    const secDir = join(dir, 'sec');
+
+    // 先由首个会话写入有效配置与 chat_extract / chat 知情同意（模拟重启前用户已授权）
+    const initSvc = new V4AppService({
+      workspaceDir: wsDir,
+      secretsDir: secDir,
+      safeStorage: null,
+      enableBackgroundSemanticMerge: false,
+      cliDetector: async () => [{
+        id: 'codex',
+        label: 'Codex CLI',
+        installed: true,
+        executablePath: '/opt/r5/bin/codex',
+        version: '1.0.0',
+        diagnostic: null
+      }],
+      clientFactory: (cfg) => ({
+        channelKey: `${cfg.protocol}:${cfg.baseUrl}`,
+        recipient: cfg.recipient,
+        defaultConcurrency: 1,
+        checkConnection: async () => ({ ok: true, latencyMs: 1, recipient: cfg.recipient, modelId: 'gpt-5.4-mini', message: 'ok' }),
+        generateStructured: async (req) => ({
+          data: req.schema.parse({ items: [], reasonIfEmpty: null }),
+          modelId: 'gpt-5.4-mini',
+          latencyMs: 1,
+          httpCallsMade: 1
+        }),
+        async streamChat() {
+          return { text: 'ok', modelId: 'gpt-5.4-mini', latencyMs: 1, httpCallsMade: 1 };
+        }
+      })
+    });
+    const seeded = {
+      memberDelId: '',
+      memberArchId: '',
+      memberZeroDocId: '',
+      threadDelId: '',
+      threadArchId: '',
+      extractConsentRecipient: '',
+      extractConsentKey: '',
+      chatConsentRecipient: '',
+      chatConsentKey: ''
+    };
+    try {
+      const mDel = initSvc.saveMember({ displayName: '成员丁', relation: '本人' });
+      const mArch = initSvc.saveMember({ displayName: '成员戊', relation: '配偶' });
+      const mZeroDoc = initSvc.saveMember({ displayName: '成员己', relation: '父亲' });
+      if (!mDel.ok || !mArch.ok || !mZeroDoc.ok) return;
+      seeded.memberDelId = mDel.data.id;
+      seeded.memberArchId = mArch.data.id;
+      seeded.memberZeroDocId = mZeroDoc.data.id;
+
+      await initSvc.saveAndTestAiSettings({
+        protocol: 'cli_agent',
+        baseUrl: 'cli://codex',
+        model: 'gpt-5.4-mini',
+        concurrency: 1,
+        runConnectionTest: false
+      });
+
+      const thDel = initSvc.store.chat.commitChatTurnPair({
+        memberId: seeded.memberDelId,
+        newThreadTitle: '待删会话',
+        user: { content: '昨天头晕了', attachments: [], redFlagDetected: false },
+        assistant: { modelId: 'm', redFlagDetected: false }
+      });
+      const thArch = initSvc.store.chat.commitChatTurnPair({
+        memberId: seeded.memberArchId,
+        newThreadTitle: '待归档会话',
+        user: { content: '昨晚睡眠差', attachments: [], redFlagDetected: false },
+        assistant: { modelId: 'm', redFlagDetected: false }
+      });
+      seeded.threadDelId = thDel.thread.id;
+      seeded.threadArchId = thArch.thread.id;
+
+      const cExt = await initSvc.extractChatNotes({ memberId: seeded.memberDelId, threadId: seeded.threadDelId });
+      expect(cExt.ok).toBe(false);
+      if (cExt.ok) return;
+      seeded.extractConsentRecipient = cExt.error.recipientLabel ?? '';
+      seeded.extractConsentKey = cExt.error.endpointKey ?? '';
+
+      const cChat = await initSvc.sendChatMessage({ memberId: seeded.memberZeroDocId, text: '同意授权检查' });
+      expect(cChat.ok).toBe(false);
+      if (cChat.ok) return;
+      seeded.chatConsentRecipient = cChat.error.recipientLabel ?? '';
+      seeded.chatConsentKey = cChat.error.endpointKey ?? '';
+
+      await initSvc.extractChatNotes({
+        memberId: seeded.memberDelId,
+        threadId: seeded.threadDelId,
+        consentAcceptedRecipient: seeded.extractConsentRecipient,
+        consentAcceptedEndpointKey: seeded.extractConsentKey
+      });
+    } finally {
+      initSvc.shutdown();
+    }
+
+    // 模拟重启冷启动（detectedClisUpdatedAt === 0）
+    let releaseColdCli!: () => void;
+    let extractModelCalls = 0;
+    const seenExtractPrompts: string[] = [];
+    const svc = new V4AppService({
+      workspaceDir: wsDir,
+      secretsDir: secDir,
+      safeStorage: null,
+      enableBackgroundSemanticMerge: false,
+      cliDetector: async () => {
+        await new Promise<void>((resolve) => {
+          releaseColdCli = resolve;
+        });
+        return [{
+          id: 'codex',
+          label: 'Codex CLI',
+          installed: true,
+          executablePath: '/opt/r5/bin/codex',
+          version: '1.0.0',
+          diagnostic: null
+        }];
+      },
+      clientFactory: (cfg) => ({
+        channelKey: `${cfg.protocol}:${cfg.baseUrl}`,
+        recipient: cfg.recipient,
+        defaultConcurrency: 1,
+        checkConnection: async () => ({ ok: true, latencyMs: 1, recipient: cfg.recipient, modelId: 'gpt-5.4-mini', message: 'ok' }),
+        generateStructured: async (req) => {
+          extractModelCalls += 1;
+          seenExtractPrompts.push(req.userPrompt);
+          return {
+            data: req.schema.parse({ items: [], reasonIfEmpty: null }),
+            modelId: 'gpt-5.4-mini',
+            latencyMs: 1,
+            httpCallsMade: 1
+          };
+        },
+        async streamChat(req) {
+          seenChatPrompts.push(req.messages.map((m) => m.content).join('\n'));
+          if (req.messages.some((m) => m.role === 'user' && m.content.includes('触发失败半句'))) {
+            req.onDelta?.('先输出一半的危险猜测，');
+            throw new Error('响应未完成，请重试');
+          }
+          const text = req.messages.some((m) => m.content.includes('触发诊断'))
+            ? '目前已确诊为糖尿病。建议先补水。'
+            : '您不要继[D99]\u2060续服用降压药。日常注意低盐。';
+          req.onDelta?.(text);
+          return { text, modelId: 'gpt-5.4-mini', latencyMs: 1, httpCallsMade: 1 };
+        }
+      })
+    });
+
+    const seenChatPrompts: string[] = [];
+    try {
+      // 1. 等待冷启动 resolveAuthorizedChatModel 期间分别删除会话、归档成员，解除等待后必须直接拒绝且 0 次模型调用
+      const pDel = svc.extractChatNotes({ memberId: seeded.memberDelId, threadId: seeded.threadDelId });
+      const pArch = svc.extractChatNotes({ memberId: seeded.memberArchId, threadId: seeded.threadArchId });
+
+      await new Promise((r) => setTimeout(r, 20));
+      svc.deleteChatThread({ memberId: seeded.memberDelId, threadId: seeded.threadDelId });
+      svc.archiveMember(seeded.memberArchId);
+      releaseColdCli();
+
+      const [resDel, resArch] = await Promise.all([pDel, pArch]);
+      expect(resDel.ok).toBe(false);
+      if (!resDel.ok) expect(resDel.error.code).toBe('THREAD_NOT_FOUND');
+      expect(resArch.ok).toBe(false);
+      if (!resArch.ok) expect(resArch.error.code).toBe('MEMBER_ARCHIVED');
+      expect(extractModelCalls).toBe(0);
+
+      // 2. 有效文档为 0 时，历史助手含 [D1] 但缺 documentId 的旧结论必须被隔离
+      const thZero = svc.store.chat.createThread(seeded.memberZeroDocId, '无有效文档会话');
+      svc.store.chat.appendMessage({
+        threadId: thZero.id,
+        memberId: seeded.memberZeroDocId,
+        role: 'user',
+        content: '最近吃得少',
+        status: 'completed'
+      });
+      svc.store.chat.appendMessage({
+        threadId: thZero.id,
+        memberId: seeded.memberZeroDocId,
+        role: 'assistant',
+        content: '旧结论显示血糖 9.9[D1]。',
+        citations: [],
+        status: 'completed'
+      });
+      const extractZero = await svc.extractChatNotes({
+        memberId: seeded.memberZeroDocId,
+        threadId: thZero.id
+      });
+      expect(extractZero.ok).toBe(true);
+      expect(seenExtractPrompts).toHaveLength(1);
+      expect(seenExtractPrompts[0]).toContain('原结论已自动隔离');
+      expect(seenExtractPrompts[0]).not.toContain('9.9');
+
+      // 3. runChatStreamTask 拦截无主语诊断与含 U+2060/角标拆词停药；失败流不写半句进库且不进下一轮历史
+      const s1 = await svc.sendChatMessage({
+        memberId: seeded.memberZeroDocId,
+        text: '触发诊断',
+        consentAcceptedRecipient: seeded.chatConsentRecipient,
+        consentAcceptedEndpointKey: seeded.chatConsentKey
+      });
+      await svc.waitForChatIdle();
+      expect(s1.ok).toBe(true);
+      if (s1.ok) {
+        const msg1 = svc.store.chat.getMessage(s1.data.assistantMessage.id)!;
+        expect(msg1.safetyFlagged).toBe(true);
+        expect(msg1.content).not.toContain('糖尿病');
+        expect(msg1.content).toContain('建议先补水');
+      }
+
+      const s2 = await svc.sendChatMessage({ memberId: seeded.memberZeroDocId, text: '问停药' });
+      await svc.waitForChatIdle();
+      expect(s2.ok).toBe(true);
+      if (s2.ok) {
+        const msg2 = svc.store.chat.getMessage(s2.data.assistantMessage.id)!;
+        expect(msg2.safetyFlagged).toBe(true);
+        expect(msg2.content).not.toContain('降压药');
+        expect(msg2.content).toContain('日常注意低盐');
+      }
+
+      const sFail = await svc.sendChatMessage({
+        memberId: seeded.memberZeroDocId,
+        threadId: thZero.id,
+        text: '触发失败半句'
+      });
+      await svc.waitForChatIdle();
+      expect(sFail.ok).toBe(true);
+      if (sFail.ok) {
+        const failedMsg = svc.store.chat.getMessage(sFail.data.assistantMessage.id)!;
+        expect(failedMsg.status).toBe('failed');
+        expect(failedMsg.content).toBe('');
+      }
+      // 验证下一轮续聊历史不含 failed 半句且不含旧未映射 [D1] 结论
+      const origStreamSpy = svc.store.chat.listMessages(thZero.id);
+      expect(origStreamSpy.some((m) => m.status === 'failed' && m.content.includes('危险猜测'))).toBe(false);
+      await svc.sendChatMessage({
+        memberId: seeded.memberZeroDocId,
+        threadId: thZero.id,
+        text: '继续上一话题'
+      });
+      await svc.waitForChatIdle();
+      const followUpPrompt = seenChatPrompts[seenChatPrompts.length - 1] ?? '';
+      expect(followUpPrompt).not.toContain('危险猜测');
+      expect(followUpPrompt).not.toContain('9.9');
+      expect(followUpPrompt).toContain('原结论已自动隔离');
+    } finally {
+      svc.shutdown();
+    }
+
+    // 4. 冷启动 resolveAuthorizedChatModel 等待 cliDetector 期间调用 shutdown() 绝不抛 TypeError，安全返回 APP_SHUTDOWN
+    let releaseShutdownCli!: () => void;
+    let shutdownExtractCalls = 0;
+    const svcShutdown = new V4AppService({
+      workspaceDir: wsDir,
+      secretsDir: secDir,
+      safeStorage: null,
+      enableBackgroundSemanticMerge: false,
+      cliDetector: async () => {
+        await new Promise<void>((resolve) => {
+          releaseShutdownCli = resolve;
+        });
+        return [{
+          id: 'codex',
+          label: 'Codex CLI',
+          installed: true,
+          executablePath: '/opt/r5/bin/codex',
+          version: '1.0.0',
+          diagnostic: null
+        }];
+      },
+      clientFactory: (cfg) => ({
+        channelKey: `${cfg.protocol}:${cfg.baseUrl}`,
+        recipient: cfg.recipient,
+        defaultConcurrency: 1,
+        checkConnection: async () => ({ ok: true, latencyMs: 1, recipient: cfg.recipient, modelId: 'gpt-5.4-mini', message: 'ok' }),
+        generateStructured: async (req) => {
+          shutdownExtractCalls += 1;
+          seenChatPrompts.push(req.userPrompt);
+          return { data: req.schema.parse({ items: [], reasonIfEmpty: null }), modelId: 'm', latencyMs: 1, httpCallsMade: 0 };
+        },
+        async streamChat() {
+          return { text: 'ok', modelId: 'm', latencyMs: 1, httpCallsMade: 0 };
+        }
+      })
+    });
+    const thShutdown = svcShutdown.store.chat.createThread(seeded.memberZeroDocId, '关停竞态会话');
+    svcShutdown.store.chat.appendMessage({
+      threadId: thShutdown.id,
+      memberId: seeded.memberZeroDocId,
+      role: 'user',
+      content: '睡眠良好',
+      status: 'completed'
+    });
+    const pShutdown = svcShutdown.extractChatNotes({ memberId: seeded.memberZeroDocId, threadId: thShutdown.id });
+    await new Promise((r) => setTimeout(r, 20));
+    svcShutdown.shutdown();
+    releaseShutdownCli();
+    const resShutdown = await pShutdown;
+    expect(resShutdown).toMatchObject({ ok: false, error: { code: 'APP_SHUTDOWN' } });
+    expect(shutdownExtractCalls).toBe(0);
+
+    // 5. sendChatMessage 在 resolveAuthorizedChatModel 返回前关闭服务，安全返回 APP_SHUTDOWN 且不抛 TypeError
+    let releaseChatShutdownCli!: () => void;
+    const svcChatShutdown = new V4AppService({
+      workspaceDir: wsDir,
+      secretsDir: secDir,
+      safeStorage: null,
+      enableBackgroundSemanticMerge: false,
+      cliDetector: async () => {
+        await new Promise<void>((resolve) => {
+          releaseChatShutdownCli = resolve;
+        });
+        return [{
+          id: 'codex',
+          label: 'Codex CLI',
+          installed: true,
+          executablePath: '/opt/r5/bin/codex',
+          version: '1.0.0',
+          diagnostic: null
+        }];
+      },
+      clientFactory: (cfg) => ({
+        channelKey: `${cfg.protocol}:${cfg.baseUrl}`,
+        recipient: cfg.recipient,
+        defaultConcurrency: 1,
+        checkConnection: async () => ({ ok: true, latencyMs: 1, recipient: cfg.recipient, modelId: 'gpt-5.4-mini', message: 'ok' }),
+        generateStructured: async () => {
+          throw new Error('unused');
+        },
+        async streamChat() {
+          return { text: 'ok', modelId: 'm', latencyMs: 1, httpCallsMade: 0 };
+        }
+      })
+    });
+    const pChatShutdown = svcChatShutdown.sendChatMessage({
+      memberId: seeded.memberZeroDocId,
+      threadId: thShutdown.id,
+      text: '关停续聊测试'
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    svcChatShutdown.shutdown();
+    releaseChatShutdownCli();
+    const resChatShutdown = await pChatShutdown;
+    expect(resChatShutdown).toMatchObject({ ok: false, error: { code: 'APP_SHUTDOWN' } });
+
+    // 6. runChatStreamTask 异步洗图期间排除文档后重算最新档案上下文，绝不将已排除文档或半角逗号停药放入对话/数据库
+    const seenRefreshSystems: string[] = [];
+    const svcRefresh = new V4AppService({
+      workspaceDir: join(dir, 'ws-r8'),
+      secretsDir: join(dir, 'sec-r8'),
+      safeStorage: null,
+      enableBackgroundSemanticMerge: false,
+      cliDetector: async () => [{
+        id: 'codex',
+        label: 'Codex CLI',
+        installed: true,
+        executablePath: '/opt/r8/bin/codex',
+        version: '1.0.0',
+        diagnostic: null
+      }],
+      clientFactory: (cfg) => ({
+        channelKey: `${cfg.protocol}:${cfg.baseUrl}`,
+        recipient: cfg.recipient,
+        defaultConcurrency: 1,
+        checkConnection: async () => ({ ok: true, latencyMs: 1, recipient: cfg.recipient, modelId: 'gpt-5.4-mini', message: 'ok' }),
+        generateStructured: async () => {
+          throw new Error('unused');
+        },
+        async streamChat(req) {
+          seenRefreshSystems.push(req.systemPrompt);
+          const out = '切勿自行停药, 停用降压药。日常散步有益。';
+          req.onDelta?.(out);
+          return { text: out, modelId: 'gpt-5.4-mini', latencyMs: 1, httpCallsMade: 1 };
+        }
+      })
+    });
+    try {
+      const mRef = svcRefresh.saveMember({ displayName: '成员庚', relation: '本人' });
+      if (!mRef.ok) return;
+      const pdfR8 = join(dir, 'r8.pdf');
+      writeFileSync(pdfR8, '%PDF-1.4 r8');
+      const docR8 = svcRefresh.store.documents.ingestDocument({
+        memberId: mRef.data.id,
+        filePath: pdfR8,
+        displayName: '待中途排除报告.pdf'
+      }).document;
+      svcRefresh.store.documents.commitExtractionResult({
+        documentId: docR8.id,
+        expectedMemberId: mRef.data.id,
+        result: {
+          documentId: docR8.id,
+          pageCount: 1,
+          preparationWarnings: [],
+          isMedicalDocument: true,
+          nonMedicalReason: null,
+          documentMeta: {
+            docType: 'lab',
+            title: '待中途排除化验单',
+            organization: null,
+            department: null,
+            examDate: '2026-03-01',
+            reportDate: null,
+            patientName: '成员庚',
+            patientGender: null,
+            patientAge: null
+          },
+          labResults: [{
+            rawName: '特殊标志指标R8',
+            valueText: '8.88',
+            numericValue: 8.88,
+            comparator: null,
+            unit: 'mmol/L',
+            refLow: 3.9,
+            refHigh: 6.1,
+            refText: '3.9-6.1',
+            abnormalFlag: 'high',
+            examDate: '2026-03-01',
+            specimen: '血清',
+            method: null,
+            pageNumber: 1,
+            regionHint: null,
+            needsAttention: false,
+            attentionReason: null
+          }],
+          clinicalFindings: [],
+          identityResolution: { status: 'matched', reportedName: '成员庚', reportedNames: ['成员庚'], matchedMemberId: mRef.data.id, reason: '一致' },
+          needsAttentionCount: 0,
+          callsMade: 1,
+          chunksCompleted: 1
+        }
+      });
+
+      const thRef = svcRefresh.store.chat.createThread(mRef.data.id, '洗图窗口会话');
+      const legacyRelR8 = svcRefresh.store.vault.storeChatAttachmentBuffer(thRef.id, makePngBytes('r8-old'), '.png');
+      svcRefresh.store.chat.appendMessage({
+        threadId: thRef.id,
+        memberId: mRef.data.id,
+        role: 'user',
+        content: '旧附图提问',
+        status: 'completed',
+        attachments: [{ id: 'att-r8', displayName: 'old.png', mimeType: 'image/png', relPath: legacyRelR8 }]
+      });
+
+      await svcRefresh.saveAndTestAiSettings({
+        protocol: 'cli_agent',
+        baseUrl: 'cli://codex',
+        model: 'gpt-5.4-mini',
+        concurrency: 1,
+        runConnectionTest: false
+      });
+      const r8Consent = await svcRefresh.sendChatMessage({
+        memberId: mRef.data.id,
+        threadId: thRef.id,
+        text: '测试窗口刷新'
+      });
+      expect(r8Consent.ok).toBe(false);
+      if (r8Consent.ok) return;
+
+      const origUpdateMsg = svcRefresh.store.chat.updateMessage.bind(svcRefresh.store.chat);
+      vi.spyOn(svcRefresh.store.chat, 'updateMessage').mockImplementation((msgId, patch) => {
+        if (patch.attachments) {
+          svcRefresh.setDocumentExcluded(docR8.id, true);
+        }
+        return origUpdateMsg(msgId, patch);
+      });
+
+      const r8Send = await svcRefresh.sendChatMessage({
+        memberId: mRef.data.id,
+        threadId: thRef.id,
+        text: '测试窗口刷新',
+        consentAcceptedRecipient: r8Consent.error.recipientLabel,
+        consentAcceptedEndpointKey: r8Consent.error.endpointKey
+      });
+      await svcRefresh.waitForChatIdle();
+      expect(r8Send.ok).toBe(true);
+      expect(seenRefreshSystems).toHaveLength(1);
+      expect(seenRefreshSystems[0]).not.toContain('待中途排除化验单');
+      expect(seenRefreshSystems[0]).not.toContain('8.88');
+      if (r8Send.ok) {
+        const finalR8 = svcRefresh.store.chat.getMessage(r8Send.data.assistantMessage.id)!;
+        expect(finalR8.safetyFlagged).toBe(true);
+        expect(finalR8.content).not.toContain('降压药');
+        expect(finalR8.content).toContain('日常散步有益');
+      }
+    } finally {
+      svcRefresh.shutdown();
+    }
+  });
+
+  it('Round-9 回归：越界页码被剥离后仍隔离改归文档旧结论，且 12 张旧附件仅惰性解码实际入窗的 2 张（并发<=2）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'v4-app-chat-r9-'));
+    tempDirs.push(dir);
+    const pngBytes = makePngBytes('Round9 Legacy');
+    const capturedSystems: string[] = [];
+    const capturedHistoryByTurn: Array<ChatStreamRequest['messages']> = [];
+    const capturedExtractPrompts: string[] = [];
+    let modelImagesPerTurn: number[] = [];
+
+    const svc = new V4AppService({
+      workspaceDir: join(dir, 'ws'),
+      secretsDir: join(dir, 'sec'),
+      safeStorage: null,
+      enableBackgroundSemanticMerge: false,
+      clientFactory: (cfg) => ({
+        channelKey: `${cfg.protocol}:${cfg.baseUrl}`,
+        recipient: cfg.recipient,
+        defaultConcurrency: 1,
+        checkConnection: async () => ({ ok: true, latencyMs: 1, recipient: cfg.recipient, modelId: cfg.model || 'gpt-4o', message: 'ok' }),
+        generateStructured: async <T>(req: StructuredRequest<T>) => {
+          if (req.purpose === 'chat_note') {
+            capturedExtractPrompts.push(req.userPrompt);
+            return {
+              data: req.schema.parse({ items: [], reasonIfEmpty: '无新增个人状态' }),
+              modelId: cfg.model || 'gpt-4o',
+              latencyMs: 5,
+              httpCallsMade: 1
+            };
+          }
+          throw new Error('unused');
+        },
+        async streamChat(req: ChatStreamRequest) {
+          capturedSystems.push(req.systemPrompt);
+          capturedHistoryByTurn.push([...req.messages]);
+          modelImagesPerTurn.push(req.messages.reduce((sum, m) => sum + (m.images?.length ?? 0), 0));
+          const hasSecretMarker = req.systemPrompt.includes('R9SecretTag8842');
+          const userPromptText = req.messages[req.messages.length - 1]?.content ?? '';
+          const text = !hasSecretMarker
+            ? '已按当前有效档案重新核对。'
+            : (userPromptText.includes('作息')
+              ? '近期饮食清淡、保持规律作息与复查节奏即可。'
+              : '依据该单页报告 R9SecretTag8842 数值偏高[D1#p2]。');
+          return {
+            text,
+            modelId: cfg.model || 'gpt-4o',
+            latencyMs: 5,
+            httpCallsMade: 1
+          };
+        }
+      })
+    });
+
+    try {
+      const m1 = svc.saveMember({ displayName: '成员辛', relation: '本人' });
+      const m2 = svc.saveMember({ displayName: '成员壬', relation: '配偶' });
+      if (!m1.ok || !m2.ok) return;
+
+      const docPath = join(dir, 'r9-single-page.pdf');
+      writeFileSync(docPath, '%PDF-1.4 single page');
+      const doc = svc.store.documents.ingestDocument({
+        memberId: m1.data.id,
+        filePath: docPath,
+        displayName: '单页复查单.pdf'
+      }).document;
+      svc.store.documents.commitExtractionResult({
+        documentId: doc.id,
+        expectedMemberId: m1.data.id,
+        result: {
+          documentId: doc.id,
+          pageCount: 1,
+          preparationWarnings: [],
+          isMedicalDocument: true,
+          nonMedicalReason: null,
+          documentMeta: {
+            docType: 'lab',
+            title: '单页复查单 R9SecretTag8842',
+            organization: null,
+            department: null,
+            examDate: '2026-04-01',
+            reportDate: null,
+            patientName: '成员辛',
+            patientGender: null,
+            patientAge: null
+          },
+          labResults: [{
+            rawName: '谷丙转氨酶',
+            valueText: '88',
+            numericValue: 88,
+            comparator: null,
+            unit: 'U/L',
+            refLow: 0,
+            refHigh: 40,
+            refText: '0-40',
+            abnormalFlag: 'high',
+            examDate: '2026-04-01',
+            specimen: '血清',
+            method: null,
+            pageNumber: 1,
+            regionHint: null,
+            needsAttention: false,
+            attentionReason: null
+          }],
+          clinicalFindings: [],
+          identityResolution: { status: 'matched', reportedName: '成员辛', reportedNames: ['成员辛'], matchedMemberId: m1.data.id, reason: '一致' },
+          needsAttentionCount: 0,
+          callsMade: 1,
+          chunksCompleted: 1
+        }
+      });
+
+      await svc.saveAndTestAiSettings({
+        protocol: 'openai_compatible',
+        baseUrl: 'https://api.example.com/v1',
+        model: 'gpt-4o',
+        apiKey: 'sk-r9-test',
+        concurrency: 2,
+        runConnectionTest: false
+      });
+
+      const needConsent = await svc.sendChatMessage({ memberId: m1.data.id, text: '先看这份单页报告' });
+      expect(needConsent.ok).toBe(false);
+      if (needConsent.ok) return;
+
+      const t1 = await svc.sendChatMessage({
+        memberId: m1.data.id,
+        text: '先看这份单页报告',
+        consentAcceptedRecipient: needConsent.error.recipientLabel,
+        consentAcceptedEndpointKey: needConsent.error.endpointKey
+      });
+      expect(t1.ok).toBe(true);
+      await svc.waitForChatIdle();
+      if (!t1.ok) return;
+
+      // 保存后越界页码 [D1#p2] 从展示正文与视图 citations 剥离，但内部持久化保留隐藏溯源
+      const detail1 = await svc.getChatThread({ memberId: m1.data.id, threadId: t1.data.thread.id });
+      expect(detail1.ok).toBe(true);
+      if (detail1.ok) {
+        const a1View = detail1.data.messages.find((m) => m.id === t1.data.assistantMessage.id)!;
+        expect(a1View.content).not.toContain('[D1');
+        expect(a1View.citations).toEqual([]);
+      }
+
+      // 仅对显式引用该报告（含越界 [D1#p2]）的回复隔离，未引用报告的常规生活回复应保留不被整档案误伤
+      const tRestate = await svc.sendChatMessage({
+        memberId: m1.data.id,
+        threadId: t1.data.thread.id,
+        text: '结合日常作息有什么建议'
+      });
+      expect(tRestate.ok).toBe(true);
+      await svc.waitForChatIdle();
+
+      // 将单页报告改归成员乙（成员壬）后，含 [D1#p2] 的第 1 轮必须被隔离，未引用文档的常规回复保留
+      const reassigned = svc.reassignDocument({ documentId: doc.id, newMemberId: m2.data.id });
+      expect(reassigned.ok).toBe(true);
+
+      const t2 = await svc.sendChatMessage({
+        memberId: m1.data.id,
+        threadId: t1.data.thread.id,
+        text: '继续结合之前结果分析'
+      });
+      expect(t2.ok).toBe(true);
+      await svc.waitForChatIdle();
+      expect(capturedSystems[2]).not.toContain('R9SecretTag8842');
+      const postReassignAssistants = capturedHistoryByTurn[2]!.filter((m) => m.role === 'assistant');
+      expect(postReassignAssistants).toHaveLength(2);
+      expect(postReassignAssistants[0]?.content).toContain('原结论已自动隔离');
+      expect(postReassignAssistants[0]?.content).not.toContain('R9SecretTag8842');
+      expect(postReassignAssistants[1]?.content).toContain('保持规律作息与复查节奏即可');
+
+      // 改归之后新生成的第 3 轮无源回复不再携带已被移走文档的溯源，第 4 轮正常保留
+      const tPostValid = await svc.sendChatMessage({
+        memberId: m1.data.id,
+        threadId: t1.data.thread.id,
+        text: '确认改归后新回复不被误隔离'
+      });
+      expect(tPostValid.ok).toBe(true);
+      await svc.waitForChatIdle();
+      const postAssistantsInTurn4 = capturedHistoryByTurn[3]!.filter((m) => m.role === 'assistant');
+      expect(postAssistantsInTurn4[2]?.content).toBe('已按当前有效档案重新核对。');
+
+      // 改归后重新打开旧会话与列表预览，引用已移出文档的第 1 轮自动隐藏，其余无关日常回复保留
+      const reopenedAfterReassign = await svc.getChatThread({ memberId: m1.data.id, threadId: t1.data.thread.id });
+      expect(reopenedAfterReassign.ok).toBe(true);
+      if (reopenedAfterReassign.ok) {
+        const legacyAssistantViews = reopenedAfterReassign.data.messages.filter((m) => m.role === 'assistant');
+        expect(legacyAssistantViews[0]?.content).toContain('原内容已自动隐藏');
+        expect(legacyAssistantViews[0]?.content).not.toContain('R9SecretTag8842');
+        expect(legacyAssistantViews[0]?.citations).toEqual([]);
+        expect(legacyAssistantViews[1]?.content).toContain('保持规律作息与复查节奏即可');
+        expect(legacyAssistantViews[2]?.content).toBe('已按当前有效档案重新核对。');
+      }
+      const listedAfterReassign = svc.listChatThreads(m1.data.id);
+      expect(listedAfterReassign.ok).toBe(true);
+      if (listedAfterReassign.ok) {
+        const thSummary = listedAfterReassign.data.find((t) => t.id === t1.data.thread.id);
+        expect(thSummary?.lastPreview ?? '').not.toContain('R9SecretTag8842');
+      }
+
+      const exConsent = await svc.extractChatNotes({ memberId: m1.data.id, threadId: t1.data.thread.id });
+      if (!exConsent.ok && exConsent.error.code === 'CONSENT_REQUIRED') {
+        const exOk = await svc.extractChatNotes({
+          memberId: m1.data.id,
+          threadId: t1.data.thread.id,
+          consentAcceptedRecipient: exConsent.error.recipientLabel,
+          consentAcceptedEndpointKey: exConsent.error.endpointKey
+        });
+        expect(exOk.ok).toBe(true);
+      }
+      expect(capturedExtractPrompts).toHaveLength(1);
+      expect(capturedExtractPrompts[0]).toContain('原结论已自动隔离');
+      expect(capturedExtractPrompts[0]).not.toContain('R9SecretTag8842');
+
+      // P2-3：12 张旧附件跨早期轮次 + 1 次纯文字追问，仅惰性解码实际进入模型请求的 2 张图且峰值并发 <= 2
+      const thImg = svc.store.chat.createThread(m1.data.id, '12张旧附件窗口裁剪');
+      for (let i = 0; i < 12; i += 1) {
+        const legacyRel = svc.store.vault.storeChatAttachmentBuffer(thImg.id, pngBytes, '.png');
+        svc.store.chat.appendMessage({
+          threadId: thImg.id,
+          memberId: m1.data.id,
+          role: 'user',
+          content: `旧轮次-${i}`,
+          status: 'completed',
+          attachments: [{ id: `legacy-${i}`, displayName: `old-${i}.png`, mimeType: 'image/png', relPath: legacyRel }]
+        });
+        svc.store.chat.appendMessage({
+          threadId: thImg.id,
+          memberId: m1.data.id,
+          role: 'assistant',
+          content: `旧答复-${i}`,
+          status: 'completed',
+          attachments: []
+        });
+      }
+
+      let inFlightDecodes = 0;
+      let peakDecodes = 0;
+      let totalDecodes = 0;
+      const origNormalize = (svc as unknown as {
+        normalizeChatImageBytes: (rawBytes: Buffer, displayName: string, declaredMime?: string) => Promise<{
+          bytes: Buffer;
+          thumbBytes: Buffer;
+          mimeType: 'image/jpeg';
+          ext: '.jpg';
+          displayName: string;
+        }>;
+      }).normalizeChatImageBytes.bind(svc);
+      Object.defineProperty(svc, 'normalizeChatImageBytes', {
+        configurable: true,
+        value: async (rawBytes: Buffer, displayName: string, declaredMime?: string) => {
+          totalDecodes += 1;
+          inFlightDecodes += 1;
+          peakDecodes = Math.max(peakDecodes, inFlightDecodes);
+          try {
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            return await origNormalize(rawBytes, displayName, declaredMime);
+          } finally {
+            inFlightDecodes -= 1;
+          }
+        }
+      });
+
+      modelImagesPerTurn = [];
+      const followUp = await svc.sendChatMessage({
+        memberId: m1.data.id,
+        threadId: thImg.id,
+        text: '仅做文字追问'
+      });
+      expect(followUp.ok).toBe(true);
+      await svc.waitForChatIdle();
+      expect(totalDecodes).toBe(2);
+      expect(peakDecodes).toBeLessThanOrEqual(2);
+      expect(modelImagesPerTurn).toEqual([2]);
+
+      // P2-3 近 2 轮各带 8 张现存图时仅检查 10 个预算路径（不检查 16 个），且近 2 轮文件均缺失时不向第 9/10 轮回捞
+      const th8x2 = svc.store.chat.createThread(m1.data.id, '两轮各8图预算上限10');
+      const att8x2Paths = new Set<string>();
+      for (const turnTag of ['a', 'b']) {
+        const atts = Array.from({ length: 8 }, (_, idx) => {
+          const rel = svc.store.vault.storeChatAttachmentBuffer(th8x2.id, pngBytes, '.png');
+          att8x2Paths.add(rel);
+          return { id: `m-${turnTag}-${idx}`, displayName: `${turnTag}-${idx}.png`, mimeType: 'image/png' as const, relPath: rel };
+        });
+        svc.store.chat.appendMessage({
+          threadId: th8x2.id,
+          memberId: m1.data.id,
+          role: 'user',
+          content: `批次-${turnTag}`,
+          status: 'completed',
+          attachments: atts
+        });
+        svc.store.chat.appendMessage({
+          threadId: th8x2.id,
+          memberId: m1.data.id,
+          role: 'assistant',
+          content: `回复-${turnTag}`,
+          status: 'completed',
+          attachments: []
+        });
+      }
+      const checked8x2Paths = new Set<string>();
+      const origResolveSafe8x2 = svc.store.vault.resolveSafePath.bind(svc.store.vault);
+      const resolveSpy8x2 = vi.spyOn(svc.store.vault, 'resolveSafePath').mockImplementation((relPath) => {
+        if (att8x2Paths.has(relPath)) checked8x2Paths.add(relPath);
+        return origResolveSafe8x2(relPath);
+      });
+      totalDecodes = 0;
+      peakDecodes = 0;
+      modelImagesPerTurn = [];
+      const res8x2 = await svc.sendChatMessage({
+        memberId: m1.data.id,
+        threadId: th8x2.id,
+        text: '测试8x2仅查10路径'
+      });
+      expect(res8x2.ok).toBe(true);
+      await svc.waitForChatIdle();
+      resolveSpy8x2.mockRestore();
+      expect(checked8x2Paths.size).toBe(10);
+      expect(totalDecodes).toBe(10);
+      expect(peakDecodes).toBeLessThanOrEqual(2);
+      expect(modelImagesPerTurn).toEqual([10]);
+
+      // 近 2 轮带图消息文件全部缺失，更早第 9/10 轮存在图片 -> 严禁回捞更早轮次，发图数为 0
+      const thMissingRecent = svc.store.chat.createThread(m1.data.id, '近两轮缺图不回捞早期');
+      for (let i = 0; i < 12; i += 1) {
+        const rel = i < 10
+          ? svc.store.vault.storeChatAttachmentBuffer(thMissingRecent.id, pngBytes, '.png')
+          : `chat-attachments/${thMissingRecent.id}/missing-${i}.png`;
+        svc.store.chat.appendMessage({
+          threadId: thMissingRecent.id,
+          memberId: m1.data.id,
+          role: 'user',
+          content: `历史-${i}`,
+          status: 'completed',
+          attachments: [{ id: `miss-${i}`, displayName: `miss-${i}.png`, mimeType: 'image/png', relPath: rel }]
+        });
+        svc.store.chat.appendMessage({
+          threadId: thMissingRecent.id,
+          memberId: m1.data.id,
+          role: 'assistant',
+          content: `答复-${i}`,
+          status: 'completed',
+          attachments: []
+        });
+      }
+      totalDecodes = 0;
+      modelImagesPerTurn = [];
+      const resMissingRecent = await svc.sendChatMessage({
+        memberId: m1.data.id,
+        threadId: thMissingRecent.id,
+        text: '近两轮缺图追问'
+      });
+      expect(resMissingRecent.ok).toBe(true);
+      await svc.waitForChatIdle();
+      expect(totalDecodes).toBe(0);
+      expect(modelImagesPerTurn).toEqual([0]);
+
+      // 切换为纯文本模型（deepseek-chat）后，历史图片零路径检查、零解码、零随请求发出
+      const thTextOnly = svc.store.chat.createThread(m1.data.id, '纯文本零路径检查');
+      const legacyTextOnlyIds = new Set<string>();
+      for (let i = 0; i < 12; i += 1) {
+        const rel = svc.store.vault.storeChatAttachmentBuffer(thTextOnly.id, pngBytes, '.png');
+        legacyTextOnlyIds.add(rel);
+        svc.store.chat.appendMessage({
+          threadId: thTextOnly.id,
+          memberId: m1.data.id,
+          role: 'user',
+          content: `纯文本旧轮次-${i}`,
+          status: 'completed',
+          attachments: [{ id: `txt-legacy-${i}`, displayName: `txt-old-${i}.png`, mimeType: 'image/png', relPath: rel }]
+        });
+        svc.store.chat.appendMessage({
+          threadId: thTextOnly.id,
+          memberId: m1.data.id,
+          role: 'assistant',
+          content: `纯文本旧答复-${i}`,
+          status: 'completed',
+          attachments: []
+        });
+      }
+      const checkedLegacyPaths = new Set<string>();
+      const origResolveSafe = svc.store.vault.resolveSafePath.bind(svc.store.vault);
+      vi.spyOn(svc.store.vault, 'resolveSafePath').mockImplementation((relPath) => {
+        if (legacyTextOnlyIds.has(relPath)) checkedLegacyPaths.add(relPath);
+        return origResolveSafe(relPath);
+      });
+
+      totalDecodes = 0;
+      peakDecodes = 0;
+      modelImagesPerTurn = [];
+      await svc.saveAndTestAiSettings({
+        protocol: 'openai_compatible',
+        baseUrl: 'https://api.deepseek.com/v1',
+        model: 'deepseek-chat',
+        apiKey: 'sk-r9-ds',
+        concurrency: 2,
+        runConnectionTest: false
+      });
+      const dsNeedConsent = await svc.sendChatMessage({
+        memberId: m1.data.id,
+        threadId: thTextOnly.id,
+        text: '再问一个纯文字问题'
+      });
+      expect(dsNeedConsent.ok).toBe(false);
+      if (dsNeedConsent.ok) return;
+      const textOnlyFollow = await svc.sendChatMessage({
+        memberId: m1.data.id,
+        threadId: thTextOnly.id,
+        text: '再问一个纯文字问题',
+        consentAcceptedRecipient: dsNeedConsent.error.recipientLabel,
+        consentAcceptedEndpointKey: dsNeedConsent.error.endpointKey
+      });
+      expect(textOnlyFollow.ok).toBe(true);
+      await svc.waitForChatIdle();
+      expect(checkedLegacyPaths.size).toBe(0);
+      expect(totalDecodes).toBe(0);
+      expect(modelImagesPerTurn).toEqual([0]);
+    } finally {
+      svc.shutdown();
+    }
+  });
+
+  it('Round-12 回归：流式生成期间文档被改归或排除时立即中止、停止下发后续增量且终态事件自动遮罩', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'v4-app-chat-r12-'));
+    tempDirs.push(dir);
+    const events: Array<{ phase: string; deltaText?: string; message?: { content: string; contentMasked?: boolean; citations: unknown[] } }> = [];
+
+    const svc = new V4AppService({
+      workspaceDir: join(dir, 'ws'),
+      secretsDir: join(dir, 'sec'),
+      safeStorage: null,
+      enableBackgroundSemanticMerge: false,
+      onEvent: (event, payload) => {
+        if (event === 'chatStreamEvent') {
+          events.push(payload as typeof events[number]);
+        }
+      },
+      clientFactory: (cfg) => ({
+        channelKey: `${cfg.protocol}:${cfg.baseUrl}`,
+        recipient: cfg.recipient,
+        defaultConcurrency: 1,
+        checkConnection: async () => ({ ok: true, latencyMs: 1, recipient: cfg.recipient, modelId: cfg.model || 'gpt-4o', message: 'ok' }),
+        generateStructured: async () => {
+          throw new Error('unused');
+        },
+        async streamChat(req: ChatStreamRequest) {
+          req.onDelta?.('依据 R12StreamSecret 初步读取第一段。');
+          await new Promise((resolve) => setTimeout(resolve, 65));
+          // 第一个 delta 发出后由测试触发改归/排除，后续 chunk 不得再进入事件流或完成正文明文
+          expect(req.signal?.aborted).toBe(true);
+          req.onDelta?.('这段改归后的 R12StreamSecret 增量绝不能泄露。');
+          return {
+            text: '依据 R12StreamSecret 初步读取第一段。这段改归后的 R12StreamSecret 增量绝不能泄露。',
+            modelId: cfg.model || 'gpt-4o',
+            latencyMs: 70,
+            httpCallsMade: 1
+          };
+        }
+      })
+    });
+
+    try {
+      const m1 = svc.saveMember({ displayName: '成员子', relation: '本人' });
+      const m2 = svc.saveMember({ displayName: '成员丑', relation: '配偶' });
+      if (!m1.ok || !m2.ok) return;
+
+      const docPath = join(dir, 'r12-mid-stream.pdf');
+      writeFileSync(docPath, '%PDF-1.4 mid stream');
+      const doc = svc.store.documents.ingestDocument({
+        memberId: m1.data.id,
+        filePath: docPath,
+        displayName: '流中改归单.pdf'
+      }).document;
+      svc.store.documents.commitExtractionResult({
+        documentId: doc.id,
+        expectedMemberId: m1.data.id,
+        result: {
+          documentId: doc.id,
+          pageCount: 1,
+          preparationWarnings: [],
+          isMedicalDocument: true,
+          nonMedicalReason: null,
+          documentMeta: {
+            docType: 'lab',
+            title: 'R12StreamSecret 化验单',
+            organization: null,
+            department: null,
+            examDate: '2026-04-02',
+            reportDate: null,
+            patientName: '成员子',
+            patientGender: null,
+            patientAge: null
+          },
+          labResults: [],
+          clinicalFindings: [],
+          identityResolution: { status: 'matched', reportedName: '成员子', reportedNames: ['成员子'], matchedMemberId: m1.data.id, reason: '一致' },
+          needsAttentionCount: 0,
+          callsMade: 1,
+          chunksCompleted: 1
+        }
+      });
+
+      await svc.saveAndTestAiSettings({
+        protocol: 'openai_compatible',
+        baseUrl: 'https://api.example.com/v1',
+        model: 'gpt-4o',
+        apiKey: 'sk-r12-test',
+        concurrency: 2,
+        runConnectionTest: false
+      });
+
+      const needConsent = await svc.sendChatMessage({ memberId: m1.data.id, text: '解读一下' });
+      expect(needConsent.ok).toBe(false);
+      if (needConsent.ok) return;
+
+      const sent = await svc.sendChatMessage({
+        memberId: m1.data.id,
+        text: '解读一下',
+        consentAcceptedRecipient: needConsent.error.recipientLabel,
+        consentAcceptedEndpointKey: needConsent.error.endpointKey
+      });
+      expect(sent.ok).toBe(true);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const reassigned = svc.reassignDocument({ documentId: doc.id, newMemberId: m2.data.id });
+      expect(reassigned.ok).toBe(true);
+      await svc.waitForChatIdle();
+
+      const allDeltas = events.filter((e) => e.phase === 'delta').map((e) => e.deltaText ?? '').join('');
+      expect(allDeltas).not.toContain('这段改归后的');
+      const terminal = events.find((e) => e.phase === 'aborted' || e.phase === 'completed');
+      expect(terminal?.message?.contentMasked).toBe(true);
+      expect(terminal?.message?.content).toContain('原内容已自动隐藏');
+      expect(terminal?.message?.content).not.toContain('R12StreamSecret');
+      expect(terminal?.message?.citations).toEqual([]);
+      // 落盘 SQLite 同样不再保留被移出文档的泄露片段
+      const storedMsgs = sent.ok ? svc.store.chat.listMessages(sent.data.thread.id) : [];
+      const storedReply = storedMsgs.find((m) => m.role === 'assistant');
+      expect(storedReply?.content ?? '').toBe('');
+      expect(storedReply?.citations ?? []).toEqual([]);
+    } finally {
+      svc.shutdown();
+    }
+  });
 });
+
+class ModelErrorFallback extends Error {
+  constructor(msg: string) {
+    super(msg);
+    this.name = 'Error';
+  }
+}

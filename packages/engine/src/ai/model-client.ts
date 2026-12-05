@@ -51,7 +51,7 @@ export interface ModelTimeouts {
 }
 
 export interface StructuredRequest<T> {
-  purpose: 'extract' | 'assess' | 'review' | 'normalize';
+  purpose: 'extract' | 'assess' | 'review' | 'normalize' | 'chat_note';
   systemPrompt: string;
   userPrompt: string;
   images?: readonly ModelImageInput[];
@@ -85,11 +85,41 @@ export interface ConnectionCheckResult {
   errorCode?: ModelErrorCode;
 }
 
+export interface ChatTurnMessage {
+  role: 'user' | 'assistant';
+  content: string;
+  images?: readonly ModelImageInput[];
+}
+
+export interface ChatStreamRequest {
+  systemPrompt: string;
+  messages: readonly ChatTurnMessage[];
+  modelOverride?: string;
+  maxOutputTokens?: number;
+  temperature?: number;
+  timeouts?: ModelTimeouts;
+  signal?: AbortSignal;
+  onDelta?: (deltaText: string) => void;
+  onProgress?: (event: { receivedBytes: number; elapsedMs: number }) => void;
+}
+
+export interface ChatStreamResponse {
+  text: string;
+  modelId: string;
+  latencyMs: number;
+  httpCallsMade: number;
+  usage?: {
+    inputTokens: number | null;
+    outputTokens: number | null;
+  };
+}
+
 export interface ModelClient {
   readonly channelKey: string;
   readonly recipient: string;
   readonly modelId?: string;
   readonly defaultConcurrency: number;
   generateStructured<T>(req: StructuredRequest<T>): Promise<StructuredResponse<T>>;
+  streamChat?(req: ChatStreamRequest): Promise<ChatStreamResponse>;
   checkConnection(signal?: AbortSignal): Promise<ConnectionCheckResult>;
 }

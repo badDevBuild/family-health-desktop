@@ -35,29 +35,32 @@ export interface AiConsentModalProps {
   recipientLabel: string;
   endpointUrl?: string | null;
   endpointKey?: string | null;
+  scope?: 'documents' | 'chat' | 'chat_extract';
   onCancel(): void;
   onConfirm(payload: { recipientLabel: string; endpointKey: string | null }): void;
 }
 
-/** 弹窗 1：首次外发或调用本机订阅 CLI 前的一次性知情同意（冻结本次授权详情，退场不闪烁空内容） */
-export function AiConsentModal({ open, recipientLabel, endpointUrl, endpointKey, onCancel, onConfirm }: AiConsentModalProps) {
+/** 弹窗 1：首次外发或调用本机订阅 CLI 前的一次性知情同意（按报告整理/健康对话/状态提炼区分说明） */
+export function AiConsentModal({ open, recipientLabel, endpointUrl, endpointKey, scope = 'documents', onCancel, onConfirm }: AiConsentModalProps) {
   const safeCancelRef = useRef<HTMLButtonElement | null>(null);
   const [wasOpen, setWasOpen] = useState(open);
   const [frozenPrompt, setFrozenPrompt] = useState<{
     recipientLabel: string;
     endpointUrl: string | null;
     endpointKey: string | null;
-  } | null>(() => (open ? { recipientLabel, endpointUrl: endpointUrl ?? null, endpointKey: endpointKey ?? null } : null));
+    scope: 'documents' | 'chat' | 'chat_extract';
+  } | null>(() => (open ? { recipientLabel, endpointUrl: endpointUrl ?? null, endpointKey: endpointKey ?? null, scope } : null));
 
   if (open && !wasOpen) {
     setWasOpen(true);
-    setFrozenPrompt({ recipientLabel, endpointUrl: endpointUrl ?? null, endpointKey: endpointKey ?? null });
+    setFrozenPrompt({ recipientLabel, endpointUrl: endpointUrl ?? null, endpointKey: endpointKey ?? null, scope });
   } else if (open && frozenPrompt && (
     frozenPrompt.recipientLabel !== recipientLabel
     || frozenPrompt.endpointUrl !== (endpointUrl ?? null)
     || frozenPrompt.endpointKey !== (endpointKey ?? null)
+    || frozenPrompt.scope !== scope
   )) {
-    setFrozenPrompt({ recipientLabel, endpointUrl: endpointUrl ?? null, endpointKey: endpointKey ?? null });
+    setFrozenPrompt({ recipientLabel, endpointUrl: endpointUrl ?? null, endpointKey: endpointKey ?? null, scope });
   } else if (!open && wasOpen) {
     setWasOpen(false);
   }
@@ -65,7 +68,28 @@ export function AiConsentModal({ open, recipientLabel, endpointUrl, endpointKey,
   const shownRecipient = open ? recipientLabel : (frozenPrompt?.recipientLabel ?? recipientLabel);
   const shownUrl = open ? (endpointUrl ?? null) : (frozenPrompt?.endpointUrl ?? null);
   const shownKey = open ? (endpointKey ?? null) : (frozenPrompt?.endpointKey ?? null);
+  const shownScope = open ? scope : (frozenPrompt?.scope ?? scope);
   const isCliMode = Boolean(shownUrl && /^cli:\/\//i.test(shownUrl));
+
+  const scopeTitle = shownScope === 'chat_extract'
+    ? '确认个人记录提炼的数据发送方式'
+    : shownScope === 'chat'
+      ? '确认健康对话助手的数据发送方式'
+      : '确认本次报告解读方式';
+
+  const scopeLeadText = shownScope === 'chat_extract'
+    ? (isCliMode
+      ? '点击“知情并继续”后，本机命令行工具将读取当前脱敏对话与已有个人补充记录，提炼需要记录的个人状态：'
+      : '点击“知情并继续”后，系统会将当前脱敏对话记录与已有个人补充记录发送给以下服务用于提炼个人状态：')
+    : shownScope === 'chat'
+      ? (isCliMode
+        ? '点击“知情并继续”后，本机命令行工具将读取该成员已整理的脱敏档案、历史对话、个人记录及您发送的图片像素内容：'
+        : '点击“知情并继续”后，系统会把该成员已整理的脱敏健康档案、历史对话、个人记录及您附带的图片可见像素发送给以下服务：')
+      : (isCliMode
+        ? '点击“知情并开始整理”后，系统将由本机已登录命令行工具及其对应订阅服务处理当前待整理的体检图片与文本，完成结构化提取与温和解读：'
+        : '点击“知情并开始整理”后，系统会把当前待整理的体检图片与文本发送给以下服务进行结构化读取与温和解读：');
+
+  const confirmLabel = shownScope === 'documents' ? '知情并开始整理' : '知情并继续';
 
   return (
     <ModalShell
@@ -78,15 +102,13 @@ export function AiConsentModal({ open, recipientLabel, endpointUrl, endpointKey,
       initialFocusRef={safeCancelRef}
     >
       <div className="v4-modal__header">
-        <h2>确认本次报告解读方式</h2>
+        <h2>{scopeTitle}</h2>
         <button type="button" className="icon-button" onClick={onCancel} aria-label="关闭">
           <X size={20} />
         </button>
       </div>
       <p style={{ margin: 0, color: 'var(--warm-700)' }}>
-        {isCliMode
-          ? '点击“知情并开始整理”后，系统将由本机已登录命令行工具及其对应订阅服务处理当前待整理的体检图片与文本，完成结构化提取与温和解读：'
-          : '点击“知情并开始整理”后，系统会把当前待整理的体检图片与文本发送给以下服务进行结构化读取与温和解读：'}
+        {scopeLeadText}
       </p>
       <div style={{ display: 'grid', gap: 6, justifyItems: 'start' }}>
         <div className="v4-pill v4-pill--info" style={{ padding: '8px 14px', fontSize: 15 }}>
@@ -100,7 +122,9 @@ export function AiConsentModal({ open, recipientLabel, endpointUrl, endpointKey,
       </div>
       <ul style={{ margin: 0, paddingLeft: 20, color: 'var(--warm-600)', fontSize: 15, display: 'grid', gap: 6 }}>
         <li>原始报告文件、检验数据库和家庭成员档案始终保存在这台电脑本地。</li>
-        <li>成员综合解读阶段会自动移除真实姓名等个人标识后再组织分析。</li>
+        <li>{shownScope === 'chat'
+          ? '外发文本会自动脱敏真实姓名、身份证号、手机号与邮箱，提问图片已清除 EXIF 元数据但仍会发送画面可见像素。'
+          : '发送前会自动移除真实姓名、身份证号、手机号与邮箱等个人标识后再组织分析。'}</li>
         <li>{isCliMode ? '后续若切换其他本机 CLI 工具或云端 API 接口，系统会再次请您确认。' : '之后若更换其他模型服务商或接口地址，系统会再次请您确认。'}</li>
       </ul>
       <div className="button-row" style={{ justifyContent: 'flex-end' }}>
@@ -110,7 +134,7 @@ export function AiConsentModal({ open, recipientLabel, endpointUrl, endpointKey,
           className="primary-button"
           onClick={() => onConfirm({ recipientLabel: shownRecipient, endpointKey: shownKey })}
         >
-          知情并开始整理
+          {confirmLabel}
         </button>
       </div>
     </ModalShell>

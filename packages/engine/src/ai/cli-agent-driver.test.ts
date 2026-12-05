@@ -17,6 +17,7 @@ import {
   detectInstalledClis,
   extractProbeErrorReason,
   extractProbeVersion,
+  isCliChatInputSafe,
   OPENCODE_READONLY_CONFIG_CONTENT,
   prepareSpawnTarget,
   resolveCliExecutable,
@@ -1405,5 +1406,184 @@ describe('9 款 CLI 命令构造、输出剥壳与 CliAgentModelClient 完整闭
 
     expect(calls).toHaveLength(2);
     expect(elapsed).toBeLessThan(320);
+  });
+
+  it('streamChat 支持多轮问答历史拼接、最新用户图片只读暂存与自由文本直出', async () => {
+    const deltas: string[] = [];
+    const { client, calls } = createMockClient(
+      'codex',
+      [{ writeOutFileContent: '结合您近期的体检记录，建议少食多餐并留意血压变化。' }]
+    );
+
+    const res = await client.streamChat({
+      systemPrompt: '家庭健康助手系统指令',
+      messages: [
+        { role: 'user', content: '上一轮问题' },
+        { role: 'assistant', content: '上一轮回答' },
+        { role: 'user', content: '帮我看下这张药盒说明', images: [{ path: fakeImageJpg, mimeType: 'image/jpeg' }] }
+      ],
+      onDelta: (d) => deltas.push(d)
+    });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.stdinText).toContain('[用户历史提问]\n上一轮问题');
+    expect(calls[0]!.stdinText).toContain('[健康助手]\n上一轮回答');
+    expect(calls[0]!.stdinText).toContain('[用户当前提问]\n帮我看下这张药盒说明');
+    expect(calls[0]!.args).toContain('-i');
+    expect(res.text).toBe('结合您近期的体检记录，建议少食多餐并留意血压变化。');
+    expect(deltas).toEqual([res.text]);
+  });
+
+  it('回归：禁阻仅靠 CLI 参数传递对话文本的提供商，并按时间从旧到新顺序统一图片编号', async () => {
+    expect(isCliChatInputSafe('codex')).toBe(true);
+    expect(isCliChatInputSafe('claude')).toBe(true);
+    expect(isCliChatInputSafe('kimi')).toBe(false);
+    expect(isCliChatInputSafe('iflow')).toBe(false);
+    expect(isCliChatInputSafe('codebuddy')).toBe(false);
+
+    const { client: kimiClient, calls: kimiCalls } = createMockClient('kimi', [{ stdout: 'should-not-run' }]);
+    await expect(
+      kimiClient.streamChat({
+        systemPrompt: 's',
+        messages: [{ role: 'user', content: 'u' }]
+      })
+    ).rejects.toMatchObject({ code: 'fatal', httpCallsMade: 0 });
+    await expect(
+      kimiClient.generateStructured({
+        purpose: 'chat_note',
+        systemPrompt: 's',
+        userPrompt: 'u',
+        schema: SimpleSchema
+      })
+    ).rejects.toMatchObject({ code: 'fatal', httpCallsMade: 0 });
+    expect(kimiCalls).toHaveLength(0);
+
+    const { client: codexClient, calls: codexCalls } = createMockClient(
+      'codex',
+      [{ writeOutFileContent: '已同时对比历史报告图与当前药盒。' }]
+    );
+    await codexClient.streamChat({
+      systemPrompt: 'sys',
+      messages: [
+        { role: 'user', content: '历史发过化验单', images: [{ path: fakeImageJpg, mimeType: 'image/jpeg' }] },
+        { role: 'assistant', content: '已查看第一张图' },
+        { role: 'user', content: '现在拍了药盒', images: [{ path: fakeImageJpg, mimeType: 'image/jpeg' }] }
+      ]
+    });
+    const stdin = codexCalls[0]!.stdinText;
+    const histIdx = stdin.indexOf('附图 1');
+    const curIdx = stdin.indexOf('附图 2');
+    expect(histIdx).toBeGreaterThan(-1);
+    expect(curIdx).toBeGreaterThan(histIdx);
+
+    // 传入两张不同内容图片，验证两轮暂存内容顺序与附图 1/2 严格对应，且 OpenCode NDJSON 不混入 reasoning
+    const distinctDir = await mkdtemp(join(tmpdir(), 'cli-distinct-img-'));
+    try {
+      const distinctImg1 = join(distinctDir, 'distinct-1.jpg');
+      const distinctImg2 = join(distinctDir, 'distinct-2.jpg');
+      await writeFile(distinctImg1, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x11, 0xff, 0xd9]));
+      await writeFile(distinctImg2, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x22, 0xff, 0xd9]));
+      const stagedContents: number[][] = [];
+      const { client: orderClient, calls: orderCalls } = createMockClient('codex', [{
+        writeOutFileContent: '已按顺序查看两张图片。',
+        onSpawn: async (call) => {
+          for (let k = 0; k < call.args.length; k += 1) {
+            if (call.args[k] === '-i' && call.args[k + 1]) {
+              const buf = await readFile(call.args[k + 1]!);
+              stagedContents.push([...buf]);
+            }
+          }
+        }
+      }]);
+      await orderClient.streamChat({
+        systemPrompt: 'sys',
+        messages: [
+          { role: 'user', content: '较早提问', images: [{ path: distinctImg1, mimeType: 'image/jpeg' }] },
+          { role: 'assistant', content: '已收到' },
+          { role: 'user', content: '最新提问', images: [{ path: distinctImg2, mimeType: 'image/jpeg' }] }
+        ]
+      });
+      expect(stagedContents).toEqual([
+        [0xff, 0xd8, 0xff, 0xe0, 0x11, 0xff, 0xd9],
+        [0xff, 0xd8, 0xff, 0xe0, 0x22, 0xff, 0xd9]
+      ]);
+      expect(orderCalls[0]!.stdinText).toContain('较早提问（附带图片：附图 1）');
+      expect(orderCalls[0]!.stdinText).toContain('最新提问（附带图片：附图 2）');
+    } finally {
+      await rm(distinctDir, { recursive: true, force: true });
+    }
+
+    const { client: opencodeClient } = createMockClient('opencode', [{
+      stdout: [
+        JSON.stringify({ type: 'reasoning', part: { type: 'reasoning', text: '内部思考链条' } }),
+        JSON.stringify({ type: 'tool_use', content: '工具调用内部内容不应混入正文' }),
+        JSON.stringify({ type: 'tool_result', part: { type: 'text', text: '工具返回文本不应混入正文' } }),
+        JSON.stringify({ type: 'text', part: { type: 'text', text: '正式回答内容。' } })
+      ].join('\n')
+    }]);
+    const opencodeRes = await opencodeClient.streamChat({
+      systemPrompt: 'sys',
+      messages: [{ role: 'user', content: '咨询指标' }]
+    });
+    expect(opencodeRes.text).toBe('正式回答内容。');
+    expect(opencodeRes.text).not.toContain('内部思考链条');
+    expect(opencodeRes.text).not.toContain('工具调用内部内容');
+    expect(opencodeRes.text).not.toContain('工具返回文本');
+
+    // OpenCode 普通业务 JSON 含 "type": "visit_reason"、"lab_report"(含 part) 或无 type 均保留原串
+    const BusinessSchema = z.object({ type: z.string(), ok: z.boolean() });
+    const { client: opencodeBizJsonClient } = createMockClient('opencode', [{
+      stdout: JSON.stringify({ type: 'lab_report', ok: true })
+    }]);
+    const bizRes = await opencodeBizJsonClient.generateStructured({
+      purpose: 'assess',
+      systemPrompt: 's',
+      userPrompt: 'u',
+      schema: BusinessSchema
+    });
+    expect(bizRes.data).toEqual({ type: 'lab_report', ok: true });
+
+    const { client: opencodeVisitReasonClient } = createMockClient('opencode', [{
+      stdout: JSON.stringify({ type: 'visit_reason', ok: true })
+    }]);
+    const visitReasonRes = await opencodeVisitReasonClient.generateStructured({
+      purpose: 'assess',
+      systemPrompt: 's',
+      userPrompt: 'u',
+      schema: BusinessSchema
+    });
+    expect(visitReasonRes.data).toEqual({ type: 'visit_reason', ok: true });
+
+    const PlainContentSchema = z.object({ content: z.string(), value: z.number() });
+    const { client: opencodePlainContentClient } = createMockClient('opencode', [{
+      stdout: JSON.stringify({ content: 'SYNTH_CONTENT', value: 1 })
+    }]);
+    const plainContentRes = await opencodePlainContentClient.generateStructured({
+      purpose: 'assess',
+      systemPrompt: 's',
+      userPrompt: 'u',
+      schema: PlainContentSchema
+    });
+    expect(plainContentRes.data).toEqual({ content: 'SYNTH_CONTENT', value: 1 });
+
+    // OpenCode 业务 JSON 含数值字段 "error": 0.2 时不误判为 CLI 错误信封；真实错误信封仍正常抛错
+    const NumericErrorFieldSchema = z.object({ reading: z.number(), error: z.number() });
+    const { client: opencodeNumericErrClient } = createMockClient('opencode', [{
+      stdout: JSON.stringify({ reading: 12, error: 0.2 })
+    }]);
+    const numErrRes = await opencodeNumericErrClient.generateStructured({
+      purpose: 'assess',
+      systemPrompt: 's',
+      userPrompt: 'u',
+      schema: NumericErrorFieldSchema
+    });
+    expect(numErrRes.data).toEqual({ reading: 12, error: 0.2 });
+
+    const { client: opencodeRealErrClient } = createMockClient('opencode', [{
+      stdout: JSON.stringify({ error: 'rate limit exceeded' })
+    }]);
+    await expect(
+      opencodeRealErrClient.streamChat({ systemPrompt: 's', messages: [{ role: 'user', content: 'u' }] })
+    ).rejects.toThrow();
   });
 });

@@ -5,6 +5,9 @@ import {
   type HealthDesktopV4Bridge,
   type V4ActionItemView,
   type V4AiSettingsView,
+  type V4ChatAttachmentView,
+  type V4ChatMessageView,
+  type V4ChatThreadSummary,
   type V4ClinicalFindingView,
   type V4DocumentListItem,
   type V4EventPayloadMap,
@@ -435,6 +438,64 @@ function createPreviewBridge(): HealthDesktopV4Bridge {
   };
 
   const docListeners = new Set<(p: V4EventPayloadMap['documentUpdated']) => void>();
+  const chatListeners = new Set<(p: V4EventPayloadMap['chatStreamEvent']) => void>();
+  let nextPreviewIdSeq = 0;
+  const nextPreviewId = (prefix: string) => `${prefix}-${Date.now()}-${++nextPreviewIdSeq}`;
+
+  let chatThreads: V4ChatThreadSummary[] = [
+    {
+      id: 'chat-demo-1',
+      memberId: 'm-demo-1',
+      title: '体检血脂与饮食建议咨询',
+      messageCount: 2,
+      lastPreview: '结合您 2026-03-18 的体检记录，低密度脂蛋白胆固醇 4.18 mmol/L 略高于参考上限…',
+      createdAt: '2026-03-19T09:00:00Z',
+      updatedAt: '2026-03-19T09:01:00Z'
+    }
+  ];
+  let chatMessages: V4ChatMessageView[] = [
+    {
+      id: 'cmsg-demo-1',
+      threadId: 'chat-demo-1',
+      memberId: 'm-demo-1',
+      role: 'user',
+      content: '这次体检报告里最需要注意什么？',
+      attachments: [],
+      citations: [],
+      modelId: null,
+      status: 'completed',
+      errorMessage: null,
+      safetyFlagged: false,
+      safetyNotice: null,
+      redFlagDetected: false,
+      createdAt: '2026-03-19T09:00:00Z'
+    },
+    {
+      id: 'cmsg-demo-2',
+      threadId: 'chat-demo-1',
+      memberId: 'm-demo-1',
+      role: 'assistant',
+      content: '结合您 2026-03-18 的体检记录，最值得留意的是**血脂（低密度脂蛋白胆固醇 4.18 mmol/L）**[D1#p1]。\n\n- **原因与趋势**：近三次体检呈温和上升（3.50 → 3.82 → 4.18）。\n- **日常建议**：主食适量减半并增加深色蔬菜与豆制品，保持规律快走。',
+      attachments: [],
+      citations: [
+        {
+          ref: 'D1#p1',
+          targetType: 'document_page',
+          documentId: 'doc-demo-1',
+          pageNumber: 1,
+          label: '2026-03-18 年度全面体检报告 第1页'
+        }
+      ],
+      modelId: DEFAULT_RECOMMENDED_MODEL,
+      status: 'completed',
+      errorMessage: null,
+      safetyFlagged: false,
+      safetyNotice: null,
+      redFlagDetected: false,
+      createdAt: '2026-03-19T09:01:00Z'
+    }
+  ];
+  const activeTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   const buildStats = () => ({
     totalCount: docs.length,
@@ -466,8 +527,24 @@ function createPreviewBridge(): HealthDesktopV4Bridge {
       return { ok: true, data: members };
     },
     async saveMember(input) {
+      if (input.id) {
+        const existing = members.find((m) => m.id === input.id);
+        if (existing) {
+          const updated: V4MemberSummary = {
+            ...existing,
+            displayName: input.displayName,
+            relation: input.relation ?? existing.relation,
+            birthYear: input.birthYear !== undefined ? input.birthYear : existing.birthYear,
+            genderContext: input.genderContext !== undefined ? input.genderContext : existing.genderContext,
+            aliases: input.aliases ?? existing.aliases,
+            familyContextNote: input.familyContextNote !== undefined ? input.familyContextNote : existing.familyContextNote
+          };
+          members = members.map((m) => (m.id === input.id ? updated : m));
+          return { ok: true, data: updated };
+        }
+      }
       const created: V4MemberSummary = {
-        id: input.id ?? `m-${Date.now()}`,
+        id: input.id ?? nextPreviewId('m'),
         displayName: input.displayName,
         relation: input.relation ?? '家人',
         birthYear: input.birthYear ?? null,
@@ -620,15 +697,35 @@ function createPreviewBridge(): HealthDesktopV4Bridge {
       return { ok: true, data: { reusedChunks: true, status: 'ready' } };
     },
     async setDocumentExcluded(documentId, excluded) {
-      docs = docs.map((d) => (d.id === documentId ? { ...d, excluded } : d));
+      let target: (typeof docs)[number] | undefined;
+      docs = docs.map((d) => {
+        if (d.id === documentId) {
+          target = { ...d, excluded };
+          return target;
+        }
+        return d;
+      });
+      if (target) {
+        for (const l of docListeners) l({ documentId, memberId: target.memberId, status: target.status });
+      }
       return { ok: true, data: { documentId, excluded } };
     },
     async deleteDocument(documentId) {
+      const target = docs.find((d) => d.id === documentId);
       docs = docs.filter((d) => d.id !== documentId);
+      if (target) {
+        for (const l of docListeners) l({ documentId, memberId: target.memberId, status: 'failed' });
+      }
       return { ok: true, data: { deleted: true } };
     },
-    async getPagePreview(documentId, pageNumber = 1) {
+    async getPagePreview(documentId, pageNumber = 1, expectedMemberId) {
       const doc = docs.find((d) => d.id === documentId);
+      if (!doc || (expectedMemberId && (doc.memberId !== expectedMemberId || doc.excluded))) {
+        return {
+          ok: false,
+          error: { code: 'DOC_NOT_FOUND', message: '该参考资料已移除或改归其他成员档案', retryable: false }
+        };
+      }
       return {
         ok: true,
         data: {
@@ -752,6 +849,325 @@ function createPreviewBridge(): HealthDesktopV4Bridge {
       };
       return { ok: true, data: aiSettings };
     },
+    async listChatThreads(memberId) {
+      const list = chatThreads
+        .filter((t) => t.memberId === memberId)
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      return { ok: true, data: list };
+    },
+    async getChatThread(input) {
+      const thread = chatThreads.find((t) => t.id === input.threadId && t.memberId === input.memberId);
+      if (!thread) {
+        return {
+          ok: false,
+          error: { code: 'THREAD_NOT_FOUND', message: '未找到对应的健康咨询对话', retryable: false }
+        };
+      }
+      return {
+        ok: true,
+        data: {
+          thread,
+          messages: chatMessages.filter((m) => m.threadId === input.threadId && m.memberId === input.memberId),
+          isStreaming: activeTimers.has(`${input.memberId}:${input.threadId}`)
+        }
+      };
+    },
+    async createChatThread(input) {
+      const now = new Date().toISOString();
+      const created: V4ChatThreadSummary = {
+        id: nextPreviewId('chat'),
+        memberId: input.memberId,
+        title: input.title?.trim() || '新健康咨询',
+        messageCount: 0,
+        lastPreview: null,
+        createdAt: now,
+        updatedAt: now
+      };
+      chatThreads = [created, ...chatThreads];
+      return { ok: true, data: created };
+    },
+    async deleteChatThread(input) {
+      const existing = chatThreads.find((t) => t.id === input.threadId && t.memberId === input.memberId);
+      if (!existing) {
+        return { ok: true, data: { deleted: false } };
+      }
+      const timerKey = `${input.memberId}:${input.threadId}`;
+      const timer = activeTimers.get(timerKey);
+      if (timer) {
+        clearTimeout(timer);
+        activeTimers.delete(timerKey);
+      }
+      chatThreads = chatThreads.filter((t) => !(t.id === input.threadId && t.memberId === input.memberId));
+      chatMessages = chatMessages.filter((m) => !(m.threadId === input.threadId && m.memberId === input.memberId));
+      return { ok: true, data: { deleted: true } };
+    },
+    async sendChatMessage(input) {
+      const expectedEndpointKey = computeConsentEndpointKey(aiSettings);
+      const expectedRecipient = aiSettings.recipientLabel;
+      if (
+        input.consentAcceptedRecipient === expectedRecipient
+        && input.consentAcceptedEndpointKey === expectedEndpointKey
+      ) {
+        aiSettings = { ...aiSettings, consentedRecipient: expectedRecipient };
+        consentedEndpointKey = expectedEndpointKey;
+      }
+      if (
+        !aiSettings.consentedRecipient
+        || aiSettings.consentedRecipient !== expectedRecipient
+        || !consentedEndpointKey
+        || consentedEndpointKey !== expectedEndpointKey
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: 'CONSENT_REQUIRED',
+            message: `即将向“${aiSettings.recipientLabel}”发送脱敏健康档案进行问答，请先确认知情同意`,
+            retryable: false,
+            recipientLabel: aiSettings.recipientLabel,
+            endpointUrl: aiSettings.baseUrl,
+            endpointKey: expectedEndpointKey
+          }
+        };
+      }
+
+      const member = members.find((m) => m.id === input.memberId);
+      if (!member) {
+        return { ok: false, error: { code: 'MEMBER_NOT_FOUND', message: '未找到成员', retryable: false } };
+      }
+
+      const now = new Date().toISOString();
+      let thread: V4ChatThreadSummary | undefined;
+      if (input.threadId) {
+        thread = chatThreads.find((t) => t.id === input.threadId && t.memberId === input.memberId);
+        if (!thread) {
+          return { ok: false, error: { code: 'THREAD_NOT_FOUND', message: '当前对话不属于所选成员或已被删除', retryable: false } };
+        }
+        if (activeTimers.has(`${input.memberId}:${thread.id}`)) {
+          return { ok: false, error: { code: 'CHAT_STREAM_BUSY', message: '上一条回复仍在生成中，请稍候或先点击停止生成', retryable: false } };
+        }
+      }
+      if (!thread) {
+        const clean = input.text.trim();
+        thread = {
+          id: nextPreviewId('chat'),
+          memberId: input.memberId,
+          title: clean ? (clean.length > 16 ? `${clean.slice(0, 16)}…` : clean) : '图片健康咨询',
+          messageCount: 0,
+          lastPreview: null,
+          createdAt: now,
+          updatedAt: now
+        };
+        chatThreads = [thread, ...chatThreads];
+      }
+
+      const attachments: V4ChatAttachmentView[] = (input.attachments ?? []).map((att, idx) => ({
+        id: `${nextPreviewId('att')}-${idx}`,
+        displayName: att.displayName ?? `图片-${idx + 1}.png`,
+        mimeType: 'image/png',
+        dataUrl: att.dataUrl
+      }));
+
+      const userMessage: V4ChatMessageView = {
+        id: `${nextPreviewId('cmsg')}-u`,
+        threadId: thread.id,
+        memberId: input.memberId,
+        role: 'user',
+        content: input.text,
+        attachments,
+        citations: [],
+        modelId: null,
+        status: 'completed',
+        errorMessage: null,
+        safetyFlagged: false,
+        safetyNotice: null,
+        redFlagDetected: /胸痛|呼吸困难|晕厥|呕血|黑便/.test(input.text),
+        createdAt: now
+      };
+      const assistantMessage: V4ChatMessageView = {
+        id: `${nextPreviewId('cmsg')}-a`,
+        threadId: thread.id,
+        memberId: input.memberId,
+        role: 'assistant',
+        content: '',
+        attachments: [],
+        citations: [],
+        modelId: aiSettings.model,
+        status: 'streaming',
+        errorMessage: null,
+        safetyFlagged: false,
+        safetyNotice: null,
+        redFlagDetected: userMessage.redFlagDetected,
+        createdAt: now
+      };
+
+      chatMessages = [...chatMessages, userMessage, assistantMessage];
+      const nextCount = chatMessages.filter((m) => m.threadId === thread!.id && m.memberId === input.memberId).length;
+      const updatedThread: V4ChatThreadSummary = {
+        ...thread,
+        title: thread.title === '新健康咨询' && input.text.trim() ? input.text.trim().slice(0, 16) : thread.title,
+        messageCount: nextCount,
+        lastPreview: input.text.trim() || '图片健康咨询',
+        updatedAt: now
+      };
+      chatThreads = chatThreads.map((t) => (t.id === updatedThread.id && t.memberId === input.memberId ? updatedThread : t));
+
+      const tid = updatedThread.id;
+      const timerKey = `${input.memberId}:${tid}`;
+      const timer = setTimeout(() => {
+        activeTimers.delete(timerKey);
+        const liveMember = members.find((m) => m.id === input.memberId);
+        const liveThread = chatThreads.find((t) => t.id === tid && t.memberId === input.memberId);
+        if (!liveMember || !liveThread) {
+          return;
+        }
+        const liveDoc = docs.find(
+          (d) => d.memberId === input.memberId && !d.excluded && (d.status === 'ready' || d.status === 'ready_with_attention')
+        );
+        const replyBody = liveDoc
+          ? `已结合**${liveMember.displayName}（${liveMember.relation}）**的近期检查档案为您整理[D1#p1]：\n\n1. **结合当前情况**：建议持续关注血脂与血压变化，用药或进补前请核对说明书中的肝肾及胃肠注意事项。\n2. **就医准备**：如症状持续或加重要及时前往线下门诊，将近期指标单带给医生核对。`
+          : `当前暂未导入**${liveMember.displayName}（${liveMember.relation}）**的体检报告或检验记录。\n\n以下为一般性健康与就医参考建议：建议注意休息与清淡饮食，如有明显不适或用药疑问请及时咨询线下医生或药师。`;
+
+        const completed: V4ChatMessageView = {
+          ...assistantMessage,
+          content: replyBody,
+          citations: liveDoc
+            ? [{
+              ref: 'D1#p1',
+              targetType: 'document_page',
+              documentId: liveDoc.id,
+              pageNumber: 1,
+              label: `${liveDoc.examDate ?? '近期'} ${liveDoc.title} 第1页`
+            }]
+            : [],
+          status: 'completed'
+        };
+        chatMessages = chatMessages.map((m) => (m.id === completed.id ? completed : m));
+        chatThreads = chatThreads.map((t) => (t.id === tid && t.memberId === input.memberId
+          ? { ...t, lastPreview: replyBody.slice(0, 40), updatedAt: new Date().toISOString() }
+          : t));
+        for (const l of chatListeners) {
+          l({
+            memberId: input.memberId,
+            threadId: tid,
+            messageId: completed.id,
+            phase: 'completed',
+            message: completed,
+            threadTitle: liveThread.title
+          });
+        }
+      }, 60);
+      activeTimers.set(timerKey, timer);
+
+      return {
+        ok: true,
+        data: {
+          thread: updatedThread,
+          userMessage,
+          assistantMessage
+        }
+      };
+    },
+    async abortChatStream(input) {
+      const thread = chatThreads.find((t) => t.id === input.threadId && t.memberId === input.memberId);
+      if (!thread) {
+        return { ok: true, data: { aborted: false } };
+      }
+      const timerKey = `${input.memberId}:${input.threadId}`;
+      const timer = activeTimers.get(timerKey);
+      if (!timer) {
+        return { ok: true, data: { aborted: false } };
+      }
+      clearTimeout(timer);
+      activeTimers.delete(timerKey);
+      const targetMsg = chatMessages.find(
+        (m) => m.threadId === input.threadId && m.memberId === input.memberId && m.role === 'assistant' && m.status === 'streaming'
+      );
+      if (targetMsg) {
+        const abortedMsg: V4ChatMessageView = {
+          ...targetMsg,
+          status: 'aborted',
+          errorMessage: '已停止本次生成'
+        };
+        chatMessages = chatMessages.map((m) => (m.id === abortedMsg.id ? abortedMsg : m));
+        for (const l of chatListeners) {
+          l({
+            memberId: input.memberId,
+            threadId: input.threadId,
+            messageId: abortedMsg.id,
+            phase: 'aborted',
+            message: abortedMsg
+          });
+        }
+      }
+      return { ok: true, data: { aborted: true } };
+    },
+    async pickChatImages() {
+      return {
+        ok: true,
+        data: [{
+          displayName: '示例提问图片.png',
+          mimeType: 'image/png',
+          dataUrl: createPreviewImageUrl('提问附图示例')
+        }]
+      };
+    },
+    async getChatAttachment(input) {
+      const thread = chatThreads.find((t) => t.id === input.threadId && t.memberId === input.memberId);
+      if (!thread) {
+        return { ok: false, error: { code: 'THREAD_NOT_FOUND', message: '未找到会话', retryable: false } };
+      }
+      for (const msg of chatMessages) {
+        if (msg.threadId !== input.threadId || msg.memberId !== input.memberId) continue;
+        const found = msg.attachments.find((a) => a.id === input.attachmentId);
+        if (found?.dataUrl) {
+          return {
+            ok: true,
+            data: {
+              attachmentId: found.id,
+              mimeType: found.mimeType,
+              dataUrl: found.dataUrl
+            }
+          };
+        }
+      }
+      return { ok: false, error: { code: 'ATTACHMENT_NOT_FOUND', message: '未找到图片附件', retryable: false } };
+    },
+    async extractChatNotes(input) {
+      const thread = chatThreads.find((t) => t.id === input.threadId && t.memberId === input.memberId);
+      if (!thread) {
+        return { ok: false, error: { code: 'THREAD_NOT_FOUND', message: '当前对话不属于所选成员或已被删除', retryable: false } };
+      }
+      const threadMsgs = chatMessages.filter(
+        (m) => m.threadId === input.threadId && m.memberId === input.memberId && m.role === 'user'
+      );
+      const today = new Date().toISOString().slice(0, 10);
+      if (threadMsgs.length === 0) {
+        return {
+          ok: true,
+          data: {
+            memberId: input.memberId,
+            threadId: input.threadId,
+            modelId: aiSettings.model,
+            items: [],
+            reasonIfEmpty: '当前对话还没有成员本人的状态或习惯描述，暂无需记入个人记录。'
+          }
+        };
+      }
+      const combinedUserText = threadMsgs.map((m) => m.content.trim()).filter(Boolean).join('；');
+      const summary = combinedUserText.length > 180 ? `${combinedUserText.slice(0, 180)}…` : combinedUserText;
+      return {
+        ok: true,
+        data: {
+          memberId: input.memberId,
+          threadId: input.threadId,
+          modelId: aiSettings.model,
+          items: summary
+            ? [{ kind: '症状与习惯', effectiveDate: today, content: `对话提炼个人情况：${summary}` }]
+            : [],
+          reasonIfEmpty: summary ? null : '当前对话未发现需要新增的个人近期状态或习惯信息。'
+        }
+      };
+    },
     onDocumentUpdated(listener) {
       docListeners.add(listener);
       return () => docListeners.delete(listener);
@@ -761,6 +1177,10 @@ function createPreviewBridge(): HealthDesktopV4Bridge {
     },
     onAssessmentUpdated() {
       return () => {};
+    },
+    onChatStreamEvent(listener) {
+      chatListeners.add(listener);
+      return () => chatListeners.delete(listener);
     }
   };
 }

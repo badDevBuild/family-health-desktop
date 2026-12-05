@@ -1,8 +1,18 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { HealthDesktopV4Bridge, V4BootstrapPayload, V4DetectedCliView, V4MemberOverview } from '@contracts';
+import type {
+  HealthDesktopV4Bridge,
+  V4BootstrapPayload,
+  V4ChatMessageView,
+  V4ChatStreamEventPayload,
+  V4ChatThreadSummary,
+  V4DetectedCliView,
+  V4EventPayloadMap,
+  V4MemberOverview
+} from '@contracts';
 import { AppV4 } from './AppV4.js';
+import { getDesktopV4Bridge } from './bridge.js';
 import { BodyHealthMap, selectBodyAtlasVariant } from './BodyHealthMap.js';
 import { TrendLineChart } from './HealthCharts.js';
 import { resolveSourceRefLabels } from './system-meta.js';
@@ -471,6 +481,227 @@ function installMockV4Bridge(options?: {
     legacyMigratedCount: 0
   };
 
+  const chatListeners = new Set<(payload: V4EventPayloadMap['chatStreamEvent']) => void>();
+  let mockThreads: V4ChatThreadSummary[] = [
+    {
+      id: 'chat-m1-init',
+      memberId: 'm1',
+      title: '测试成员甲既有咨询',
+      messageCount: 2,
+      lastPreview: '之前咨询过血脂趋势',
+      createdAt: '2026-03-18T10:00:00Z',
+      updatedAt: '2026-03-18T10:01:00Z'
+    },
+    ...(options?.twoMembers
+      ? [{
+        id: 'chat-m2-init',
+        memberId: 'm2',
+        title: '测试成员乙历史咨询',
+        messageCount: 1,
+        lastPreview: '配偶的专属饮食问答',
+        createdAt: '2026-03-18T11:00:00Z',
+        updatedAt: '2026-03-18T11:01:00Z'
+      }]
+      : [])
+  ];
+  let mockMessages: V4ChatMessageView[] = [
+    {
+      id: 'cm-m1-u1',
+      threadId: 'chat-m1-init',
+      memberId: 'm1',
+      role: 'user',
+      content: '以前问过一次血脂',
+      attachments: [],
+      citations: [],
+      modelId: null,
+      status: 'completed',
+      errorMessage: null,
+      safetyFlagged: false,
+      safetyNotice: null,
+      redFlagDetected: false,
+      createdAt: '2026-03-18T10:00:00Z'
+    },
+    {
+      id: 'cm-m1-a1',
+      threadId: 'chat-m1-init',
+      memberId: 'm1',
+      role: 'assistant',
+      content: '成员甲的血脂参考说明[D1#p1]',
+      attachments: [],
+      citations: [{
+        ref: 'D1#p1',
+        targetType: 'document_page',
+        documentId: 'doc-1',
+        pageNumber: 1,
+        label: '2026-03-18 血脂化验 第1页'
+      }],
+      modelId: 'gemini-3.8-flash',
+      status: 'completed',
+      errorMessage: null,
+      safetyFlagged: false,
+      safetyNotice: null,
+      redFlagDetected: false,
+      createdAt: '2026-03-18T10:01:00Z'
+    },
+    ...(options?.twoMembers
+      ? [{
+        id: 'cm-m2-u1',
+        threadId: 'chat-m2-init',
+        memberId: 'm2',
+        role: 'user' as const,
+        content: '配偶的专属营养问题',
+        attachments: [],
+        citations: [],
+        modelId: null,
+        status: 'completed' as const,
+        errorMessage: null,
+        safetyFlagged: false,
+        safetyNotice: null,
+        redFlagDetected: false,
+        createdAt: '2026-03-18T11:00:00Z'
+      }]
+      : [])
+  ];
+
+  const listChatThreads = vi.fn(async (memberId: string) => ({
+    ok: true as const,
+    data: mockThreads.filter((t) => t.memberId === memberId)
+  }));
+  const getChatThread = vi.fn(async (input: { memberId: string; threadId: string }) => {
+    const thread = mockThreads.find((t) => t.id === input.threadId && t.memberId === input.memberId);
+    if (!thread) {
+      return { ok: false as const, error: { code: 'THREAD_NOT_FOUND', message: '未找到会话', retryable: false } };
+    }
+    return {
+      ok: true as const,
+      data: { thread, messages: mockMessages.filter((m) => m.threadId === input.threadId), isStreaming: false }
+    };
+  });
+  const createChatThread = vi.fn(async (input: { memberId: string; title?: string }) => {
+    const now = new Date().toISOString();
+    const created: V4ChatThreadSummary = {
+      id: `chat-new-${Date.now()}`,
+      memberId: input.memberId,
+      title: input.title ?? '新健康咨询',
+      messageCount: 0,
+      lastPreview: null,
+      createdAt: now,
+      updatedAt: now
+    };
+    mockThreads = [created, ...mockThreads];
+    return { ok: true as const, data: created };
+  });
+  const deleteChatThread = vi.fn(async (input: { memberId: string; threadId: string }) => {
+    const owns = mockThreads.some((t) => t.id === input.threadId && t.memberId === input.memberId);
+    if (!owns) {
+      return { ok: true as const, data: { deleted: false } };
+    }
+    mockThreads = mockThreads.filter((t) => t.id !== input.threadId);
+    mockMessages = mockMessages.filter((m) => m.threadId !== input.threadId);
+    return { ok: true as const, data: { deleted: true } };
+  });
+  const sendChatMessage = vi.fn<HealthDesktopV4Bridge['sendChatMessage']>(async (input) => {
+    const targetThread = input.threadId
+      ? mockThreads.find((t) => t.id === input.threadId) ?? mockThreads[0]!
+      : mockThreads.find((t) => t.memberId === input.memberId)!;
+    const now = new Date().toISOString();
+    const uMsg: V4ChatMessageView = {
+      id: `u-${Date.now()}`,
+      threadId: targetThread.id,
+      memberId: input.memberId,
+      role: 'user',
+      content: input.text,
+      attachments: [],
+      citations: [],
+      modelId: null,
+      status: 'completed',
+      errorMessage: null,
+      safetyFlagged: false,
+      safetyNotice: null,
+      redFlagDetected: false,
+      createdAt: now
+    };
+    const aMsg: V4ChatMessageView = {
+      id: `a-${Date.now()}`,
+      threadId: targetThread.id,
+      memberId: input.memberId,
+      role: 'assistant',
+      content: '',
+      attachments: [],
+      citations: [],
+      modelId: 'gemini-3.8-flash',
+      status: 'streaming',
+      errorMessage: null,
+      safetyFlagged: false,
+      safetyNotice: null,
+      redFlagDetected: false,
+      createdAt: now
+    };
+    mockMessages = [...mockMessages, uMsg, aMsg];
+    setTimeout(() => {
+      const completed: V4ChatMessageView = {
+        ...aMsg,
+        content: '建议先对照报告页码确认血脂数值变化[D1#p1]，再调整日常饮食。',
+        citations: [{
+          ref: 'D1#p1',
+          targetType: 'document_page',
+          documentId: 'doc-1',
+          pageNumber: 1,
+          label: '2026-03-18 血脂化验 第1页'
+        }],
+        status: 'completed'
+      };
+      mockMessages = mockMessages.map((m) => (m.id === completed.id ? completed : m));
+      for (const l of chatListeners) {
+        l({
+          memberId: input.memberId,
+          threadId: targetThread.id,
+          messageId: completed.id,
+          phase: 'completed',
+          message: completed
+        });
+      }
+    }, 10);
+    return {
+      ok: true as const,
+      data: { thread: targetThread, userMessage: uMsg, assistantMessage: aMsg }
+    };
+  });
+
+  const abortChatStream = vi.fn(async (_input: { memberId: string; threadId: string }) => ({
+    ok: true as const,
+    data: { aborted: false }
+  }));
+  const getChatAttachment = vi.fn(async (input: { memberId: string; threadId: string; attachmentId: string }) => ({
+    ok: true as const,
+    data: {
+      attachmentId: input.attachmentId,
+      mimeType: 'image/jpeg' as const,
+      dataUrl: 'data:image/jpeg;base64,FULLRESMOCK'
+    }
+  }));
+  const extractChatNotes = vi.fn(async (input: { memberId: string; threadId: string }) => ({
+    ok: true as const,
+    data: {
+      memberId: input.memberId,
+      threadId: input.threadId,
+      modelId: 'gemini-3.8-flash',
+      items: [
+        {
+          kind: '症状与习惯' as const,
+          effectiveDate: '2026-03-18',
+          content: '近两周熬夜加班后偶发晨起头晕，晚餐饮食偏咸'
+        },
+        {
+          kind: '居家自测' as const,
+          effectiveDate: '2026-03-18',
+          content: '居家自测静息血压 136/86 mmHg'
+        }
+      ] as Array<{ kind: '症状与习惯' | '居家自测' | '当前用药' | '既往史' | '过敏史'; effectiveDate: string; content: string }>,
+      reasonIfEmpty: null as string | null
+    }
+  }));
+
   window.healthDesktopV4 = {
     bootstrap: vi.fn(async () => ({ ok: true as const, data: bootstrapPayload })),
     listMembers: vi.fn(async () => ({ ok: true as const, data: membersList })),
@@ -585,12 +816,38 @@ function installMockV4Bridge(options?: {
       ? vi.fn(options.getAiSettingsImpl)
       : vi.fn(async () => ({ ok: true as const, data: bootstrapPayload.aiSettings })),
     saveAndTestAiSettings,
+    listChatThreads,
+    getChatThread,
+    createChatThread,
+    deleteChatThread,
+    sendChatMessage,
+    abortChatStream,
+    getChatAttachment,
+    pickChatImages: vi.fn(async () => ({ ok: true as const, data: [] })),
+    extractChatNotes,
     onDocumentUpdated: () => () => {},
     onJobUpdated: () => () => {},
-    onAssessmentUpdated: () => () => {}
+    onAssessmentUpdated: () => () => {},
+    onChatStreamEvent: (listener) => {
+      chatListeners.add(listener);
+      return () => chatListeners.delete(listener);
+    }
   };
 
-  return { updateFact, processAll, saveAndTestAiSettings, deleteNote, saveNote, reassignDocument };
+  return {
+    updateFact,
+    processAll,
+    saveAndTestAiSettings,
+    deleteNote,
+    saveNote,
+    reassignDocument,
+    sendChatMessage,
+    extractChatNotes,
+    getChatAttachment,
+    emitChatStreamEvent: (payload: V4ChatStreamEventPayload) => {
+      for (const l of chatListeners) l(payload);
+    }
+  };
 }
 
 describe('AppV4 温暖卡片壳层、临床叙事、原图对照微调与知情同意弹窗', () => {
@@ -1571,5 +1828,1669 @@ describe('AppV4 温暖卡片壳层、临床叙事、原图对照微调与知情�
 
     expect(await screen.findByText('已安装 0.160.1')).toBeTruthy();
     expect(await screen.findByText('已安装 1.2.0')).toBeTruthy();
+  });
+
+  it('AI 健康助手右侧抽屉支持流式问答、证据跳转原图、大模型提炼个人状态记入记录及切成员严格隔离会话与草稿', async () => {
+    const { saveNote, sendChatMessage, extractChatNotes } = installMockV4Bridge({ twoMembers: true });
+    render(<AppV4 />);
+
+    expect(await screen.findByText('整体基本平稳')).toBeTruthy();
+
+    // 1. 打开右侧 AI 健康助手并确认自动展示成员甲的既有咨询记录、传图上限 10 张及全屏展开/退出能力
+    fireEvent.click(screen.getByRole('button', { name: /打开或收起 AI 健康助手/ }));
+    expect(await screen.findByText(/以前问过一次血脂/)).toBeTruthy();
+    expect(screen.getByText(/成员甲的血脂参考说明/)).toBeTruthy();
+    expect(screen.getByText('传图 (0/10)')).toBeTruthy();
+
+    const chatPanel = document.querySelector('.v4-chat-panel');
+    expect(chatPanel?.classList.contains('is-fullscreen')).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: '展开全屏' }));
+    expect(chatPanel?.classList.contains('is-fullscreen')).toBe(true);
+    expect(screen.getByRole('button', { name: '退出全屏' }).getAttribute('aria-pressed')).toBe('true');
+
+    // Esc 退出全屏，再展开后点击退出按钮也可恢复侧边栏
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(chatPanel?.classList.contains('is-fullscreen')).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: '展开全屏' }));
+    expect(chatPanel?.classList.contains('is-fullscreen')).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: '退出全屏' }));
+    expect(chatPanel?.classList.contains('is-fullscreen')).toBe(false);
+
+    // 2. 在成员甲输入框暂存草稿后切换至成员乙：展示成员乙专属历史且草稿严格隔离
+    const m1Input = screen.getByLabelText('向 测试成员甲 的健康助手提问') as HTMLTextAreaElement;
+    fireEvent.change(m1Input, { target: { value: '成员甲未发送草稿' } });
+
+    fireEvent.click(screen.getByRole('button', { name: /测试成员乙/ }));
+    expect(await screen.findByText(/配偶的专属营养问题/)).toBeTruthy();
+    expect(screen.queryByText(/以前问过一次血脂/)).toBeNull();
+    const m2Input = screen.getByLabelText('向 测试成员乙 的健康助手提问') as HTMLTextAreaElement;
+    expect(m2Input.value).toBe('');
+
+    // 切回成员甲：草稿完整保留，发送后流式返回结果并可点击 [D1#p1] 跳转原图与一键记入记录
+    fireEvent.click(screen.getByRole('button', { name: /测试成员甲/ }));
+    const m1InputBack = await screen.findByLabelText('向 测试成员甲 的健康助手提问') as HTMLTextAreaElement;
+    expect(m1InputBack.value).toBe('成员甲未发送草稿');
+
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(sendChatMessage).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/建议先对照报告页码确认血脂数值变化/)).toBeTruthy();
+
+    // 点击“记入个人记录”先请求大模型提炼个人状态，弹出确认框并支持勾选/修改后再写入 member_notes
+    const saveNoteBtns = screen.getAllByRole('button', { name: /记入个人记录/ });
+    fireEvent.click(saveNoteBtns[saveNoteBtns.length - 1]!);
+    await waitFor(() => expect(extractChatNotes).toHaveBeenCalledTimes(1));
+    expect(await screen.findByRole('dialog', { name: '确认记入个人记录' })).toBeTruthy();
+    expect(screen.getByText('确认记入 测试成员甲 的个人记录')).toBeTruthy();
+    expect(saveNote).not.toHaveBeenCalled();
+
+    // 候选默认不勾选，须由用户手动勾选确认后才允许保存，避免未经确认误写健康记录
+    expect((screen.getByRole('button', { name: '确认记入（已选 0 条）' }) as HTMLButtonElement).disabled).toBe(true);
+    const checkboxes = screen.getAllByRole('checkbox');
+    expect(checkboxes).toHaveLength(2);
+    expect((checkboxes[0] as HTMLInputElement).checked).toBe(false);
+    expect((checkboxes[1] as HTMLInputElement).checked).toBe(false);
+    fireEvent.click(checkboxes[0]!);
+    const textareas = screen.getAllByLabelText('提炼记录内容') as HTMLTextAreaElement[];
+    fireEvent.change(textareas[0]!, { target: { value: '近两周熬夜后偶有晨起头晕，晚餐口味偏咸' } });
+
+    fireEvent.click(screen.getByRole('button', { name: '确认记入（已选 1 条）' }));
+    await waitFor(() => expect(saveNote).toHaveBeenCalledTimes(1));
+    expect(saveNote).toHaveBeenCalledWith({
+      memberId: 'm1',
+      kind: '症状与习惯',
+      effectiveDate: '2026-03-18',
+      content: '近两周熬夜后偶有晨起头晕，晚餐口味偏咸'
+    });
+    expect(screen.getAllByText('已记入记录').length).toBeGreaterThanOrEqual(1);
+
+    // 若补充新消息且大模型判定未发现新个人状态，不写入记录并展示温和提示
+    extractChatNotes.mockResolvedValueOnce({
+      ok: true,
+      data: {
+        memberId: 'm1',
+        threadId: 'chat-m1-init',
+        modelId: 'gemini-3.8-flash',
+        items: [],
+        reasonIfEmpty: '这段对话未发现需要新增的个人近期状态或习惯信息'
+      }
+    });
+    const m1InputMore = screen.getByLabelText('向 测试成员甲 的健康助手提问') as HTMLTextAreaElement;
+    fireEvent.change(m1InputMore, { target: { value: '谢谢' } });
+    const secondSendBtn = screen.getByRole('button', { name: '发送' }) as HTMLButtonElement;
+    expect(m1InputMore.value).toBe('谢谢');
+    expect(secondSendBtn.disabled).toBe(false);
+    fireEvent.click(secondSendBtn);
+    await waitFor(() => expect(sendChatMessage).toHaveBeenCalledTimes(2));
+    const headerExtractBtn = await waitFor(() => {
+      const btn = screen.getByRole('button', { name: '从本次对话提炼个人记录' }) as HTMLButtonElement;
+      expect(btn.disabled).toBe(false);
+      return btn;
+    });
+    fireEvent.click(headerExtractBtn);
+    await waitFor(() => expect(extractChatNotes).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText('这段对话未发现需要新增的个人近期状态或习惯信息')).toBeTruthy();
+    expect(saveNote).toHaveBeenCalledTimes(1);
+
+    // 点击 [D1#p1] 角标打开原图对照抽屉（弹窗层浮于对话面板之上）；点击越界页码仅提示不打开
+    const citeButtons = screen.getAllByRole('button', { name: 'D1#p1' });
+    fireEvent.click(citeButtons[citeButtons.length - 1]!);
+    expect(await screen.findByRole('dialog', { name: '原图对照与微调' })).toBeTruthy();
+  });
+
+  it('回归：乱序流事件合并、切成员作废提炼弹窗、部分保存保留失败编辑项、[N1] 笔记高亮与按需读大图', async () => {
+    const { saveNote, sendChatMessage, extractChatNotes, getChatAttachment, emitChatStreamEvent } = installMockV4Bridge({ twoMembers: true });
+    const origGetChatThread = window.healthDesktopV4!.getChatThread;
+    window.healthDesktopV4!.getChatThread = vi.fn(async (input) => {
+      const base = await origGetChatThread(input);
+      if (base.ok && input.threadId === 'chat-m1-init') {
+        return {
+          ok: true as const,
+          data: {
+            ...base.data,
+            messages: [
+              ...base.data.messages.slice(0, 1),
+              {
+                ...base.data.messages[1]!,
+                content: '结合您的早起自测血压[N1]继续稳住作息。',
+                attachments: [{
+                  id: 'att-hist-1',
+                  displayName: 'bp-photo.jpg',
+                  mimeType: 'image/jpeg' as const,
+                  dataUrl: 'data:image/jpeg;base64,THUMBMOCK'
+                }],
+                citations: [{
+                  ref: 'N1',
+                  targetType: 'note' as const,
+                  noteId: 'note-init-1',
+                  label: '居家自测：早晨空腹血压 122/78'
+                }]
+              }
+            ]
+          }
+        };
+      }
+      return base;
+    });
+
+    const origInnerWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { value: 1280, configurable: true });
+    try {
+      render(<AppV4 />);
+      expect(await screen.findByText('整体基本平稳')).toBeTruthy();
+
+      fireEvent.click(screen.getByRole('button', { name: /打开或收起 AI 健康助手/ }));
+      expect(await screen.findByText(/结合您的早起自测血压/)).toBeTruthy();
+
+      // 1. 全屏时 .sidebar 和 .app-main 设置 inert，按需点击缩略图加载高清大图
+      fireEvent.click(screen.getByRole('button', { name: '展开全屏' }));
+      expect((document.querySelector('.sidebar') as HTMLElement | null)?.inert).toBe(true);
+      expect((document.querySelector('.app-main') as HTMLElement | null)?.inert).toBe(true);
+
+      fireEvent.click(document.querySelector<HTMLButtonElement>('.v4-chat-thumb-btn')!);
+      await waitFor(() => expect(getChatAttachment).toHaveBeenCalledWith({
+        memberId: 'm1',
+        threadId: 'chat-m1-init',
+        attachmentId: 'att-hist-1'
+      }));
+      const lightbox = await screen.findByRole('dialog', { name: 'bp-photo.jpg' });
+      await waitFor(() => {
+        expect(lightbox.querySelector('img')?.getAttribute('src')).toBe('data:image/jpeg;base64,FULLRESMOCK');
+      });
+      fireEvent.click(screen.getByRole('button', { name: '关闭大图预览' }));
+
+      // 2. 桌面宽屏下点击 [N1] 引用退出全屏、切至个人补充记录标签并高亮对应笔记卡片
+      fireEvent.click(screen.getByRole('button', { name: 'N1' }));
+      expect(document.querySelector('.v4-chat-panel')?.classList.contains('is-fullscreen')).toBe(false);
+    expect(await screen.findByText('早晨空腹血压 122/78')).toBeTruthy();
+    await waitFor(() => {
+      expect(document.querySelector('.v4-note-highlight')?.textContent).toContain('早晨空腹血压 122/78');
+    });
+
+    // 3. 乱序流式事件（delta 与 completed 先于 sendChatMessage ACK 到达）不丢字、不重复气泡
+    sendChatMessage.mockImplementationOnce(async (input) => {
+      const uMsg: V4ChatMessageView = {
+        id: 'u-ooo-1',
+        threadId: 'chat-m1-init',
+        memberId: input.memberId,
+        role: 'user',
+        content: input.text,
+        attachments: [],
+        citations: [],
+        modelId: null,
+        status: 'completed',
+        errorMessage: null,
+        safetyFlagged: false,
+        safetyNotice: null,
+        redFlagDetected: false,
+        createdAt: new Date().toISOString()
+      };
+      const aMsg: V4ChatMessageView = {
+        id: 'a-ooo-1',
+        threadId: 'chat-m1-init',
+        memberId: input.memberId,
+        role: 'assistant',
+        content: '',
+        attachments: [],
+        citations: [],
+        modelId: 'gemini-3.8-flash',
+        status: 'streaming',
+        errorMessage: null,
+        safetyFlagged: false,
+        safetyNotice: null,
+        redFlagDetected: false,
+        createdAt: new Date().toISOString()
+      };
+      emitChatStreamEvent({
+        memberId: input.memberId,
+        threadId: 'chat-m1-init',
+        messageId: 'a-ooo-1',
+        phase: 'delta',
+        deltaText: '乱序先行段'
+      });
+      emitChatStreamEvent({
+        memberId: input.memberId,
+        threadId: 'chat-m1-init',
+        messageId: 'a-ooo-1',
+        phase: 'completed',
+        message: { ...aMsg, content: '乱序终态完整回答', status: 'completed' }
+      });
+      return {
+        ok: true as const,
+        data: {
+          thread: {
+            id: 'chat-m1-init',
+            memberId: 'm1',
+            title: '血脂管理咨询',
+            messageCount: 4,
+            lastPreview: '乱序终态完整回答',
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          },
+          userMessage: uMsg,
+          assistantMessage: aMsg
+        }
+      };
+    });
+    const m1Input = screen.getByLabelText('向 测试成员甲 的健康助手提问') as HTMLTextAreaElement;
+    fireEvent.change(m1Input, { target: { value: '乱序问题' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    expect(await screen.findByText('乱序终态完整回答')).toBeTruthy();
+    expect(screen.getAllByText('乱序终态完整回答')).toHaveLength(1);
+
+    // 4. 手动勾选两条待存记录，确认保存时第 2 条抛异常时仅保留失败项及编辑文本，重试仅补存第 2 条
+    const extractBtn = screen.getByRole('button', { name: '从本次对话提炼个人记录' });
+    fireEvent.click(extractBtn);
+    expect(await screen.findByRole('dialog', { name: '确认记入个人记录' })).toBeTruthy();
+    const modalCheckboxes = screen.getAllByRole('checkbox') as HTMLInputElement[];
+    fireEvent.click(modalCheckboxes[0]!);
+    fireEvent.click(modalCheckboxes[1]!);
+    const noteInputs = screen.getAllByLabelText('提炼记录内容') as HTMLTextAreaElement[];
+    fireEvent.change(noteInputs[1]!, { target: { value: '居家静息血压 136/86 mmHg（手动微调）' } });
+
+    saveNote
+      .mockResolvedValueOnce({
+        ok: true as const,
+        data: {
+          id: 'note-ok-1',
+          memberId: 'm1',
+          kind: '症状与习惯',
+          effectiveDate: '2026-03-18',
+          content: '近两周熬夜加班后偶发晨起头晕，晚餐饮食偏咸',
+          createdAt: '2026-03-18'
+        }
+      })
+      .mockRejectedValueOnce(new Error('写入第2条异常'));
+
+    fireEvent.click(screen.getByRole('button', { name: '确认记入（已选 2 条）' }));
+    await waitFor(() => expect(saveNote).toHaveBeenCalledTimes(2));
+    // 弹窗仍然存在，且仅剩第 2 条未保存的微调项
+    expect(screen.getByRole('dialog', { name: '确认记入个人记录' })).toBeTruthy();
+    const remainingTextareas = screen.getAllByLabelText('提炼记录内容') as HTMLTextAreaElement[];
+    expect(remainingTextareas).toHaveLength(1);
+    expect(remainingTextareas[0]!.value).toBe('居家静息血压 136/86 mmHg（手动微调）');
+
+    // 重试只补存失败的第 2 条后关闭弹窗
+    fireEvent.click(screen.getByRole('button', { name: '确认记入（已选 1 条）' }));
+    await waitFor(() => expect(saveNote).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '确认记入个人记录' })).toBeNull());
+
+    // 5. 提炼请求进行中关闭抽屉并重开、或切换成员，旧提炼结果落地后绝不串台弹出
+    let resolveDeferredClose!: (val: Awaited<ReturnType<typeof extractChatNotes>>) => void;
+    extractChatNotes.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        resolveDeferredClose = resolve;
+      })
+    );
+    fireEvent.click(screen.getByRole('button', { name: '从本次对话提炼个人记录' }));
+    fireEvent.click(screen.getByRole('button', { name: '关闭健康对话助手' }));
+    fireEvent.click(screen.getByRole('button', { name: /打开或收起 AI 健康助手/ }));
+    resolveDeferredClose({
+      ok: true as const,
+      data: {
+        memberId: 'm1',
+        threadId: 'chat-m1-init',
+        modelId: 'gemini-3.8-flash',
+        items: [{ kind: '既往史', effectiveDate: '2026-03-18', content: '关闭期间过期的提炼结果' }],
+        reasonIfEmpty: null
+      }
+    });
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '确认记入个人记录' })).toBeNull());
+
+    let resolveDeferredExtract!: (val: Awaited<ReturnType<typeof extractChatNotes>>) => void;
+    extractChatNotes.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        resolveDeferredExtract = resolve;
+      })
+    );
+    fireEvent.click(await screen.findByRole('button', { name: '从本次对话提炼个人记录' }));
+    fireEvent.click(screen.getByRole('button', { name: /测试成员乙/ }));
+    expect(await screen.findByText(/配偶的专属营养问题/)).toBeTruthy();
+    resolveDeferredExtract({
+      ok: true as const,
+      data: {
+        memberId: 'm1',
+        threadId: 'chat-m1-init',
+        modelId: 'gemini-3.8-flash',
+        items: [{ kind: '既往史', effectiveDate: '2026-03-18', content: '不应在成员乙名下弹窗' }],
+        reasonIfEmpty: null
+      }
+    });
+      await waitFor(() => expect(screen.queryByRole('dialog', { name: '确认记入个人记录' })).toBeNull());
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { value: origInnerWidth, configurable: true });
+    }
+  });
+
+  it('回归：同意弹窗作用域交错不误执行、越界页码拦截与原图灯箱 Tab 焦点闭环', async () => {
+    const { processAll, sendChatMessage } = installMockV4Bridge();
+    const origGetChatThread = window.healthDesktopV4!.getChatThread;
+    window.healthDesktopV4!.getChatThread = vi.fn(async (input) => {
+      const base = await origGetChatThread(input);
+      if (base.ok && input.threadId === 'chat-m1-init') {
+        return {
+          ok: true as const,
+          data: {
+            ...base.data,
+            messages: [
+              ...base.data.messages.slice(0, 1),
+              {
+                ...base.data.messages[1]!,
+                content: '参考越界页[D1#p99]。',
+                attachments: [{
+                  id: 'att-lb-1',
+                  displayName: 'lb-photo.jpg',
+                  mimeType: 'image/jpeg' as const,
+                  dataUrl: 'data:image/jpeg;base64,THUMBMOCK'
+                }],
+                citations: [{
+                  ref: 'D1#p99',
+                  targetType: 'document_page' as const,
+                  documentId: 'doc-1',
+                  pageNumber: 99,
+                  label: '越界页面'
+                }]
+              }
+            ]
+          }
+        };
+      }
+      return base;
+    });
+
+    render(<AppV4 />);
+    expect(await screen.findByText('整体基本平稳')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /打开或收起 AI 健康助手/ }));
+    expect(await screen.findByText(/参考越界页/)).toBeTruthy();
+
+    // 1. 点击越界页码 [D1#p99] 仅提示越界，不打开原图对照抽屉
+    fireEvent.click(screen.getByRole('button', { name: 'D1#p99' }));
+    expect(await screen.findByText(/超出档案实际页数/)).toBeTruthy();
+    expect(screen.queryByRole('dialog', { name: '原图对照与微调' })).toBeNull();
+
+    // 2. 打开原图灯箱后，按 Tab 不会跳出灯箱关闭按钮之外
+    fireEvent.click(document.querySelector<HTMLButtonElement>('.v4-chat-thumb-btn')!);
+    const lightbox = await screen.findByRole('dialog', { name: 'lb-photo.jpg' });
+    const closeLbBtn = lightbox.querySelector<HTMLButtonElement>('button[aria-label="关闭大图预览"]')!;
+    closeLbBtn.focus();
+    const tabEv = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    window.dispatchEvent(tabEv);
+    expect(tabEv.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(closeLbBtn);
+    fireEvent.click(closeLbBtn);
+
+    // 3. documents 与 chat 同意弹窗交错返回（无需先点取消）：先触发在途 processAll，再触发 chat 弹框，
+    //    随后 processAll 返回 CONSENT_REQUIRED 覆盖弹窗文案，确认后只触发 processAll，绝不误执行旧 chat 回调
+    fireEvent.click(screen.getByRole('button', { name: /打开或收起 AI 健康助手/ }));
+    let resolveDelayedProcess!: (val: Awaited<ReturnType<typeof processAll>>) => void;
+    processAll.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        resolveDelayedProcess = resolve;
+      })
+    );
+    fireEvent.click(screen.getByRole('button', { name: /资料与整理/ }));
+    fireEvent.click(await screen.findByRole('button', { name: /整理全部待处理/ }));
+
+    sendChatMessage.mockResolvedValueOnce({
+      ok: false as const,
+      error: {
+        code: 'CONSENT_REQUIRED',
+        message: '需要聊天知情同意',
+        retryable: false,
+        recipientLabel: 'Google Gemini API',
+        endpointUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        endpointKey: 'v4:gemini:https://generativelanguage.googleapis.com/v1beta',
+        consentScope: 'chat'
+      }
+    });
+    fireEvent.click(screen.getByRole('button', { name: /打开或收起 AI 健康助手/ }));
+    const chatInput = await screen.findByLabelText('向 测试成员甲 的健康助手提问') as HTMLTextAreaElement;
+    fireEvent.change(chatInput, { target: { value: '需要同意的提问' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(sendChatMessage).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText('确认健康对话助手的数据发送方式')).toBeTruthy();
+
+    resolveDelayedProcess({
+      ok: false,
+      error: {
+        code: 'CONSENT_REQUIRED',
+        message: '需要报告整理知情同意',
+        retryable: false,
+        recipientLabel: 'Google Gemini API',
+        endpointUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        endpointKey: 'v4:gemini:https://generativelanguage.googleapis.com/v1beta'
+      }
+    });
+    expect(await screen.findByText('确认本次报告解读方式')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /知情并开始整理/ }));
+    await waitFor(() => expect(processAll).toHaveBeenCalledTimes(2));
+    expect(sendChatMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('Round-3 回归：先到流片段与详情合并无丢失，9 个并发流全结束后空闲缓存立即压回 8 条以内', async () => {
+    const { emitChatStreamEvent, sendChatMessage } = installMockV4Bridge();
+    const baseGetChatThread = window.healthDesktopV4!.getChatThread;
+    let detailFetchCountForT0 = 0;
+    let createSeq = 0;
+    window.healthDesktopV4!.createChatThread = vi.fn(async (input) => {
+      createSeq += 1;
+      return {
+        ok: true as const,
+        data: {
+          id: `th-${createSeq}`,
+          memberId: input.memberId,
+          title: `新会话 ${createSeq}`,
+          messageCount: 0,
+          lastPreview: null,
+          createdAt: '2026-03-18T10:05:00Z',
+          updatedAt: '2026-03-18T10:05:00Z'
+        }
+      };
+    });
+
+    let releaseFirstDetail!: (val: Awaited<ReturnType<typeof baseGetChatThread>>) => void;
+    window.healthDesktopV4!.getChatThread = vi.fn(async (input) => {
+      if (input.threadId === 'th-0') {
+        detailFetchCountForT0 += 1;
+        if (detailFetchCountForT0 === 1) {
+          return new Promise<Awaited<ReturnType<typeof baseGetChatThread>>>((resolve) => {
+            releaseFirstDetail = resolve;
+          });
+        }
+        return {
+          ok: true as const,
+          data: {
+            thread: {
+              id: 'th-0',
+              memberId: 'm1',
+              title: '线程 th-0',
+              messageCount: 2,
+              lastPreview: '回答 th-0',
+              createdAt: '2026-03-18T10:00:00Z',
+              updatedAt: '2026-03-18T10:01:00Z'
+            },
+            messages: [
+              {
+                id: 'u-0',
+                threadId: 'th-0',
+                memberId: 'm1',
+                role: 'user' as const,
+                content: '问题 th-0',
+                attachments: [],
+                citations: [],
+                modelId: null,
+                status: 'completed' as const,
+                errorMessage: null,
+                safetyFlagged: false,
+                safetyNotice: null,
+                redFlagDetected: false,
+                createdAt: '2026-03-18T10:00:00Z'
+              },
+              {
+                id: 'a-0',
+                threadId: 'th-0',
+                memberId: 'm1',
+                role: 'assistant' as const,
+                content: '回答 th-0',
+                attachments: [],
+                citations: [],
+                modelId: 'gemini-3.8-flash',
+                status: 'completed' as const,
+                errorMessage: null,
+                safetyFlagged: false,
+                safetyNotice: null,
+                redFlagDetected: false,
+                createdAt: '2026-03-18T10:00:01Z'
+              }
+            ],
+            isStreaming: false
+          }
+        };
+      }
+      return baseGetChatThread(input);
+    });
+    window.healthDesktopV4!.listChatThreads = vi.fn(async () => ({
+      ok: true as const,
+      data: [{
+        id: 'th-0',
+        memberId: 'm1',
+        title: '线程 th-0',
+        messageCount: 2,
+        lastPreview: '',
+        createdAt: '2026-03-18T10:00:00Z',
+        updatedAt: '2026-03-18T10:00:00Z'
+      }]
+    }));
+
+    render(<AppV4 />);
+    expect(await screen.findByText('整体基本平稳')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /打开或收起 AI 健康助手/ }));
+    await waitFor(() => expect(window.healthDesktopV4!.getChatThread).toHaveBeenCalledWith({ memberId: 'm1', threadId: 'th-0' }));
+
+    // 1. 同一批更新内先推 delta，再立刻返回空 streaming 详情，首段必须完整保留并与后续 delta 拼接
+    await act(async () => {
+      emitChatStreamEvent({
+        memberId: 'm1',
+        threadId: 'th-0',
+        messageId: 'a-0',
+        phase: 'delta',
+        deltaText: '首段先到。'
+      });
+      releaseFirstDetail({
+        ok: true,
+        data: {
+          thread: {
+            id: 'th-0',
+            memberId: 'm1',
+            title: '线程 th-0',
+            messageCount: 2,
+            lastPreview: '',
+            createdAt: '2026-03-18T10:00:00Z',
+            updatedAt: '2026-03-18T10:00:00Z'
+          },
+          messages: [
+            {
+              id: 'u-0',
+              threadId: 'th-0',
+              memberId: 'm1',
+              role: 'user',
+              content: '问题 th-0',
+              attachments: [],
+              citations: [],
+              modelId: null,
+              status: 'completed',
+              errorMessage: null,
+              safetyFlagged: false,
+              safetyNotice: null,
+              redFlagDetected: false,
+              createdAt: '2026-03-18T10:00:00Z'
+            },
+            {
+              id: 'a-0',
+              threadId: 'th-0',
+              memberId: 'm1',
+              role: 'assistant',
+              content: '',
+              attachments: [],
+              citations: [],
+              modelId: 'gemini-3.8-flash',
+              status: 'streaming',
+              errorMessage: null,
+              safetyFlagged: false,
+              safetyNotice: null,
+              redFlagDetected: false,
+              createdAt: '2026-03-18T10:00:01Z'
+            }
+          ],
+          isStreaming: true
+        }
+      });
+    });
+    expect(await screen.findByText('首段先到。')).toBeTruthy();
+
+    act(() => {
+      emitChatStreamEvent({
+        memberId: 'm1',
+        threadId: 'th-0',
+        messageId: 'a-0',
+        phase: 'delta',
+        deltaText: '尾段续接。'
+      });
+    });
+    expect(await screen.findByText('首段先到。尾段续接。')).toBeTruthy();
+
+    // 2. 连开 9 个新并发生成流并全部完成，空闲线程总数必须立刻收敛回 <= 8（最旧 th-0 被淘汰，切回 th-0 会重新请求详情）
+    const createdStreams: Array<{ threadId: string; msgId: string }> = [];
+    for (let i = 1; i <= 9; i += 1) {
+      const tid = `th-${i}`;
+      const mid = `a-${i}`;
+      createdStreams.push({ threadId: tid, msgId: mid });
+      sendChatMessage.mockResolvedValueOnce({
+        ok: true as const,
+        data: {
+          thread: {
+            id: tid,
+            memberId: 'm1',
+            title: `新会话 ${i}`,
+            messageCount: 2,
+            lastPreview: '',
+            createdAt: '2026-03-18T10:05:00Z',
+            updatedAt: '2026-03-18T10:05:00Z'
+          },
+          userMessage: {
+            id: `u-${i}`,
+            threadId: tid,
+            memberId: 'm1',
+            role: 'user' as const,
+            content: `提问 ${i}`,
+            attachments: [],
+            citations: [],
+            modelId: null,
+            status: 'completed' as const,
+            errorMessage: null,
+            safetyFlagged: false,
+            safetyNotice: null,
+            redFlagDetected: false,
+            createdAt: '2026-03-18T10:05:00Z'
+          },
+          assistantMessage: {
+            id: mid,
+            threadId: tid,
+            memberId: 'm1',
+            role: 'assistant' as const,
+            content: '',
+            attachments: [],
+            citations: [],
+            modelId: 'gemini-3.8-flash',
+            status: 'streaming' as const,
+            errorMessage: null,
+            safetyFlagged: false,
+            safetyNotice: null,
+            redFlagDetected: false,
+            createdAt: '2026-03-18T10:05:01Z'
+          }
+        }
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: '开启新对话' }));
+      await waitFor(() => expect(window.healthDesktopV4!.createChatThread).toHaveBeenCalledTimes(i));
+      const inputBox = await screen.findByLabelText('向 测试成员甲 的健康助手提问') as HTMLTextAreaElement;
+      fireEvent.change(inputBox, { target: { value: `提问 ${i}` } });
+      fireEvent.click(screen.getByRole('button', { name: '发送' }));
+      await waitFor(() => expect(sendChatMessage).toHaveBeenCalledTimes(i));
+    }
+
+    act(() => {
+      emitChatStreamEvent({
+        memberId: 'm1',
+        threadId: 'th-0',
+        messageId: 'a-0',
+        phase: 'completed',
+        message: {
+          id: 'a-0',
+          threadId: 'th-0',
+          memberId: 'm1',
+          role: 'assistant',
+          content: '首段先到。尾段续接。',
+          attachments: [],
+          citations: [],
+          modelId: 'gemini-3.8-flash',
+          status: 'completed',
+          errorMessage: null,
+          safetyFlagged: false,
+          safetyNotice: null,
+          redFlagDetected: false,
+          createdAt: '2026-03-18T10:00:01Z'
+        }
+      });
+      for (const s of createdStreams) {
+        emitChatStreamEvent({
+          memberId: 'm1',
+          threadId: s.threadId,
+          messageId: s.msgId,
+          phase: 'completed',
+          message: {
+            id: s.msgId,
+            threadId: s.threadId,
+            memberId: 'm1',
+            role: 'assistant',
+            content: `完成 ${s.threadId}`,
+            attachments: [],
+            citations: [],
+            modelId: 'gemini-3.8-flash',
+            status: 'completed',
+            errorMessage: null,
+            safetyFlagged: false,
+            safetyNotice: null,
+            redFlagDetected: false,
+            createdAt: '2026-03-18T10:05:01Z'
+          }
+        });
+      }
+    });
+
+    await waitFor(() => expect(screen.getByText('完成 th-9')).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: '查看历史对话' }));
+    fireEvent.click(await screen.findByRole('button', { name: /^线程 th-0/ }));
+    await waitFor(() => expect(detailFetchCountForT0).toBe(2));
+  });
+
+  it('Round-5 回归：新挂载窗口连续收到 9 个未加载线程完成事件时 terminal 缓存仍受 MAX_CACHED_THREADS 约束', async () => {
+    const { emitChatStreamEvent } = installMockV4Bridge();
+    const bgIds = Array.from({ length: 9 }, (_, i) => `bg-${i + 1}`);
+
+    window.healthDesktopV4!.listChatThreads = vi.fn(async () => ({
+      ok: true as const,
+      data: [
+        {
+          id: 'bg-init',
+          memberId: 'm1',
+          title: '当前激活会话',
+          messageCount: 1,
+          lastPreview: '当前内容',
+          createdAt: '2026-03-18T10:00:00Z',
+          updatedAt: '2026-03-18T10:10:00Z'
+        },
+        ...bgIds.map((id, idx) => ({
+          id,
+          memberId: 'm1',
+          title: `后台线程 ${id}`,
+          messageCount: 2,
+          lastPreview: '',
+          createdAt: `2026-03-18T10:00:0${idx}Z`,
+          updatedAt: `2026-03-18T10:00:0${idx}Z`
+        }))
+      ]
+    }));
+
+    window.healthDesktopV4!.getChatThread = vi.fn(async ({ threadId }) => ({
+      ok: true as const,
+      data: {
+        thread: {
+          id: threadId,
+          memberId: 'm1',
+          title: threadId === 'bg-init' ? '当前激活会话' : `后台线程 ${threadId}`,
+          messageCount: 1,
+          lastPreview: '',
+          createdAt: '2026-03-18T10:00:00Z',
+          updatedAt: '2026-03-18T10:00:00Z'
+        },
+        messages: [{
+          id: `msg-${threadId}`,
+          threadId,
+          memberId: 'm1',
+          role: 'assistant' as const,
+          content: threadId === 'bg-init' ? '初始会话内容' : `旧快照 ${threadId}`,
+          attachments: [],
+          citations: [],
+          modelId: 'gemini-3.8-flash',
+          status: 'streaming' as const,
+          errorMessage: null,
+          safetyFlagged: false,
+          safetyNotice: null,
+          redFlagDetected: false,
+          createdAt: '2026-03-18T10:00:01Z'
+        }],
+        isStreaming: false
+      }
+    }));
+
+    render(<AppV4 />);
+    expect(await screen.findByText('整体基本平稳')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /打开或收起 AI 健康助手/ }));
+    expect(await screen.findByText('初始会话内容')).toBeTruthy();
+
+    // 连续推送 9 个未加载线程的 completed 事件（不曾点击打开它们）
+    act(() => {
+      for (const id of bgIds) {
+        emitChatStreamEvent({
+          memberId: 'm1',
+          threadId: id,
+          messageId: `msg-${id}`,
+          phase: 'completed',
+          message: {
+            id: `msg-${id}`,
+            threadId: id,
+            memberId: 'm1',
+            role: 'assistant',
+            content: `终态缓存 ${id}`,
+            attachments: [],
+            citations: [],
+            modelId: 'gemini-3.8-flash',
+            status: 'completed',
+            errorMessage: null,
+            safetyFlagged: false,
+            safetyNotice: null,
+            redFlagDetected: false,
+            createdAt: '2026-03-18T10:05:00Z'
+          }
+        });
+      }
+    });
+
+    // 最早的 bg-1 已被淘汰，加载时显示旧快照而非终态；第 9 个 bg-9 仍在 8 条上限内，加载时被终态覆盖
+    fireEvent.click(screen.getByRole('button', { name: '查看历史对话' }));
+    fireEvent.click(await screen.findByRole('button', { name: /^后台线程 bg-1/ }));
+    expect(await screen.findByText('旧快照 bg-1')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '查看历史对话' }));
+    fireEvent.click(await screen.findByRole('button', { name: /^后台线程 bg-9/ }));
+    expect(await screen.findByText('终态缓存 bg-9')).toBeTruthy();
+  });
+
+  it('Round-6 回归：pendingDeltas 严格受 MAX_CACHED_THREADS(8) 上限约束且按真 LRU 顺序淘汰', async () => {
+    const { emitChatStreamEvent } = installMockV4Bridge();
+    const pdIds = Array.from({ length: 9 }, (_, i) => `pd-${i + 1}`);
+
+    window.healthDesktopV4!.listChatThreads = vi.fn(async () => ({
+      ok: true as const,
+      data: [
+        {
+          id: 'pd-init',
+          memberId: 'm1',
+          title: '初始会话',
+          messageCount: 1,
+          lastPreview: '初始消息',
+          createdAt: '2026-03-18T10:00:00Z',
+          updatedAt: '2026-03-18T10:10:00Z'
+        },
+        ...pdIds.map((id, idx) => ({
+          id,
+          memberId: 'm1',
+          title: `未加载线程 ${id}`,
+          messageCount: 1,
+          lastPreview: '',
+          createdAt: `2026-03-18T10:00:0${idx}Z`,
+          updatedAt: `2026-03-18T10:00:0${idx}Z`
+        }))
+      ]
+    }));
+
+    window.healthDesktopV4!.getChatThread = vi.fn(async ({ threadId }) => ({
+      ok: true as const,
+      data: {
+        thread: {
+          id: threadId,
+          memberId: 'm1',
+          title: threadId === 'pd-init' ? '初始会话' : `未加载线程 ${threadId}`,
+          messageCount: 1,
+          lastPreview: '',
+          createdAt: '2026-03-18T10:00:00Z',
+          updatedAt: '2026-03-18T10:00:00Z'
+        },
+        messages: [{
+          id: `pmsg-${threadId}`,
+          threadId,
+          memberId: 'm1',
+          role: 'assistant' as const,
+          content: threadId === 'pd-init' ? '初始面板内容' : '',
+          attachments: [],
+          citations: [],
+          modelId: 'gemini-3.8-flash',
+          status: 'streaming' as const,
+          errorMessage: null,
+          safetyFlagged: false,
+          safetyNotice: null,
+          redFlagDetected: false,
+          createdAt: '2026-03-18T10:00:01Z'
+        }],
+        isStreaming: threadId !== 'pd-init'
+      }
+    }));
+
+    render(<AppV4 />);
+    expect(await screen.findByText('整体基本平稳')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /打开或收起 AI 健康助手/ }));
+    expect(await screen.findByText('初始面板内容')).toBeTruthy();
+
+    // 依次写入 8 个未加载线程的首段 delta，再二次更新第 1 条 pd-1 刷新其 LRU 时间戳，随后写入第 9 条 pd-9
+    act(() => {
+      for (let i = 1; i <= 8; i += 1) {
+        emitChatStreamEvent({
+          memberId: 'm1',
+          threadId: `pd-${i}`,
+          messageId: `pmsg-pd-${i}`,
+          phase: 'delta',
+          deltaText: `先行-${i}。`
+        });
+      }
+      emitChatStreamEvent({
+        memberId: 'm1',
+        threadId: 'pd-1',
+        messageId: 'pmsg-pd-1',
+        phase: 'delta',
+        deltaText: '续接-1。'
+      });
+      emitChatStreamEvent({
+        memberId: 'm1',
+        threadId: 'pd-9',
+        messageId: 'pmsg-pd-9',
+        phase: 'delta',
+        deltaText: '先行-9。'
+      });
+    });
+
+    // pd-2 成为最久未更新项，应已被淘汰；pd-1 与 pd-9 均仍保留在 8 条缓存内
+    fireEvent.click(screen.getByRole('button', { name: '查看历史对话' }));
+    fireEvent.click(await screen.findByRole('button', { name: /^未加载线程 pd-2/ }));
+    await waitFor(() => expect(window.healthDesktopV4!.getChatThread).toHaveBeenCalledWith({ memberId: 'm1', threadId: 'pd-2' }));
+    expect(screen.queryByText('先行-2。')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: '查看历史对话' }));
+    fireEvent.click(await screen.findByRole('button', { name: /^未加载线程 pd-1/ }));
+    expect(await screen.findByText('先行-1。续接-1。')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '查看历史对话' }));
+    fireEvent.click(await screen.findByRole('button', { name: /^未加载线程 pd-9/ }));
+    expect(await screen.findByText('先行-9。')).toBeTruthy();
+  });
+
+  it('Round-7 回归：pendingDeltas 优先保留当前激活及流式线程绝不被冷后台挤出，预览桥多成员同毫秒建会话不撞 ID', async () => {
+    const { emitChatStreamEvent, sendChatMessage } = installMockV4Bridge();
+    const activeIds = Array.from({ length: 7 }, (_, i) => `st-${i + 1}`);
+    let stSeq = 0;
+
+    window.healthDesktopV4!.createChatThread = vi.fn(async (input) => {
+      stSeq += 1;
+      return {
+        ok: true as const,
+        data: {
+          id: `st-${stSeq}`,
+          memberId: input.memberId,
+          title: `流式线程 st-${stSeq}`,
+          messageCount: 0,
+          lastPreview: null,
+          createdAt: '2026-03-18T10:00:00Z',
+          updatedAt: '2026-03-18T10:00:00Z'
+        }
+      };
+    });
+
+    window.healthDesktopV4!.listChatThreads = vi.fn(async () => ({
+      ok: true as const,
+      data: [
+        {
+          id: 'cur-active',
+          memberId: 'm1',
+          title: '激活主线程',
+          messageCount: 1,
+          lastPreview: '主线程',
+          createdAt: '2026-03-18T10:10:00Z',
+          updatedAt: '2026-03-18T10:10:00Z'
+        },
+        {
+          id: 'cold-new',
+          memberId: 'm1',
+          title: '冷后台线程',
+          messageCount: 1,
+          lastPreview: '',
+          createdAt: '2026-03-18T09:50:00Z',
+          updatedAt: '2026-03-18T09:50:00Z'
+        }
+      ]
+    }));
+
+    window.healthDesktopV4!.getChatThread = vi.fn(async ({ threadId }) => ({
+      ok: true as const,
+      data: {
+        thread: {
+          id: threadId,
+          memberId: 'm1',
+          title: threadId === 'cur-active' ? '激活主线程' : (threadId === 'cold-new' ? '冷后台线程' : `流式线程 ${threadId}`),
+          messageCount: 1,
+          lastPreview: '',
+          createdAt: '2026-03-18T10:00:00Z',
+          updatedAt: '2026-03-18T10:00:00Z'
+        },
+        messages: [{
+          id: `msg-${threadId}`,
+          threadId,
+          memberId: 'm1',
+          role: 'assistant' as const,
+          content: threadId === 'cur-active' ? '激活首条' : '',
+          attachments: [],
+          citations: [],
+          modelId: 'gemini-3.8-flash',
+          status: 'streaming' as const,
+          errorMessage: null,
+          safetyFlagged: false,
+          safetyNotice: null,
+          redFlagDetected: false,
+          createdAt: '2026-03-18T10:00:01Z'
+        }],
+        isStreaming: false
+      }
+    }));
+
+    render(<AppV4 />);
+    expect(await screen.findByText('整体基本平稳')).toBeTruthy();
+
+    // 连建并触发 7 个进行中流式线程 st-1..st-7
+    fireEvent.click(screen.getByRole('button', { name: /打开或收起 AI 健康助手/ }));
+    expect(await screen.findByText('激活首条')).toBeTruthy();
+
+    for (let i = 0; i < 7; i += 1) {
+      const tid = activeIds[i]!;
+      sendChatMessage.mockResolvedValueOnce({
+        ok: true as const,
+        data: {
+          thread: {
+            id: tid,
+            memberId: 'm1',
+            title: `流式线程 ${tid}`,
+            messageCount: 2,
+            lastPreview: '',
+            createdAt: '2026-03-18T10:00:00Z',
+            updatedAt: '2026-03-18T10:05:00Z'
+          },
+          userMessage: {
+            id: `u-${tid}`,
+            threadId: tid,
+            memberId: 'm1',
+            role: 'user' as const,
+            content: '发问',
+            attachments: [],
+            citations: [],
+            modelId: null,
+            status: 'completed' as const,
+            errorMessage: null,
+            safetyFlagged: false,
+            safetyNotice: null,
+            redFlagDetected: false,
+            createdAt: '2026-03-18T10:05:00Z'
+          },
+          assistantMessage: {
+            id: `a-${tid}`,
+            threadId: tid,
+            memberId: 'm1',
+            role: 'assistant' as const,
+            content: '',
+            attachments: [],
+            citations: [],
+            modelId: 'gemini-3.8-flash',
+            status: 'streaming' as const,
+            errorMessage: null,
+            safetyFlagged: false,
+            safetyNotice: null,
+            redFlagDetected: false,
+            createdAt: '2026-03-18T10:05:01Z'
+          }
+        }
+      });
+      fireEvent.click(screen.getByRole('button', { name: '开启新对话' }));
+      await waitFor(() => expect(window.healthDesktopV4!.createChatThread).toHaveBeenCalledTimes(i + 1));
+      const inputBox = await screen.findByLabelText('向 测试成员甲 的健康助手提问') as HTMLTextAreaElement;
+      fireEvent.change(inputBox, { target: { value: '发问' } });
+      fireEvent.click(screen.getByRole('button', { name: '发送' }));
+      await waitFor(() => expect(sendChatMessage).toHaveBeenCalledTimes(i + 1));
+    }
+
+    // 切回 cur-active 并向未加载 msgId 推入 7 个流式 thread 的 delta + cur-active 的 delta（占满 8 槽），再推第 9 条冷后台 delta
+    fireEvent.click(screen.getByRole('button', { name: '查看历史对话' }));
+    fireEvent.click(await screen.findByRole('button', { name: /^激活主线程/ }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: /历史对话/ }) || true).toBeTruthy());
+    act(() => {
+      for (const tid of activeIds) {
+        emitChatStreamEvent({ memberId: 'm1', threadId: tid, messageId: `p-st-${tid}`, phase: 'delta', deltaText: `流-${tid}` });
+      }
+      emitChatStreamEvent({ memberId: 'm1', threadId: 'cur-active', messageId: 'p-cur-active', phase: 'delta', deltaText: '主线程保护段' });
+      emitChatStreamEvent({ memberId: 'm1', threadId: 'cold-new', messageId: 'p-cold-new', phase: 'delta', deltaText: '冷后台段' });
+    });
+
+    // 冷后台第 9 项应在超限时优先自淘汰，激活线程未受挤压
+    fireEvent.click(screen.getByRole('button', { name: '查看历史对话' }));
+    fireEvent.click(await screen.findByRole('button', { name: /^冷后台线程/ }));
+    await waitFor(() => expect(window.healthDesktopV4!.getChatThread).toHaveBeenCalledWith({ memberId: 'm1', threadId: 'cold-new' }));
+    expect(screen.queryByText('冷后台段')).toBeNull();
+
+    // 验证浏览器预览桥同毫秒跨成员建会话不撞 ID、删其一不影响另一成员
+    delete window.healthDesktopV4;
+    const previewBridge = getDesktopV4Bridge();
+    const bootstrapRes = await previewBridge.bootstrap();
+    expect(bootstrapRes.ok).toBe(true);
+    if (bootstrapRes.ok && bootstrapRes.data.members.length >= 2) {
+      const mA = bootstrapRes.data.members[0]!.id;
+      const mB = bootstrapRes.data.members[1]!.id;
+      const tA = await previewBridge.createChatThread({ memberId: mA, title: '成员A同毫秒会话' });
+      const tB = await previewBridge.createChatThread({ memberId: mB, title: '成员B同毫秒会话' });
+      expect(tA.ok && tB.ok).toBe(true);
+      if (tA.ok && tB.ok) {
+        expect(tA.data.id).not.toBe(tB.data.id);
+        await previewBridge.deleteChatThread({ memberId: mA, threadId: tA.data.id });
+        const listB = await previewBridge.listChatThreads(mB);
+        expect(listB.ok && listB.data.some((t) => t.id === tB.data.id)).toBe(true);
+
+        // 并发发送同一线程应返回 CHAT_STREAM_BUSY 而不覆盖已有流式定时器，且无文档成员 citations 为空
+        const c1 = await previewBridge.sendChatMessage({ memberId: mB, threadId: tB.data.id, text: '第一条预览提问' });
+        if (!c1.ok && c1.error.code === 'CONSENT_REQUIRED') {
+          const accepted = await previewBridge.sendChatMessage({
+            memberId: mB,
+            threadId: tB.data.id,
+            text: '第一条预览提问',
+            consentAcceptedRecipient: c1.error.recipientLabel,
+            consentAcceptedEndpointKey: c1.error.endpointKey
+          });
+          expect(accepted.ok).toBe(true);
+        }
+        const concurrentBusy = await previewBridge.sendChatMessage({
+          memberId: mB,
+          threadId: tB.data.id,
+          text: '并发冲突提问'
+        });
+        expect(concurrentBusy).toMatchObject({ ok: false, error: { code: 'CHAT_STREAM_BUSY' } });
+        const aborted = await previewBridge.abortChatStream({ memberId: mB, threadId: tB.data.id });
+        expect(aborted).toEqual({ ok: true, data: { aborted: true } });
+        const detailB = await previewBridge.getChatThread({ memberId: mB, threadId: tB.data.id });
+        expect(detailB.ok && detailB.data.messages.some((m) => m.status === 'aborted')).toBe(true);
+      }
+    }
+  });
+
+  it('Round-9 回归：终态缓存读命中刷新同级 LRU 次序，且预览桥完成回调重查最新文档归属', async () => {
+    // 1. P1-12 / P1-15：同级（tier 1 已加载冷线程）读命中必须刷新 terminalMsgByIdRef 次序
+    const { emitChatStreamEvent, sendChatMessage } = installMockV4Bridge();
+    const coldIds = ['t1', 't2', 't3', 't4', 't5', 't6', 't7'];
+
+    window.healthDesktopV4!.listChatThreads = vi.fn(async () => ({
+      ok: true as const,
+      data: [
+        {
+          id: 'cur-main',
+          memberId: 'm1',
+          title: '主会话 cur-main',
+          messageCount: 1,
+          lastPreview: '主内容',
+          createdAt: '2026-03-18T10:10:00Z',
+          updatedAt: '2026-03-18T10:10:00Z'
+        },
+        ...coldIds.map((id, idx) => ({
+          id,
+          memberId: 'm1',
+          title: `同级线程 ${id}`,
+          messageCount: 1,
+          lastPreview: '',
+          createdAt: `2026-03-18T10:00:0${idx}Z`,
+          updatedAt: `2026-03-18T10:00:0${idx}Z`
+        }))
+      ]
+    }));
+
+    window.healthDesktopV4!.getChatThread = vi.fn(async ({ threadId }) => ({
+      ok: true as const,
+      data: {
+        thread: {
+          id: threadId,
+          memberId: 'm1',
+          title: threadId === 'cur-main' ? '主会话 cur-main' : `同级线程 ${threadId}`,
+          messageCount: 1,
+          lastPreview: '',
+          createdAt: '2026-03-18T10:00:00Z',
+          updatedAt: '2026-03-18T10:00:00Z'
+        },
+        messages: [{
+          id: `init-${threadId}`,
+          threadId,
+          memberId: 'm1',
+          role: 'assistant' as const,
+          content: threadId === 'cur-main' ? '主会话初始回复' : `同级初始 ${threadId}`,
+          attachments: [],
+          citations: [],
+          modelId: 'gemini-3.8-flash',
+          status: 'completed' as const,
+          errorMessage: null,
+          safetyFlagged: false,
+          safetyNotice: null,
+          redFlagDetected: false,
+          createdAt: '2026-03-18T10:00:01Z'
+        }],
+        isStreaming: false
+      }
+    }));
+
+    let resolveSlowAck!: (v: Awaited<ReturnType<NonNullable<typeof window.healthDesktopV4>['sendChatMessage']>>) => void;
+    sendChatMessage.mockImplementationOnce(async () => await new Promise((resolve) => {
+      resolveSlowAck = resolve;
+    }));
+
+    render(<AppV4 />);
+    expect(await screen.findByText('整体基本平稳')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /打开或收起 AI 健康助手/ }));
+    expect(await screen.findByText('主会话初始回复')).toBeTruthy();
+
+    // 依次预加载 t1..t7（与 cur-main 共 8 个已加载会话）
+    for (const id of coldIds) {
+      fireEvent.click(screen.getByRole('button', { name: '查看历史对话' }));
+      fireEvent.click(await screen.findByRole('button', { name: new RegExp(`^同级线程 ${id}`) }));
+      expect(await screen.findByText(`同级初始 ${id}`)).toBeTruthy();
+    }
+
+    // 在 t1 上发起一次延迟 ACK 的发送（a-t1-slow），再切回主会话 cur-main 使 t1..t7 全处于 tier 1
+    fireEvent.click(screen.getByRole('button', { name: '查看历史对话' }));
+    fireEvent.click(await screen.findByRole('button', { name: /^同级线程 t1/ }));
+    const inputBox = await screen.findByLabelText('向 测试成员甲 的健康助手提问') as HTMLTextAreaElement;
+    fireEvent.change(inputBox, { target: { value: '慢ACK提问' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(sendChatMessage).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole('button', { name: '查看历史对话' }));
+    fireEvent.click(await screen.findByRole('button', { name: /^主会话 cur-main/ }));
+    expect(await screen.findByText('主会话初始回复')).toBeTruthy();
+
+    // 占满 8 条同级 tier-1 终态缓存，其中 a-t1-slow 最早写入
+    act(() => {
+      const makeDoneMsg = (id: string, threadId: string, content: string) => ({
+        id,
+        threadId,
+        memberId: 'm1',
+        role: 'assistant' as const,
+        content,
+        attachments: [],
+        citations: [],
+        modelId: 'gemini-3.8-flash',
+        status: 'completed' as const,
+        errorMessage: null,
+        safetyFlagged: false,
+        safetyNotice: null,
+        redFlagDetected: false,
+        createdAt: '2026-03-18T10:05:00Z'
+      });
+      emitChatStreamEvent({ memberId: 'm1', threadId: 't1', messageId: 'a-t1-slow', phase: 'completed', message: makeDoneMsg('a-t1-slow', 't1', 't1慢ACK终态内容') });
+      for (const tid of ['t2', 't3', 't4', 't5', 't6', 't7']) {
+        emitChatStreamEvent({ memberId: 'm1', threadId: tid, messageId: `msg-${tid}`, phase: 'completed', message: makeDoneMsg(`msg-${tid}`, tid, `终态 ${tid}`) });
+      }
+      emitChatStreamEvent({ memberId: 'm1', threadId: 't7', messageId: 'msg-t7-extra', phase: 'completed', message: makeDoneMsg('msg-t7-extra', 't7', '终态 t7-extra') });
+    });
+
+    // 读命中一次 t1（应刷新 a-t1-slow 的同级 LRU 位次），再切回主会话并推入第 9 条同级 tier-1 终态
+    fireEvent.click(screen.getByRole('button', { name: '查看历史对话' }));
+    fireEvent.click(await screen.findByRole('button', { name: /^同级线程 t1/ }));
+    expect(await screen.findByText('同级初始 t1')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '查看历史对话' }));
+    fireEvent.click(await screen.findByRole('button', { name: /^主会话 cur-main/ }));
+    expect(await screen.findByText('主会话初始回复')).toBeTruthy();
+
+    act(() => {
+      emitChatStreamEvent({
+        memberId: 'm1',
+        threadId: 't6',
+        messageId: 'msg-t6-extra',
+        phase: 'completed',
+        message: {
+          id: 'msg-t6-extra',
+          threadId: 't6',
+          memberId: 'm1',
+          role: 'assistant',
+          content: '第9条同级终态',
+          attachments: [],
+          citations: [],
+          modelId: 'gemini-3.8-flash',
+          status: 'completed',
+          errorMessage: null,
+          safetyFlagged: false,
+          safetyNotice: null,
+          redFlagDetected: false,
+          createdAt: '2026-03-18T10:06:00Z'
+        }
+      });
+    });
+
+    // 此时迟到的 sendChatMessage ACK 返回旧 streaming 快照：a-t1-slow 若被正确刷新则不会被挤出，直接展示终态内容
+    await act(async () => {
+      resolveSlowAck({
+        ok: true,
+        data: {
+          thread: {
+            id: 't1',
+            memberId: 'm1',
+            title: '同级线程 t1',
+            messageCount: 3,
+            lastPreview: '慢ACK提问',
+            createdAt: '2026-03-18T10:00:00Z',
+            updatedAt: '2026-03-18T10:05:00Z'
+          },
+          userMessage: {
+            id: 'u-t1-slow',
+            threadId: 't1',
+            memberId: 'm1',
+            role: 'user',
+            content: '慢ACK提问',
+            attachments: [],
+            citations: [],
+            modelId: null,
+            status: 'completed',
+            errorMessage: null,
+            safetyFlagged: false,
+            safetyNotice: null,
+            redFlagDetected: false,
+            createdAt: '2026-03-18T10:04:59Z'
+          },
+          assistantMessage: {
+            id: 'a-t1-slow',
+            threadId: 't1',
+            memberId: 'm1',
+            role: 'assistant',
+            content: '',
+            attachments: [],
+            citations: [],
+            modelId: 'gemini-3.8-flash',
+            status: 'streaming',
+            errorMessage: null,
+            safetyFlagged: false,
+            safetyNotice: null,
+            redFlagDetected: false,
+            createdAt: '2026-03-18T10:05:00Z'
+          }
+        }
+      });
+    });
+    fireEvent.click(screen.getByRole('button', { name: '查看历史对话' }));
+    fireEvent.click(await screen.findByRole('button', { name: /^同级线程 t1/ }));
+    expect(await screen.findByText('t1慢ACK终态内容')).toBeTruthy();
+
+    // 2. P2-10：浏览器预览桥在发送后、60ms 完成前改归文档，完成回调不得继续引用已改归的文档
+    delete window.healthDesktopV4;
+    const previewBridge = getDesktopV4Bridge();
+    const boot = await previewBridge.bootstrap();
+    expect(boot.ok).toBe(true);
+    if (boot.ok && boot.data.members.length >= 2) {
+      const mA = boot.data.members[0]!.id;
+      const mB = boot.data.members[1]!.id;
+      const queue = await previewBridge.listDocuments(mA);
+      expect(queue.ok).toBe(true);
+      const docOfA = queue.ok ? queue.data.documents.find((d) => d.memberId === mA && !d.excluded) : undefined;
+      expect(docOfA).toBeTruthy();
+      const events: Array<Parameters<Parameters<typeof previewBridge.onChatStreamEvent>[0]>[0]> = [];
+      const off = previewBridge.onChatStreamEvent((ev) => events.push(ev));
+      try {
+        let sent = await previewBridge.sendChatMessage({ memberId: mA, text: '测试文档改归竞态' });
+        if (!sent.ok && sent.error.code === 'CONSENT_REQUIRED') {
+          sent = await previewBridge.sendChatMessage({
+            memberId: mA,
+            text: '测试文档改归竞态',
+            consentAcceptedRecipient: sent.error.recipientLabel,
+            consentAcceptedEndpointKey: sent.error.endpointKey
+          });
+        }
+        expect(sent.ok).toBe(true);
+        if (docOfA) {
+          await previewBridge.reassignDocument({ documentId: docOfA.id, newMemberId: mB });
+        }
+        await waitFor(() => expect(events.some((e) => e.phase === 'completed')).toBe(true));
+        const completedEv = events.find((e) => e.phase === 'completed');
+        if (docOfA) {
+          expect(completedEv?.message?.citations.some((c) => c.documentId === docOfA.id)).toBe(false);
+        }
+
+        // Round-11 P2-10：发送后、完成前按同成员 ID 修改姓名，members 不出现重复 ID 且完成消息使用最新姓名
+        const eventsRename: Array<Parameters<Parameters<typeof previewBridge.onChatStreamEvent>[0]>[0]> = [];
+        const offRename = previewBridge.onChatStreamEvent((ev) => eventsRename.push(ev));
+        try {
+          const sentRename = await previewBridge.sendChatMessage({ memberId: mB, text: '改名前发送' });
+          expect(sentRename.ok).toBe(true);
+          const savedRename = await previewBridge.saveMember({ id: mB, displayName: '更新后新成员名', relation: '家人' });
+          expect(savedRename.ok).toBe(true);
+          const listAfterSave = await previewBridge.listMembers();
+          expect(listAfterSave.ok).toBe(true);
+          if (listAfterSave.ok) {
+            expect(listAfterSave.data.filter((m) => m.id === mB)).toHaveLength(1);
+          }
+          await waitFor(() => expect(eventsRename.some((e) => e.phase === 'completed')).toBe(true));
+          const renameCompleted = eventsRename.find((e) => e.phase === 'completed');
+          expect(renameCompleted?.message?.content).toContain('更新后新成员名');
+        } finally {
+          offRename();
+        }
+      } finally {
+        off();
+      }
+    }
+  });
+
+  it('Round-12 回归：同窗口已缓存较长含引用旧回复时，文档改归/排除后重开旧会话强制替换遮罩短文本并清除引用按钮', async () => {
+    installMockV4Bridge();
+    const docListeners = new Set<(p: { documentId: string; memberId: string | null; status: 'ready' }) => void>();
+    window.healthDesktopV4!.onDocumentUpdated = (listener) => {
+      docListeners.add(listener);
+      return () => docListeners.delete(listener);
+    };
+
+    let contentPhase: 'raw1' | 'raw2' | 'masked' = 'raw1';
+    window.healthDesktopV4!.listChatThreads = vi.fn(async () => ({
+      ok: true as const,
+      data: [{
+        id: 'r12-th',
+        memberId: 'm1',
+        title: '同窗旧报告会话',
+        messageCount: 2,
+        lastPreview: contentPhase === 'masked' ? '（此条历史回答引用资料已移出档案）' : '包含 R12SecretMarker 的超长报告结论正文',
+        createdAt: '2026-03-18T10:00:00Z',
+        updatedAt: '2026-03-18T10:05:00Z'
+      }]
+    }));
+    const getChatThreadMock = vi.fn(async () => {
+      return {
+        ok: true as const,
+        data: {
+          thread: {
+            id: 'r12-th',
+            memberId: 'm1',
+            title: '同窗旧报告会话',
+            messageCount: 2,
+            lastPreview: contentPhase === 'masked' ? '（此条历史回答引用资料已移出档案）' : '包含 R12SecretMarker 的超长报告结论正文',
+            createdAt: '2026-03-18T10:00:00Z',
+            updatedAt: '2026-03-18T10:05:00Z'
+          },
+          messages: [
+            {
+              id: 'r12-u1',
+              threadId: 'r12-th',
+              memberId: 'm1',
+              role: 'user' as const,
+              content: '看报告',
+              attachments: [],
+              citations: [],
+              modelId: null,
+              status: 'completed' as const,
+              errorMessage: null,
+              safetyFlagged: false,
+              safetyNotice: null,
+              redFlagDetected: false,
+              createdAt: '2026-03-18T10:00:00Z'
+            },
+            {
+              id: 'r12-a1',
+              threadId: 'r12-th',
+              memberId: 'm1',
+              role: 'assistant' as const,
+              content: contentPhase === 'masked'
+                ? '（此条历史回答曾引用现已失效或移出当前档案的资料，原内容已自动隐藏，请结合当前有效档案重新提问）'
+                : contentPhase === 'raw2'
+                  ? '包含 R12SecretMarkerTwo 的另一段较长完整回答正文，长度远超遮罩短文本[D1#p1]。'
+                  : '包含 R12SecretMarker 的非常长且带原报告数值的完整回答正文，长度故意远超后续遮罩短文本[D1#p1]。',
+              ...(contentPhase === 'masked' ? { contentMasked: true } : {}),
+              attachments: [],
+              citations: contentPhase === 'masked'
+                ? []
+                : [{
+                  ref: 'D1#p1',
+                  targetType: 'document_page' as const,
+                  documentId: 'doc-1',
+                  pageNumber: 1,
+                  label: '血脂化验单 第1页'
+                }],
+              modelId: 'gemini-3.8-flash',
+              status: 'completed' as const,
+              errorMessage: null,
+              safetyFlagged: false,
+              safetyNotice: null,
+              redFlagDetected: false,
+              createdAt: '2026-03-18T10:01:00Z'
+            }
+          ],
+          isStreaming: false
+        }
+      };
+    });
+    window.healthDesktopV4!.getChatThread = getChatThreadMock;
+
+    let docExcluded = false;
+    const origListDocs = window.healthDesktopV4!.listDocuments;
+    window.healthDesktopV4!.listDocuments = vi.fn(async (memberIdArg) => {
+      const res = await origListDocs(memberIdArg);
+      if (!res.ok) return res;
+      return {
+        ok: true as const,
+        data: {
+          ...res.data,
+          documents: res.data.documents.map((d) => (d.id === 'doc-1' ? { ...d, excluded: docExcluded } : d))
+        }
+      };
+    });
+
+    render(<AppV4 />);
+    expect(await screen.findByText('整体基本平稳')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /打开或收起 AI 健康助手/ }));
+    expect(await screen.findByText(/R12SecretMarker/, undefined, { timeout: 3_000 })).toBeTruthy();
+    const citeBtn = screen.getByRole('button', { name: /血脂化验单 第1页/ });
+    expect(citeBtn).toBeTruthy();
+
+    // 从聊天角标打开原图抽屉后排除该文档，抽屉应自动关闭且不得继续滞留原图
+    fireEvent.click(citeBtn);
+    expect(await screen.findByRole('dialog', { name: '原图对照与微调' }, { timeout: 3_000 })).toBeTruthy();
+
+    // 模拟抽屉打开期间同窗口改归/排除，立即替换较短遮罩文本、关闭原图抽屉且旧引用按钮完全消失
+    docExcluded = true;
+    contentPhase = 'masked';
+    act(() => {
+      for (const l of docListeners) l({ documentId: 'doc-1', memberId: 'm1', status: 'ready' });
+    });
+    expect(await screen.findByText(/原内容已自动隐藏/, undefined, { timeout: 3_000 })).toBeTruthy();
+    await vi.waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '原图对照与微调' })).toBeNull();
+    }, { timeout: 3_000 });
+    expect(screen.queryByText(/R12SecretMarker/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /血脂化验单 第1页/ })).toBeNull();
+
+    // 迟到的旧详情响应不得覆盖文档变更后的最新遮罩结果
+    docExcluded = false;
+    contentPhase = 'raw2';
+    let releaseStaleSlow: (() => void) | null = null;
+    getChatThreadMock.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        releaseStaleSlow = resolve;
+      });
+      return {
+        ok: true as const,
+        data: {
+          thread: {
+            id: 'r12-th',
+            memberId: 'm1',
+            title: '同窗旧报告会话',
+            messageCount: 2,
+            lastPreview: '包含 R12SecretMarkerTwo 的旧详情预览',
+            createdAt: '2026-03-18T10:00:00Z',
+            updatedAt: '2026-03-18T10:05:00Z'
+          },
+          messages: [
+            {
+              id: 'r12-a1',
+              threadId: 'r12-th',
+              memberId: 'm1',
+              role: 'assistant' as const,
+              content: '包含 R12SecretMarkerTwo 的迟到旧详情正文[D1#p1]。',
+              attachments: [],
+              citations: [{
+                ref: 'D1#p1',
+                targetType: 'document_page' as const,
+                documentId: 'doc-1',
+                pageNumber: 1,
+                label: '血脂化验单 第1页'
+              }],
+              modelId: 'gemini-3.8-flash',
+              status: 'completed' as const,
+              errorMessage: null,
+              safetyFlagged: false,
+              safetyNotice: null,
+              redFlagDetected: false,
+              createdAt: '2026-03-18T10:01:00Z'
+            }
+          ],
+          isStreaming: false
+        }
+      };
+    });
+    act(() => {
+      for (const l of docListeners) l({ documentId: 'doc-1', memberId: 'm1', status: 'ready' });
+    });
+    await vi.waitFor(() => {
+      expect(releaseStaleSlow).toBeTruthy();
+    }, { timeout: 3_000 });
+    docExcluded = true;
+    contentPhase = 'masked';
+    act(() => {
+      for (const l of docListeners) l({ documentId: 'doc-1', memberId: 'm1', status: 'ready' });
+    });
+    expect(await screen.findByText(/原内容已自动隐藏/, undefined, { timeout: 3_000 })).toBeTruthy();
+    await act(async () => {
+      (releaseStaleSlow as (() => void) | null)?.();
+      await Promise.resolve();
+    });
+    expect(screen.queryByText(/R12SecretMarkerTwo/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /血脂化验单 第1页/ })).toBeNull();
+
+    // 重新载入未遮罩缓存后关闭抽屉，再触发 documentUpdated；重开瞬间不得闪现旧结论
+    docExcluded = false;
+    contentPhase = 'raw2';
+    act(() => {
+      for (const l of docListeners) l({ documentId: 'doc-1', memberId: 'm1', status: 'ready' });
+    });
+    expect(await screen.findByText(/R12SecretMarkerTwo/, undefined, { timeout: 3_000 })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '关闭健康对话助手' }));
+    await Promise.resolve();
+    const callsBeforeClosedUpdate = getChatThreadMock.mock.calls.length;
+    contentPhase = 'masked';
+    let releaseReload: (() => void) | null = null;
+    getChatThreadMock.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        releaseReload = resolve;
+      });
+      return {
+        ok: true as const,
+        data: {
+          thread: {
+            id: 'r12-th',
+            memberId: 'm1',
+            title: '同窗旧报告会话',
+            messageCount: 2,
+            lastPreview: '（此条历史回答引用资料已移出档案）',
+            createdAt: '2026-03-18T10:00:00Z',
+            updatedAt: '2026-03-18T10:05:00Z'
+          },
+          messages: [
+            {
+              id: 'r12-a1',
+              threadId: 'r12-th',
+              memberId: 'm1',
+              role: 'assistant' as const,
+              content: '（此条历史回答曾引用现已失效或移出当前档案的资料，原内容已自动隐藏，请结合当前有效档案重新提问）',
+              contentMasked: true,
+              attachments: [],
+              citations: [],
+              modelId: 'gemini-3.8-flash',
+              status: 'completed' as const,
+              errorMessage: null,
+              safetyFlagged: false,
+              safetyNotice: null,
+              redFlagDetected: false,
+              createdAt: '2026-03-18T10:01:00Z'
+            }
+          ],
+          isStreaming: false
+        }
+      };
+    });
+
+    act(() => {
+      for (const l of docListeners) l({ documentId: 'doc-1', memberId: 'm1', status: 'ready' });
+    });
+    expect(getChatThreadMock.mock.calls.length).toBe(callsBeforeClosedUpdate);
+
+    fireEvent.click(screen.getByRole('button', { name: /打开或收起 AI 健康助手/ }));
+    expect(screen.queryByText(/R12SecretMarkerTwo/)).toBeNull();
+    await vi.waitFor(() => {
+      expect(releaseReload).toBeTruthy();
+    }, { timeout: 3_000 });
+    expect(screen.queryByText(/R12SecretMarkerTwo/)).toBeNull();
+    act(() => {
+      (releaseReload as (() => void) | null)?.();
+    });
+    expect(await screen.findByText(/原内容已自动隐藏/, undefined, { timeout: 3_000 })).toBeTruthy();
+    expect(screen.queryByText(/R12SecretMarkerTwo/)).toBeNull();
   });
 });

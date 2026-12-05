@@ -230,10 +230,13 @@ function registerV4IpcHandlers(): void {
     return svc.deleteDocument(documentId);
   });
 
-  ipcMain.handle(V4_IPC_CHANNELS.documentsPagePreview, async (event, input: { documentId: string; pageNumber?: number }) => {
-    validateSender(event);
-    return await svc.getPagePreview(input.documentId, input.pageNumber);
-  });
+  ipcMain.handle(
+    V4_IPC_CHANNELS.documentsPagePreview,
+    async (event, input: { documentId: string; pageNumber?: number; expectedMemberId?: string }) => {
+      validateSender(event);
+      return await svc.getPagePreview(input.documentId, input.pageNumber, input.expectedMemberId);
+    }
+  );
 
   ipcMain.handle(V4_IPC_CHANNELS.factsUpdate, (event, input) => {
     validateSender(event);
@@ -258,6 +261,62 @@ function registerV4IpcHandlers(): void {
   ipcMain.handle(V4_IPC_CHANNELS.aiSaveAndTest, async (event, input) => {
     validateSender(event);
     return await svc.saveAndTestAiSettings(input);
+  });
+
+  ipcMain.handle(V4_IPC_CHANNELS.chatListThreads, (event, memberId: string) => {
+    validateSender(event);
+    return svc.listChatThreads(memberId);
+  });
+
+  ipcMain.handle(V4_IPC_CHANNELS.chatGetThread, async (event, input) => {
+    validateSender(event);
+    return await svc.getChatThread(input);
+  });
+
+  ipcMain.handle(V4_IPC_CHANNELS.chatCreateThread, (event, input) => {
+    validateSender(event);
+    return svc.createChatThread(input);
+  });
+
+  ipcMain.handle(V4_IPC_CHANNELS.chatDeleteThread, (event, input) => {
+    validateSender(event);
+    return svc.deleteChatThread(input);
+  });
+
+  ipcMain.handle(V4_IPC_CHANNELS.chatSendMessage, async (event, input) => {
+    validateSender(event);
+    return await svc.sendChatMessage(input);
+  });
+
+  ipcMain.handle(V4_IPC_CHANNELS.chatAbortStream, (event, input) => {
+    validateSender(event);
+    return svc.abortChatStream(input);
+  });
+
+  ipcMain.handle(V4_IPC_CHANNELS.chatPickImages, async (event) => {
+    validateSender(event);
+    if (!mainWindow) return { ok: false, error: { code: 'WINDOW_MISSING', message: '窗口未就绪', retryable: false } };
+    const picked = await dialog.showOpenDialog(mainWindow, {
+      title: '选择提问图片（药盒、配料表或检查截图）',
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        { name: '图片（JPG / PNG / WebP / HEIC）', extensions: ['jpg', 'jpeg', 'png', 'webp', 'heic', 'heif'] }
+      ]
+    });
+    if (picked.canceled || picked.filePaths.length === 0) {
+      return { ok: true, data: [] };
+    }
+    return await svc.prepareChatImagePreviews(picked.filePaths);
+  });
+
+  ipcMain.handle(V4_IPC_CHANNELS.chatGetAttachment, async (event, input) => {
+    validateSender(event);
+    return await svc.getChatAttachment(input);
+  });
+
+  ipcMain.handle(V4_IPC_CHANNELS.chatExtractNotes, async (event, input) => {
+    validateSender(event);
+    return await svc.extractChatNotes(input);
   });
 }
 

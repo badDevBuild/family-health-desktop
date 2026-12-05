@@ -1,19 +1,26 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, join } from 'node:path';
-import { createCanvas } from '@napi-rs/canvas';
+import { createCanvas, loadImage } from '@napi-rs/canvas';
+import { fileTypeFromBuffer } from 'file-type';
 import {
   AI_CLI_PROVIDER_PRESETS,
   DEFAULT_RECOMMENDED_MODEL,
   findHttpProviderPreset,
   hasUrlEmbeddedCredential,
   inferProviderRecipientLabel,
+  isKnownTextOnlyModel,
   parseCliProviderFromBaseUrl,
   sanitizeEndpointUrlForDisplay,
   v4ActionUpdateInputSchema,
   v4AiSaveAndTestInputSchema,
+  v4ChatCreateThreadInputSchema,
+  v4ChatExtractNotesInputSchema,
+  v4ChatGetAttachmentInputSchema,
+  v4ChatSendMessageInputSchema,
+  v4ChatThreadRefInputSchema,
   v4DocumentsImportPathsInputSchema,
   v4DocumentsReassignInputSchema,
   v4FactsUpdateInputSchema,
@@ -24,6 +31,14 @@ import {
   type V4AiSettingsView,
   type V4ApiProtocol,
   type V4BootstrapPayload,
+  type V4ChatAttachmentInput,
+  type V4ChatAttachmentPayload,
+  type V4ChatAttachmentView,
+  type V4ChatExtractNotesResult,
+  type V4ChatMessageView,
+  type V4ChatSendAck,
+  type V4ChatThreadDetail,
+  type V4ChatThreadSummary,
   type V4DetectedCliView,
   type V4DocumentsQueuePayload,
   type V4EventPayloadMap,
@@ -34,30 +49,55 @@ import {
   type V4MemberOverview,
   type V4MemberSummary,
   type V4PagePreviewPayload,
+  type V4PickedChatImage,
   type V4ProcessAllResult,
   type V4QueueStats,
   type V4Result
 } from '@contracts';
 import {
+  assistantMessageCitesIneligibleDoc,
+  buildChatThreadTitle,
   buildLabMergeCandidates,
+  buildMemberChatContext,
   clearCliProbeCache,
   CliAgentModelClient,
   computeLabMergeFingerprint,
+  createSafeChatStreamGate,
+  detectAcuteRedFlags,
   detectInstalledClis,
   DirectHttpModelClient,
+  extractChatCitations,
+  extractChatDocumentProvenanceCitations,
+  extractHealthNotesFromChat,
   hasPotentialSemanticMergeCandidates,
+  isCliChatInputSafe,
+  MAX_CHAT_HISTORY_MESSAGES,
+  MAX_CHAT_IMAGE_TURNS,
+  MAX_CHAT_TOTAL_IMAGES,
   ModelError,
   openPdfDocument,
   PersistentV4Scheduler,
   prepareDocument,
+  readRasterDimensions,
+  renderHeicImagesToPngs,
+  resolveCliExecutable,
   resolveSemanticLabMerges,
+  sanitizeChatAssistantReply,
+  selectChatHistoryWindow,
+  stripInvalidChatCitations,
+  type ChatHistorySourceMessage,
+  type MemberChatContextBundle,
   type ModelClient,
+  type ModelImageInput,
   type SchedulerEvent
 } from '@engine';
 import {
   createSchedulerStoreAdapter,
   importLegacyV3Database,
   openV4HealthStore,
+  type ChatAttachmentRecordV4,
+  type ChatMessageRecordV4,
+  type ChatThreadSummaryRecordV4,
   type MemberRecordV4,
   type V4HealthStore
 } from '@storage';
@@ -65,6 +105,8 @@ import { ApiKeyVault, type SafeStorageBackend } from './ai-providers/api-key-vau
 
 const AI_SETTINGS_KEY = 'ai_connection_v4';
 const CONSENT_SETTINGS_KEY = 'ai_consent_v4';
+const CHAT_CONSENT_SETTINGS_KEY = 'ai_consent_chat_v4';
+const CHAT_EXTRACT_CONSENT_SETTINGS_KEY = 'ai_consent_chat_extract_v4';
 const ACTIVE_MEMBER_KEY = 'active_member_id_v4';
 const DISPLAY_PREFS_KEY = 'display_preferences_v4';
 const FREELIST_SCRUB_STATE_KEY = 'freelist_scrub_v1';
@@ -72,6 +114,12 @@ const DEFAULT_CONCURRENCY = 4;
 const CLI_DETECT_CACHE_TTL_MS = 30_000;
 const SEMANTIC_MERGE_FAILURE_COOLDOWN_MS = 5 * 60_000;
 const MAX_IMPORT_FILE_BYTES = 80 * 1024 * 1024;
+const MAX_CHAT_IMAGE_BYTES = 12 * 1024 * 1024;
+const MAX_CHAT_TOTAL_BATCH_BYTES = 36 * 1024 * 1024;
+const MAX_CHAT_IMAGE_EDGE = 1600;
+const MAX_CHAT_THUMB_EDGE = 240;
+const MAX_CHAT_IMAGE_PIXELS = 36_000_000;
+const MAX_CHAT_HISTORY_LOAD_MESSAGES = 80;
 const SUPPORTED_EXTS = new Set(['.pdf', '.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif', '.docx', '.doc', '.txt']);
 
 interface StoredAiConfig {
@@ -127,7 +175,12 @@ function fail<T>(
   code: string,
   message: string,
   retryable = false,
-  extra?: { recipientLabel?: string; endpointUrl?: string; endpointKey?: string }
+  extra?: {
+    recipientLabel?: string;
+    endpointUrl?: string;
+    endpointKey?: string;
+    consentScope?: 'documents' | 'chat' | 'chat_extract';
+  }
 ): V4Result<T> {
   return {
     ok: false,
@@ -137,7 +190,8 @@ function fail<T>(
       retryable,
       ...(extra?.recipientLabel ? { recipientLabel: extra.recipientLabel } : {}),
       ...(extra?.endpointUrl ? { endpointUrl: extra.endpointUrl } : {}),
-      ...(extra?.endpointKey ? { endpointKey: extra.endpointKey } : {})
+      ...(extra?.endpointKey ? { endpointKey: extra.endpointKey } : {}),
+      ...(extra?.consentScope ? { consentScope: extra.consentScope } : {})
     }
   };
 }
@@ -312,6 +366,13 @@ function resolveMaxPagesPerBatch(protocol: V4ApiProtocol, baseUrl: string): numb
   return 6;
 }
 
+function formatLocalDateIso(now = new Date()): string {
+  const yyyy = now.getFullYear();
+  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const dd = String(now.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
 function defaultAiConfig(): StoredAiConfig {
   return {
     configured: false,
@@ -341,6 +402,7 @@ export class V4AppService {
   readonly legacyMigratedCount: number;
   private readonly onEvent: V4EventEmitter | undefined;
   private readonly clientFactory: V4ModelClientFactory;
+  private readonly hasCustomClientFactory: boolean;
   private readonly cliDetector: V4CliDetector | null;
   private detectedClisCache: V4DetectedCliView[] = buildDefaultDetectedClis();
   private detectedClisUpdatedAt = 0;
@@ -355,6 +417,37 @@ export class V4AppService {
   private readonly semanticMergeInFlight = new Map<string, Promise<boolean>>();
   private readonly semanticMergeRetryAfterMs = new Map<string, number>();
   private semanticMergeAbortController: AbortController | null = null;
+  private readonly activeChatStreams = new Map<string, AbortController>();
+  private readonly activeChatModelStreams = new Map<string, { memberId: string; controller: AbortController }>();
+  private readonly docAbortedChatControllers = new WeakSet<AbortController>();
+  private readonly memberDocsRevision = new Map<string, number>();
+  private readonly pendingChatControllers = new Set<{ memberId: string; threadId?: string; controller: AbortController }>();
+  private readonly chatStreamPromises = new Map<string, Promise<void>>();
+  private readonly activeChatNoteExtractions = new Map<AbortController, { memberId: string; threadId: string }>();
+
+  private getMemberDocsRevision(memberId: string): number {
+    return this.memberDocsRevision.get(memberId) ?? 0;
+  }
+
+  private bumpMemberDocsRevision(memberId: string | null | undefined): void {
+    if (!memberId) return;
+    this.memberDocsRevision.set(memberId, this.getMemberDocsRevision(memberId) + 1);
+  }
+
+  private abortActiveChatsForMember(memberId: string | null | undefined): void {
+    if (!memberId) return;
+    for (const entry of this.activeChatModelStreams.values()) {
+      if (entry.memberId === memberId && !entry.controller.signal.aborted) {
+        this.docAbortedChatControllers.add(entry.controller);
+        entry.controller.abort();
+      }
+    }
+    for (const [controller, meta] of this.activeChatNoteExtractions.entries()) {
+      if (meta.memberId === memberId && !controller.signal.aborted) {
+        controller.abort();
+      }
+    }
+  }
 
   constructor(params: {
     workspaceDir: string;
@@ -372,6 +465,7 @@ export class V4AppService {
       ...(params.safeStorage !== undefined ? { safeStorage: params.safeStorage } : {})
     });
     this.onEvent = params.onEvent;
+    this.hasCustomClientFactory = Boolean(params.clientFactory);
     this.clientFactory = params.clientFactory ?? ((cfg) => {
       if (cfg.protocol === 'cli_agent') {
         const cliId = parseCliProviderFromBaseUrl(cfg.baseUrl);
@@ -424,6 +518,7 @@ export class V4AppService {
     }
     this.legacyMigratedCount = migrated;
     this.store.jobs.recoverInterruptedJobsOnStartup();
+    this.store.chat.markInterruptedStreamsAborted();
     try {
       this.scrubLegacyConsentCredential();
       this.migrateLegacyHostKeyForConfig(this.getStoredAiConfig());
@@ -579,9 +674,9 @@ export class V4AppService {
     }
   }
 
-  /** 清洗历史 ai_consent_v4 中可能携带 userinfo 或敏感 query 参数（如 ?token= / ?client_secret=）的 endpointKey，命中则直接删除旧知情同意记录 */
-  private scrubLegacyConsentCredential(): StoredConsent | null {
-    const consent = this.store.jobs.getSetting<StoredConsent>(CONSENT_SETTINGS_KEY);
+  /** 清洗历史知情同意记录中可能携带 userinfo 或敏感 query 参数（如 ?token= / ?client_secret=）的 endpointKey，命中则直接删除 */
+  private scrubLegacyConsentCredential(settingKey = CONSENT_SETTINGS_KEY): StoredConsent | null {
+    const consent = this.store.jobs.getSetting<StoredConsent>(settingKey);
     if (!consent) return null;
     if (typeof consent.endpointKey === 'string' && consent.endpointKey.length > 0) {
       const candidateUrl = consent.endpointKey.replace(/^v4:[^:]+:/i, '');
@@ -590,7 +685,7 @@ export class V4AppService {
         || hasUrlEmbeddedCredential(consent.endpointKey)
         || (!/^[a-z][a-z0-9+.-]*:\/\//i.test(candidateUrl) && hasUrlEmbeddedCredential(`https://${candidateUrl}`));
       if (hasCreds) {
-        this.store.db.prepare('DELETE FROM app_settings WHERE key = ?').run(CONSENT_SETTINGS_KEY);
+        this.store.db.prepare('DELETE FROM app_settings WHERE key = ?').run(settingKey);
         this.markFreelistCompactPending();
         this.ensureFreelistCompacted(true);
         return null;
@@ -600,7 +695,9 @@ export class V4AppService {
   }
 
   private scrubEmbeddedCredentialsFromStoredConfig(cfg: StoredAiConfig): StoredAiConfig {
-    this.scrubLegacyConsentCredential();
+    this.scrubLegacyConsentCredential(CONSENT_SETTINGS_KEY);
+    this.scrubLegacyConsentCredential(CHAT_CONSENT_SETTINGS_KEY);
+    this.scrubLegacyConsentCredential(CHAT_EXTRACT_CONSENT_SETTINGS_KEY);
     if (!cfg.configured || !hasUrlEmbeddedCredential(cfg.baseUrl)) {
       this.ensureFreelistCompacted(false);
       return cfg;
@@ -785,6 +882,23 @@ export class V4AppService {
   archiveMember(memberId: string): V4Result<{ memberId: string }> {
     if (!this.store.members.getMember(memberId)) {
       return fail('MEMBER_NOT_FOUND', '未找到指定成员');
+    }
+    for (const entry of this.pendingChatControllers) {
+      if (entry.memberId === memberId) {
+        entry.controller.abort();
+      }
+    }
+    for (const [tid, controller] of this.activeChatStreams.entries()) {
+      const t = this.store.chat.getThread(tid);
+      if (t?.memberId === memberId) {
+        controller.abort();
+        this.activeChatStreams.delete(tid);
+      }
+    }
+    for (const [controller, meta] of this.activeChatNoteExtractions.entries()) {
+      if (meta.memberId === memberId) {
+        controller.abort();
+      }
     }
     this.store.members.archiveMember(memberId);
     return { ok: true, data: { memberId } };
@@ -1159,9 +1273,20 @@ export class V4AppService {
     if (!parsed.success) return fail('INVALID_INPUT', '改归属参数无效');
     const { documentId, newMemberId, addReportedNameAsAlias, autoStartIfQueued } = parsed.data;
     try {
+      const previousMemberId = this.store.documents.getDocument(documentId)?.memberId ?? null;
       const res = this.store.documents.reassignDocumentMember(documentId, newMemberId, {
         ...(addReportedNameAsAlias !== undefined ? { addReportedNameAsAlias } : {})
       });
+      if (previousMemberId && previousMemberId !== newMemberId) {
+        this.bumpMemberDocsRevision(previousMemberId);
+        this.abortActiveChatsForMember(previousMemberId);
+        this.onEvent?.('documentUpdated', {
+          documentId: res.document.id,
+          memberId: previousMemberId,
+          status: res.document.status
+        });
+      }
+      this.bumpMemberDocsRevision(newMemberId);
       this.onEvent?.('documentUpdated', {
         documentId: res.document.id,
         memberId: res.document.memberId,
@@ -1185,6 +1310,10 @@ export class V4AppService {
   setDocumentExcluded(documentId: string, excluded: boolean): V4Result<{ documentId: string; excluded: boolean }> {
     try {
       const updated = this.store.documents.setDocumentExcluded(documentId, excluded);
+      this.bumpMemberDocsRevision(updated.memberId);
+      if (excluded) {
+        this.abortActiveChatsForMember(updated.memberId);
+      }
       this.onEvent?.('documentUpdated', {
         documentId: updated.id,
         memberId: updated.memberId,
@@ -1200,6 +1329,8 @@ export class V4AppService {
     const existing = this.store.documents.getDocument(documentId);
     const deleted = this.store.documents.deleteDocument(documentId);
     if (deleted && existing) {
+      this.bumpMemberDocsRevision(existing.memberId);
+      this.abortActiveChatsForMember(existing.memberId);
       this.onEvent?.('documentUpdated', {
         documentId,
         memberId: existing.memberId,
@@ -1209,9 +1340,12 @@ export class V4AppService {
     return { ok: true, data: { deleted } };
   }
 
-  async getPagePreview(documentId: string, pageNumber = 1): Promise<V4Result<V4PagePreviewPayload>> {
+  async getPagePreview(documentId: string, pageNumber = 1, expectedMemberId?: string): Promise<V4Result<V4PagePreviewPayload>> {
     const doc = this.store.documents.getDocument(documentId);
     if (!doc) return fail('DOC_NOT_FOUND', '未找到报告记录');
+    if (expectedMemberId && (doc.memberId !== expectedMemberId || doc.excluded)) {
+      return fail('DOC_NOT_FOUND', '该参考资料已移除或改归其他成员档案');
+    }
     const requestedPage = Math.max(1, Math.trunc(pageNumber || 1));
     let pages = this.store.documents.listDocumentPages(documentId);
 
@@ -1663,6 +1797,26 @@ export class V4AppService {
     this.semanticMergeAbortController?.abort();
     this.semanticMergeAbortController = null;
     this.semanticMergeRetryAfterMs.clear();
+    for (const entry of this.pendingChatControllers) {
+      entry.controller.abort();
+    }
+    this.pendingChatControllers.clear();
+    for (const entry of this.pendingChatControllers) {
+      entry.controller.abort();
+    }
+    this.pendingChatControllers.clear();
+    for (const controller of this.activeChatStreams.values()) {
+      controller.abort();
+    }
+    this.activeChatStreams.clear();
+    for (const controller of this.activeChatNoteExtractions.keys()) {
+      controller.abort();
+    }
+    this.activeChatNoteExtractions.clear();
+    for (const controller of this.activeChatNoteExtractions.keys()) {
+      controller.abort();
+    }
+    this.activeChatNoteExtractions.clear();
 
     const latestBeforeCommit = commitStoredCfg as StoredAiConfig | null;
     if (latestBeforeCommit?.configured) {
@@ -1683,6 +1837,9 @@ export class V4AppService {
     if (!parsed.success) return fail('INVALID_INPUT', '处理参数无效');
     const input = parsed.data;
 
+    if (this.isShutDown) {
+      return fail('APP_SHUTDOWN', '应用正在关闭，本次操作已取消');
+    }
     const cfg = this.getStoredAiConfig();
     if (!cfg.configured) {
       return fail('AI_NOT_CONFIGURED', '请先在顶部右侧【设置模型服务】配置本地或云端模型接口');
@@ -1826,6 +1983,1431 @@ export class V4AppService {
     }
   }
 
+  async waitForChatIdle(): Promise<void> {
+    if (this.chatStreamPromises.size > 0) {
+      await Promise.allSettled([...this.chatStreamPromises.values()]);
+    }
+  }
+
+  private getEligibleChatDocIds(memberId: string): Set<string> {
+    return new Set(
+      this.store.documents
+        .listDocuments({ memberId, includeExcluded: false })
+        .filter((d) => d.status === 'ready' || d.status === 'ready_with_attention')
+        .map((d) => d.id)
+    );
+  }
+
+  private mapChatThreadSummary(
+    thread: ChatThreadSummaryRecordV4,
+    eligibleDocIds?: ReadonlySet<string>
+  ): V4ChatThreadSummary {
+    let lastPreview = thread.lastPreview;
+    if (eligibleDocIds && lastPreview) {
+      const latest = this.store.chat.listMessages(thread.id, { limit: 1 })[0];
+      if (
+        latest
+        && latest.role === 'assistant'
+        && assistantMessageCitesIneligibleDoc(latest.content, latest.citations, eligibleDocIds)
+      ) {
+        lastPreview = '（此条历史回答引用资料已移出档案）';
+      }
+    }
+    return {
+      id: thread.id,
+      memberId: thread.memberId,
+      title: thread.title,
+      messageCount: thread.messageCount,
+      lastPreview,
+      createdAt: thread.createdAt,
+      updatedAt: thread.updatedAt
+    };
+  }
+
+  private async mapChatAttachmentView(att: ChatAttachmentRecordV4, includeDataUrl: boolean): Promise<V4ChatAttachmentView> {
+    let dataUrl: string | undefined;
+    if (includeDataUrl && att.thumbRelPath) {
+      try {
+        const abs = this.store.vault.resolveSafePath(att.thumbRelPath);
+        if (existsSync(abs)) {
+          const buf = await readFile(abs);
+          dataUrl = `data:image/jpeg;base64,${buf.toString('base64')}`;
+        }
+      } catch {
+        // 忽略损坏或丢失的局部缩略图
+      }
+    }
+    return {
+      id: att.id,
+      displayName: att.displayName,
+      mimeType: att.mimeType,
+      ...(dataUrl ? { dataUrl } : {})
+    };
+  }
+
+  private async mapChatMessageView(
+    msg: ChatMessageRecordV4,
+    includeAttachmentDataUrl = false,
+    eligibleDocIds?: ReadonlySet<string>
+  ): Promise<V4ChatMessageView> {
+    const attachments = await Promise.all(
+      msg.attachments.map((att) => this.mapChatAttachmentView(att, includeAttachmentDataUrl))
+    );
+    const shouldHideLegacyContent = Boolean(
+      eligibleDocIds
+      && msg.role === 'assistant'
+      && assistantMessageCitesIneligibleDoc(msg.content, msg.citations, eligibleDocIds)
+    );
+    return {
+      id: msg.id,
+      threadId: msg.threadId,
+      memberId: msg.memberId,
+      role: msg.role,
+      content: shouldHideLegacyContent
+        ? '（此条历史回答曾引用现已失效或移出当前档案的资料，原内容已自动隐藏，请结合当前有效档案重新提问）'
+        : msg.content,
+      ...(shouldHideLegacyContent ? { contentMasked: true } : {}),
+      attachments,
+      citations: shouldHideLegacyContent ? [] : msg.citations.filter((c) => !c.provenanceOnly),
+      modelId: msg.modelId,
+      status: msg.status,
+      errorMessage: msg.errorMessage,
+      safetyFlagged: msg.safetyFlagged,
+      safetyNotice: msg.safetyNotice,
+      redFlagDetected: msg.redFlagDetected,
+      createdAt: msg.createdAt
+    };
+  }
+
+  /**
+   * 严格魔数验型、像素检查与 Canvas 重编码（强制剥离 EXIF 位置等元数据并生成轻量缩略图）；
+   * 绝不信任文件扩展名回退，损坏或伪造图像直接拒收。
+   */
+  private async normalizeChatImageBytes(
+    rawBytes: Buffer,
+    displayName: string,
+    declaredMime?: string
+  ): Promise<{
+    bytes: Buffer;
+    thumbBytes: Buffer;
+    mimeType: 'image/jpeg';
+    ext: '.jpg';
+    displayName: string;
+  }> {
+    if (rawBytes.byteLength === 0) {
+      throw new Error('选中的图片为空文件');
+    }
+    if (rawBytes.byteLength > MAX_CHAT_IMAGE_BYTES) {
+      throw new Error(`图片“${displayName}”超过 12MB 限制，请压缩后再试`);
+    }
+
+    const detected = await fileTypeFromBuffer(rawBytes);
+    const detectedMime = detected?.mime;
+    if (
+      detectedMime !== 'image/jpeg'
+      && detectedMime !== 'image/png'
+      && detectedMime !== 'image/webp'
+      && detectedMime !== 'image/heic'
+      && detectedMime !== 'image/heif'
+    ) {
+      throw new Error(`图片“${displayName}”文件内容并非有效 JPG/PNG/WebP/HEIC 图像`);
+    }
+
+    const canonicalizeMime = (m: string) => {
+      const lower = m.toLowerCase().trim();
+      if (lower === 'image/jpg') return 'image/jpeg';
+      if (lower === 'image/heif') return 'image/heic';
+      return lower;
+    };
+    const normDeclared = declaredMime ? canonicalizeMime(declaredMime) : null;
+    if (normDeclared && normDeclared !== 'application/octet-stream' && normDeclared !== canonicalizeMime(detectedMime)) {
+      throw new Error(`图片“${displayName}”声明格式（${declaredMime}）与实际文件内容不符`);
+    }
+
+    const assertChatPixelLimit = (kind: 'jpeg' | 'png', bytes: Uint8Array) => {
+      const dims = readRasterDimensions(kind, bytes);
+      if (dims.width * dims.height > MAX_CHAT_IMAGE_PIXELS) {
+        throw new Error(`图片“${displayName}”分辨率过高，请缩小后再上传`);
+      }
+    };
+
+    let workBytes = rawBytes;
+    if (detectedMime === 'image/jpeg' || detectedMime === 'image/png' || detectedMime === 'image/webp') {
+      assertChatPixelLimit(detectedMime === 'image/png' ? 'png' : 'jpeg', rawBytes);
+    } else if (detectedMime === 'image/heic' || detectedMime === 'image/heif') {
+      const tempDir = await mkdtemp(join(tmpdir(), 'fh-chat-heic-'));
+      try {
+        const rendered = await renderHeicImagesToPngs({
+          bytes: new Uint8Array(rawBytes),
+          outputDirectory: tempDir,
+          imageIndexes: [1],
+          maxPixels: MAX_CHAT_IMAGE_PIXELS
+        });
+        if (rendered.length === 0) {
+          throw new Error(`无法解析 HEIC 图片“${displayName}”`);
+        }
+        workBytes = await readFile(rendered[0]!.path);
+        assertChatPixelLimit('png', workBytes);
+      } catch (error) {
+        if (error instanceof Error && error.message === 'IMAGE_PIXEL_LIMIT_EXCEEDED') {
+          throw new Error(`图片“${displayName}”分辨率过高，请缩小后再上传`, { cause: error });
+        }
+        throw error;
+      } finally {
+        await rm(tempDir, { recursive: true, force: true });
+      }
+    }
+
+    let img: Awaited<ReturnType<typeof loadImage>>;
+    try {
+      img = await loadImage(workBytes);
+    } catch {
+      throw new Error(`图片“${displayName}”已损坏或无法解码`);
+    }
+    if (!Number.isFinite(img.width) || !Number.isFinite(img.height) || img.width <= 0 || img.height <= 0) {
+      throw new Error(`图片“${displayName}”尺寸无效`);
+    }
+    if (img.width * img.height > MAX_CHAT_IMAGE_PIXELS) {
+      throw new Error(`图片“${displayName}”分辨率过高，请缩小后再上传`);
+    }
+
+    const maxSide = Math.max(img.width, img.height);
+    const scale = maxSide > MAX_CHAT_IMAGE_EDGE ? MAX_CHAT_IMAGE_EDGE / maxSide : 1;
+    const targetW = Math.max(1, Math.round(img.width * scale));
+    const targetH = Math.max(1, Math.round(img.height * scale));
+    const canvas = createCanvas(targetW, targetH);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, targetW, targetH);
+    ctx.drawImage(img, 0, 0, targetW, targetH);
+    const cleanBytes = canvas.toBuffer('image/jpeg', 86);
+
+    const thumbScale = maxSide > MAX_CHAT_THUMB_EDGE ? MAX_CHAT_THUMB_EDGE / maxSide : 1;
+    const thumbW = Math.max(1, Math.round(img.width * thumbScale));
+    const thumbH = Math.max(1, Math.round(img.height * thumbScale));
+    const thumbCanvas = createCanvas(thumbW, thumbH);
+    const thumbCtx = thumbCanvas.getContext('2d');
+    thumbCtx.fillStyle = '#ffffff';
+    thumbCtx.fillRect(0, 0, thumbW, thumbH);
+    thumbCtx.drawImage(img, 0, 0, thumbW, thumbH);
+    const thumbBytes = thumbCanvas.toBuffer('image/jpeg', 72);
+
+    return {
+      bytes: cleanBytes,
+      thumbBytes,
+      mimeType: 'image/jpeg',
+      ext: '.jpg',
+      displayName
+    };
+  }
+
+  private async readPickedLocalImageFile(filePath: string) {
+    const fileName = basename(filePath);
+    if (!existsSync(filePath)) {
+      throw new Error(`图片文件不存在：${fileName}`);
+    }
+    const fileStat = await stat(filePath);
+    if (!fileStat.isFile()) {
+      throw new Error(`所选路径不是有效图片文件：${fileName}`);
+    }
+    if (fileStat.size > MAX_CHAT_IMAGE_BYTES) {
+      throw new Error(`图片“${fileName}”超过 12MB 限制`);
+    }
+    const buf = await readFile(filePath);
+    return this.normalizeChatImageBytes(buf, fileName);
+  }
+
+  private async resolveChatAttachmentInput(item: V4ChatAttachmentInput) {
+    const match = /^data:(image\/[a-z0-9.+-]+|application\/octet-stream|);base64,([A-Za-z0-9+/=]+)$/i.exec(item.dataUrl);
+    if (!match) {
+      throw new Error('图片数据格式无效，请重新选择图片');
+    }
+    const buf = Buffer.from(match[2]!, 'base64');
+    return this.normalizeChatImageBytes(buf, item.displayName ?? '提问图片', match[1] || undefined);
+  }
+
+  async prepareChatImagePreviews(filePaths: readonly string[]): Promise<V4Result<V4PickedChatImage[]>> {
+    try {
+      const picked: V4PickedChatImage[] = [];
+      let cumulativeBytes = 0;
+      for (const filePath of filePaths.slice(0, 10)) {
+        const fileStat = existsSync(filePath) ? await stat(filePath) : null;
+        if (fileStat) {
+          cumulativeBytes += fileStat.size;
+          if (cumulativeBytes > MAX_CHAT_TOTAL_BATCH_BYTES) {
+            throw new Error('单次所选图片总大小超过 36MB，请分批上传');
+          }
+        }
+        const normalized = await this.readPickedLocalImageFile(filePath);
+        picked.push({
+          displayName: normalized.displayName,
+          mimeType: normalized.mimeType,
+          dataUrl: `data:${normalized.mimeType};base64,${normalized.bytes.toString('base64')}`
+        });
+      }
+      return { ok: true, data: picked };
+    } catch (error) {
+      return fail('CHAT_IMAGE_INVALID', error instanceof Error ? error.message : '读取聊天图片失败');
+    }
+  }
+
+  private buildMemberChatContextBundle(memberId: string): MemberChatContextBundle | null {
+    const member = this.store.members.getMember(memberId);
+    if (!member) return null;
+
+    const docs = this.store.documents
+      .listDocuments({ memberId, includeExcluded: false })
+      .filter((d) => d.status === 'ready' || d.status === 'ready_with_attention');
+    const eligibleDocIds = new Set(docs.map((d) => d.id));
+    const labs = this.store.facts.getRenormalizedLabResults(memberId).filter((l) => eligibleDocIds.has(l.documentId));
+    const findings = this.store.facts.listClinicalFindings(memberId).filter((f) => eligibleDocIds.has(f.documentId));
+    const trends = this.store.facts.getNormalizedLabTrends(memberId, { allowedDocumentIds: eligibleDocIds });
+    const notes = this.store.members.listNotes(memberId);
+    const published = this.store.assessments.getPublishedSnapshot(memberId);
+    const freshPublishedDraft = published && !published.isOutdated ? published.snapshot.draft : null;
+    const allMembers = this.store.members.listMembers({ includeArchived: true });
+    const knownNames = allMembers.flatMap((m) => [m.displayName, ...m.aliases]);
+
+    const labsByDoc = new Map<string, typeof labs>();
+    for (const l of labs) {
+      const arr = labsByDoc.get(l.documentId) ?? [];
+      arr.push(l);
+      labsByDoc.set(l.documentId, arr);
+    }
+    const findingsByDoc = new Map<string, typeof findings>();
+    for (const f of findings) {
+      const arr = findingsByDoc.get(f.documentId) ?? [];
+      arr.push(f);
+      findingsByDoc.set(f.documentId, arr);
+    }
+
+    return buildMemberChatContext({
+      analysisDate: formatLocalDateIso(),
+      member: {
+        relation: member.relation,
+        birthYear: member.birthYear,
+        genderContext: member.genderContext,
+        ...(member.familyContextNote ? { familyContextNote: member.familyContextNote } : {})
+      },
+      documents: docs.map((d) => ({
+        documentId: d.id,
+        docType: d.docType,
+        title: d.title ?? d.displayName,
+        examDate: d.examDate,
+        pageCount: Math.max(1, d.pageCount),
+        labResults: labsByDoc.get(d.id) ?? [],
+        clinicalFindings: findingsByDoc.get(d.id) ?? []
+      })),
+      trends,
+      notes: notes.map((n) => ({
+        noteId: n.id,
+        kind: n.kind,
+        effectiveDate: n.effectiveDate,
+        text: n.content
+      })),
+      publishedAssessment: freshPublishedDraft,
+      knownNames
+    });
+  }
+
+  private requireActiveChatMember(memberId: string): V4Result<MemberRecordV4> {
+    const member = this.store.members.getMember(memberId);
+    if (!member) {
+      return fail('MEMBER_NOT_FOUND', '未找到指定家庭成员');
+    }
+    if (member.archivedAt) {
+      return fail('MEMBER_ARCHIVED', '该家庭成员已归档，请先恢复后再操作健康对话');
+    }
+    return { ok: true, data: member };
+  }
+
+  listChatThreads(memberId: string): V4Result<V4ChatThreadSummary[]> {
+    const memberCheck = this.requireActiveChatMember(memberId);
+    if (!memberCheck.ok) return memberCheck;
+    const eligibleDocIds = this.getEligibleChatDocIds(memberId);
+    const threads = this.store.chat.listThreads(memberId).map((t) => this.mapChatThreadSummary(t, eligibleDocIds));
+    return { ok: true, data: threads };
+  }
+
+  async getChatThread(rawInput: unknown): Promise<V4Result<V4ChatThreadDetail>> {
+    const parsed = v4ChatThreadRefInputSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      return fail('INVALID_INPUT', '查询对话的参数无效');
+    }
+    const { memberId, threadId } = parsed.data;
+    const memberCheck = this.requireActiveChatMember(memberId);
+    if (!memberCheck.ok) return memberCheck;
+    const thread = this.store.chat.getThread(threadId, memberId);
+    if (!thread) {
+      return fail('THREAD_NOT_FOUND', '未找到对应的健康咨询对话');
+    }
+    const docsRevBefore = this.getMemberDocsRevision(memberId);
+    let eligibleDocIds = this.getEligibleChatDocIds(memberId);
+    const rawMessages = this.store.chat.listMessages(threadId, { limit: MAX_CHAT_HISTORY_LOAD_MESSAGES });
+    let messages = await Promise.all(rawMessages.map((m) => this.mapChatMessageView(m, true, eligibleDocIds)));
+    if (this.getMemberDocsRevision(memberId) !== docsRevBefore) {
+      eligibleDocIds = this.getEligibleChatDocIds(memberId);
+      messages = await Promise.all(rawMessages.map((m) => this.mapChatMessageView(m, true, eligibleDocIds)));
+    }
+    return {
+      ok: true,
+      data: {
+        thread: this.mapChatThreadSummary(thread, eligibleDocIds),
+        messages,
+        isStreaming: this.activeChatStreams.has(threadId)
+      }
+    };
+  }
+
+  async getChatAttachment(rawInput: unknown): Promise<V4Result<V4ChatAttachmentPayload>> {
+    const parsed = v4ChatGetAttachmentInputSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      return fail('INVALID_INPUT', '获取图片附件参数无效');
+    }
+    const { memberId, threadId, attachmentId } = parsed.data;
+    const memberCheck = this.requireActiveChatMember(memberId);
+    if (!memberCheck.ok) return memberCheck;
+    const thread = this.store.chat.getThread(threadId, memberId);
+    if (!thread) {
+      return fail('THREAD_NOT_FOUND', '未找到对应的健康咨询对话');
+    }
+    const messages = this.store.chat.listMessages(threadId);
+    let found: ChatAttachmentRecordV4 | null = null;
+    for (const msg of messages) {
+      if (msg.memberId !== memberId) continue;
+      const hit = msg.attachments.find((a) => a.id === attachmentId);
+      if (hit) {
+        found = hit;
+        break;
+      }
+    }
+    if (!found) {
+      return fail('ATTACHMENT_NOT_FOUND', '未找到对应的图片附件');
+    }
+    try {
+      const abs = this.store.vault.resolveSafePath(found.relPath);
+      if (!existsSync(abs)) {
+        return fail('ATTACHMENT_NOT_FOUND', '原图文件已不存在');
+      }
+      const bytes = await readFile(abs);
+      return {
+        ok: true,
+        data: {
+          attachmentId: found.id,
+          mimeType: found.mimeType,
+          dataUrl: `data:${found.mimeType};base64,${bytes.toString('base64')}`
+        }
+      };
+    } catch {
+      return fail('ATTACHMENT_NOT_FOUND', '读取图片原图失败');
+    }
+  }
+
+  createChatThread(rawInput: unknown): V4Result<V4ChatThreadSummary> {
+    const parsed = v4ChatCreateThreadInputSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      return fail('INVALID_INPUT', '创建对话的参数无效');
+    }
+    const { memberId, title } = parsed.data;
+    const memberCheck = this.requireActiveChatMember(memberId);
+    if (!memberCheck.ok) return memberCheck;
+    const created = this.store.chat.createThread(memberId, title);
+    return { ok: true, data: this.mapChatThreadSummary(created) };
+  }
+
+  deleteChatThread(rawInput: unknown): V4Result<{ deleted: boolean }> {
+    const parsed = v4ChatThreadRefInputSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      return fail('INVALID_INPUT', '删除对话的参数无效');
+    }
+    const { memberId, threadId } = parsed.data;
+    const memberCheck = this.requireActiveChatMember(memberId);
+    if (!memberCheck.ok) return memberCheck;
+    const existing = this.store.chat.getThread(threadId, memberId);
+    if (!existing) {
+      return { ok: true, data: { deleted: false } };
+    }
+    for (const entry of this.pendingChatControllers) {
+      if (entry.threadId === threadId && entry.memberId === memberId) {
+        entry.controller.abort();
+      }
+    }
+    const controller = this.activeChatStreams.get(threadId);
+    if (controller) {
+      controller.abort();
+      this.activeChatStreams.delete(threadId);
+    }
+    for (const [extCtrl, meta] of this.activeChatNoteExtractions.entries()) {
+      if (meta.threadId === threadId && meta.memberId === memberId) {
+        extCtrl.abort();
+      }
+    }
+    const deleted = this.store.chat.deleteThread(threadId, memberId);
+    return { ok: true, data: { deleted } };
+  }
+
+  abortChatStream(rawInput: unknown): V4Result<{ aborted: boolean }> {
+    const parsed = v4ChatThreadRefInputSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      return fail('INVALID_INPUT', '停止生成的参数无效');
+    }
+    const { memberId, threadId } = parsed.data;
+    const memberCheck = this.requireActiveChatMember(memberId);
+    if (!memberCheck.ok) return memberCheck;
+    const existing = this.store.chat.getThread(threadId, memberId);
+    if (!existing) {
+      return { ok: true, data: { aborted: false } };
+    }
+    const controller = this.activeChatStreams.get(threadId);
+    if (!controller) {
+      return { ok: true, data: { aborted: false } };
+    }
+    controller.abort();
+    return { ok: true, data: { aborted: true } };
+  }
+
+  /** 校验当前 AI 模型配置、密钥与按用途隔离的用户知情同意，并构建可用的 ModelClient（冷启动时确保 CLI 执行路径已锁定） */
+  private async resolveAuthorizedChatModel(
+    scope: 'chat' | 'chat_extract',
+    consentArgs: {
+      consentAcceptedRecipient?: string | undefined;
+      consentAcceptedEndpointKey?: string | undefined;
+    }
+  ): Promise<V4Result<{ cfg: StoredAiConfig; isCli: boolean; client: ModelClient }>> {
+    if (this.isShutDown) {
+      return fail('APP_SHUTDOWN', '应用正在关闭，本次操作已取消');
+    }
+    const cfg = this.getStoredAiConfig();
+    if (!cfg.configured) {
+      return fail('AI_NOT_CONFIGURED', '请先在顶部右侧【设置模型服务】配置本地或云端模型接口');
+    }
+    const isCli = cfg.protocol === 'cli_agent';
+    const cliProvider = isCli ? parseCliProviderFromBaseUrl(cfg.baseUrl) : null;
+    if (isCli && !cliProvider) {
+      return fail('INVALID_CLI_PROVIDER', '当前已保存的本机 CLI 地址不受支持，请在模型设置中重新选择');
+    }
+    if (isCli && cliProvider && !isCliChatInputSafe(cliProvider)) {
+      return fail(
+        'CLI_CHAT_UNSUPPORTED',
+        `当前本机 CLI（${cfg.recipientLabel}）仅支持命令行参数传参，为避免健康档案暴露于进程列表已禁用健康对话与记录提炼，请切换 Codex / Claude / Gemini / Antigravity / Qwen CLI 或 HTTP API`
+      );
+    }
+
+    let resolvedCliExecPath: string | null = null;
+    if (isCli && cliProvider) {
+      const explicitExec = cfg.cliExecutablePath?.trim() ?? '';
+      if (explicitExec) {
+        resolvedCliExecPath = explicitExec;
+      } else {
+        let detected = this.detectedClisCache.find((d) => d.id === cliProvider);
+        if (this.cliDetector && this.detectedClisUpdatedAt === 0 && !detected?.executablePath?.trim()) {
+          await this.refreshDetectedClisAsync(false);
+          if (this.isShutDown) {
+            return fail('APP_SHUTDOWN', '应用正在关闭，本次操作已取消');
+          }
+          detected = this.detectedClisCache.find((d) => d.id === cliProvider);
+        }
+        const detectedExec = detected?.executablePath?.trim() ?? '';
+        if (detectedExec) {
+          resolvedCliExecPath = detectedExec;
+        } else if (!this.hasCustomClientFactory) {
+          const probed = await resolveCliExecutable(cliProvider, null);
+          if (this.isShutDown) {
+            return fail('APP_SHUTDOWN', '应用正在关闭，本次操作已取消');
+          }
+          if (!probed.installed || !probed.executablePath) {
+            return fail(
+              'AI_NOT_CONFIGURED',
+              probed.diagnostic ?? `未检测到本机 ${cfg.recipientLabel} 可执行程序，请安装或在模型设置中填写路径`
+            );
+          }
+          resolvedCliExecPath = probed.executablePath;
+          this.detectedClisCache = this.detectedClisCache.map((item) => (
+            item.id === cliProvider
+              ? { ...item, installed: true, executablePath: probed.executablePath, diagnostic: null }
+              : item
+          ));
+        }
+      }
+    }
+
+    if (this.isShutDown) {
+      return fail('APP_SHUTDOWN', '应用正在关闭，本次操作已取消');
+    }
+
+    const effectiveConsentCfg: StoredAiConfig = isCli && resolvedCliExecPath
+      ? { ...cfg, cliExecutablePath: resolvedCliExecPath }
+      : cfg;
+    const currentEndpointKey = this.resolveConsentEndpointKey(effectiveConsentCfg);
+    const effectiveKey = isCli
+      ? ''
+      : (this.getStoredApiKeyForConfig(cfg.protocol, cfg.baseUrl)
+        ?? (isHttpApiKeyOptional(cfg.protocol, cfg.baseUrl) ? 'local' : null));
+    if (!isCli && !effectiveKey) {
+      return fail('API_KEY_REQUIRED', '缺少 API Key，请在模型设置中补充后重试');
+    }
+
+    const consentSettingKey = scope === 'chat_extract'
+      ? CHAT_EXTRACT_CONSENT_SETTINGS_KEY
+      : CHAT_CONSENT_SETTINGS_KEY;
+
+    if (
+      consentArgs.consentAcceptedRecipient
+      && consentArgs.consentAcceptedRecipient === cfg.recipientLabel
+      && consentArgs.consentAcceptedEndpointKey === currentEndpointKey
+    ) {
+      this.store.jobs.setSetting(consentSettingKey, {
+        recipientLabel: cfg.recipientLabel,
+        endpointKey: currentEndpointKey,
+        consentedAt: new Date().toISOString()
+      } satisfies StoredConsent);
+    }
+
+    const consent = this.scrubLegacyConsentCredential(consentSettingKey);
+    if (
+      !consent
+      || consent.recipientLabel !== cfg.recipientLabel
+      || consent.endpointKey !== currentEndpointKey
+    ) {
+      const safeConsentUrl = sanitizeEndpointUrlForDisplay(cfg.baseUrl);
+      const safeConsentKey = this.resolveConsentEndpointKey({ ...effectiveConsentCfg, baseUrl: safeConsentUrl });
+      const actionDesc = scope === 'chat_extract'
+        ? '发送当前脱敏对话记录与已有个人补充记录用于提炼近期状态'
+        : '发送脱敏既往健康档案、历史对话、个人记录及提问图片进行健康咨询';
+      return fail(
+        'CONSENT_REQUIRED',
+        `即将向“${cfg.recipientLabel}”（${safeConsentUrl}）${actionDesc}，请先确认知情同意`,
+        false,
+        {
+          recipientLabel: cfg.recipientLabel,
+          endpointUrl: safeConsentUrl,
+          endpointKey: safeConsentKey,
+          consentScope: scope
+        }
+      );
+    }
+
+    const effectiveConcurrency = isCli ? Math.min(cfg.concurrency, 4) : cfg.concurrency;
+    const client = this.clientFactory({
+      protocol: cfg.protocol,
+      baseUrl: cfg.baseUrl,
+      apiKey: effectiveKey ?? '',
+      model: cfg.model,
+      concurrency: effectiveConcurrency,
+      recipient: cfg.recipientLabel,
+      cliExecutablePath: resolvedCliExecPath
+    });
+
+    return { ok: true, data: { cfg, isCli, client } };
+  }
+
+  async sendChatMessage(rawInput: unknown): Promise<V4Result<V4ChatSendAck>> {
+    if (this.isShutDown) {
+      return fail('APP_SHUTDOWN', '应用正在关闭，无法发送消息');
+    }
+    const parsed = v4ChatSendMessageInputSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      return fail('INVALID_INPUT', parsed.error.issues[0]?.message ?? '请检查输入内容');
+    }
+    const input = parsed.data;
+    const member = this.store.members.getMember(input.memberId);
+    if (!member) {
+      return fail('MEMBER_NOT_FOUND', '未找到指定家庭成员');
+    }
+    if (member.archivedAt) {
+      return fail('MEMBER_ARCHIVED', '该家庭成员已归档，请先恢复后再发起健康对话');
+    }
+
+    const configRevAtStart = this.aiConfigRevision;
+    const authorized = await this.resolveAuthorizedChatModel('chat', {
+      consentAcceptedRecipient: input.consentAcceptedRecipient,
+      consentAcceptedEndpointKey: input.consentAcceptedEndpointKey
+    });
+    if (this.isShutDown) {
+      return fail('APP_SHUTDOWN', '应用正在关闭，无法发送健康对话');
+    }
+    if (!authorized.ok) {
+      return authorized;
+    }
+    const { cfg, isCli, client } = authorized.data;
+
+    const attachmentInputs = input.attachments ?? [];
+    if (attachmentInputs.length > 0 && isKnownTextOnlyModel(cfg.model)) {
+      return fail(
+        'CHAT_VISION_UNSUPPORTED',
+        `当前模型（${cfg.model}）为纯文本模型，暂不支持在聊天中附带图片；请在模型设置切换为多模态模型或移除图片后再试`
+      );
+    }
+
+    const existingThread = input.threadId ? this.store.chat.getThread(input.threadId, input.memberId) : null;
+    if (input.threadId && !existingThread) {
+      return fail('THREAD_NOT_FOUND', '当前对话不属于所选成员或已被删除，请新建对话后再试');
+    }
+    if (existingThread && this.activeChatStreams.has(existingThread.id)) {
+      return fail('CHAT_STREAM_BUSY', '上一条回复仍在生成中，请稍候或先点击停止生成');
+    }
+
+    const streamController = new AbortController();
+    const pendingEntry: { memberId: string; threadId?: string; controller: AbortController } = {
+      memberId: input.memberId,
+      ...(existingThread ? { threadId: existingThread.id } : {}),
+      controller: streamController
+    };
+    this.pendingChatControllers.add(pendingEntry);
+    if (existingThread) {
+      this.activeChatStreams.set(existingThread.id, streamController);
+    }
+
+    const writtenBlobPaths: string[] = [];
+    let handoffToStreamTask = false;
+    let committedThreadId: string | null = null;
+    let committedAssistantId: string | null = null;
+    try {
+      const normalizedImages: Array<{
+        bytes: Buffer;
+        thumbBytes: Buffer;
+        mimeType: 'image/jpeg';
+        ext: '.jpg';
+        displayName: string;
+      }> = [];
+      if (attachmentInputs.length > 0) {
+        let totalRawBytes = 0;
+        for (const item of attachmentInputs) {
+          totalRawBytes += Math.floor((item.dataUrl.length * 3) / 4);
+        }
+        if (totalRawBytes > MAX_CHAT_TOTAL_BATCH_BYTES) {
+          return fail('CHAT_IMAGE_INVALID', '单次上传图片总大小超过 36MB 限制，请压缩或分批发送');
+        }
+
+        try {
+          // 限并发 2 张解码与重编码，防止 10 张大图同时撑爆桌面主进程内存
+          for (let i = 0; i < attachmentInputs.length; i += 2) {
+            if (this.isShutDown || streamController.signal.aborted || configRevAtStart !== this.aiConfigRevision) {
+              return fail('CONFIG_CHANGED', '模型配置已更新或当前操作已取消，请重新发送');
+            }
+            const chunk = attachmentInputs.slice(i, i + 2);
+            const resolvedChunk = await Promise.all(chunk.map((item) => this.resolveChatAttachmentInput(item)));
+            normalizedImages.push(...resolvedChunk);
+          }
+        } catch (error) {
+          return fail('CHAT_IMAGE_INVALID', error instanceof Error ? error.message : '图片处理失败');
+        }
+      }
+
+      if (this.isShutDown || streamController.signal.aborted || configRevAtStart !== this.aiConfigRevision) {
+        return fail('CONFIG_CHANGED', '模型配置已更新或对话已中止，请重新发送');
+      }
+      const freshMember = this.store.members.getMember(input.memberId);
+      if (!freshMember || freshMember.archivedAt) {
+        return fail('MEMBER_ARCHIVED', '成员档案已变更或归档，本次提问未发出');
+      }
+      if (existingThread && !this.store.chat.getThread(existingThread.id, input.memberId)) {
+        return fail('THREAD_NOT_FOUND', '对话在准备图片期间已被删除，请重新发起对话');
+      }
+
+      const redFlagDetected = detectAcuteRedFlags(input.text);
+      const candidateTitle = buildChatThreadTitle(input.text, normalizedImages.length > 0);
+      const prevMessages = existingThread ? this.store.chat.listMessages(existingThread.id) : [];
+      const contextBundle = this.buildMemberChatContextBundle(input.memberId);
+      if (!contextBundle) {
+        throw new Error('未找到指定家庭成员');
+      }
+      const allMembers = this.store.members.listMembers({ includeArchived: true });
+      const knownNames = allMembers.flatMap((m) => [m.displayName, ...m.aliases]);
+
+      const ensuredThreadIdForFiles = existingThread?.id ?? randomUUID();
+
+      const storedAttachments: ChatAttachmentRecordV4[] = normalizedImages.map((img, idx) => {
+        const relPath = this.store.vault.storeChatAttachmentBuffer(ensuredThreadIdForFiles, img.bytes, img.ext);
+        writtenBlobPaths.push(relPath);
+        const thumbRelPath = this.store.vault.storeChatAttachmentBuffer(ensuredThreadIdForFiles, img.thumbBytes, '.jpg');
+        writtenBlobPaths.push(thumbRelPath);
+        return {
+          id: `att-${Date.now()}-${idx}-${randomUUID().slice(0, 6)}`,
+          displayName: img.displayName,
+          mimeType: img.mimeType,
+          relPath,
+          thumbRelPath
+        };
+      });
+
+      const committed = this.store.chat.commitChatTurnPair({
+        memberId: input.memberId,
+        threadId: existingThread?.id ?? null,
+        ...(!existingThread ? { newThreadId: ensuredThreadIdForFiles } : {}),
+        newThreadTitle: candidateTitle,
+        user: {
+          content: input.text,
+          attachments: storedAttachments,
+          redFlagDetected
+        },
+        assistant: {
+          modelId: cfg.model || cfg.recipientLabel,
+          redFlagDetected
+        }
+      });
+      committedThreadId = committed.thread.id;
+      committedAssistantId = committed.assistantMessage.id;
+
+      if (!existingThread) {
+        this.activeChatStreams.set(committed.thread.id, streamController);
+      }
+
+      const historyMessages = [...prevMessages, committed.userMessage];
+
+      handoffToStreamTask = true;
+      const taskPromise = this.runChatStreamTask({
+        threadId: committed.thread.id,
+        threadTitle: committed.thread.title,
+        memberId: input.memberId,
+        assistantMessageId: committed.assistantMessage.id,
+        redFlagDetected,
+        historyMessages,
+        knownNames,
+        contextBundle,
+        client,
+        isCli,
+        modelLabel: cfg.model || cfg.recipientLabel,
+        controller: streamController,
+        configRevAtStart
+      }).finally(() => {
+        this.pendingChatControllers.delete(pendingEntry);
+        if (this.activeChatStreams.get(committed.thread.id) === streamController) {
+          this.activeChatStreams.delete(committed.thread.id);
+        }
+        if (this.chatStreamPromises.get(committed.thread.id) === taskPromise) {
+          this.chatStreamPromises.delete(committed.thread.id);
+        }
+      });
+      this.chatStreamPromises.set(committed.thread.id, taskPromise);
+
+      return {
+        ok: true,
+        data: {
+          thread: this.mapChatThreadSummary(committed.thread),
+          userMessage: await this.mapChatMessageView(committed.userMessage, true),
+          assistantMessage: await this.mapChatMessageView(committed.assistantMessage, false)
+        }
+      };
+    } catch (error) {
+      if (!handoffToStreamTask && committedThreadId) {
+        if (!existingThread) {
+          this.store.chat.deleteThread(committedThreadId, input.memberId);
+        } else if (committedAssistantId) {
+          this.store.chat.updateMessage(committedAssistantId, {
+            status: 'failed',
+            errorMessage: '发送初始化失败，请稍后重试'
+          });
+        }
+      }
+      if (!handoffToStreamTask && (!existingThread || !committedThreadId)) {
+        for (const blobPath of writtenBlobPaths) {
+          this.store.vault.removeVaultBlob(blobPath);
+        }
+      }
+      return fail('CHAT_SEND_FAILED', error instanceof Error ? error.message : '发送对话失败，请稍后重试');
+    } finally {
+      if (!handoffToStreamTask) {
+        this.pendingChatControllers.delete(pendingEntry);
+        if (existingThread && this.activeChatStreams.get(existingThread.id) === streamController) {
+          this.activeChatStreams.delete(existingThread.id);
+        }
+      }
+    }
+  }
+
+  private async runChatStreamTask(params: {
+    threadId: string;
+    threadTitle: string;
+    memberId: string;
+    assistantMessageId: string;
+    redFlagDetected: boolean;
+    historyMessages: readonly ChatMessageRecordV4[];
+    knownNames: readonly string[];
+    contextBundle: MemberChatContextBundle;
+    client: ModelClient;
+    isCli: boolean;
+    modelLabel: string;
+    controller: AbortController;
+    configRevAtStart: number;
+  }): Promise<void> {
+    const {
+      threadId,
+      threadTitle,
+      memberId,
+      assistantMessageId,
+      redFlagDetected,
+      historyMessages,
+      client,
+      modelLabel,
+      controller,
+      configRevAtStart
+    } = params;
+    let activeContextBundle = params.contextBundle;
+    let activeKnownNames = params.knownNames;
+
+    const gate = createSafeChatStreamGate();
+    let accumulated = '';
+    let pendingDeltaBuf = '';
+    let emittedToUiText = '';
+    let lastEmitAt = 0;
+    let docsRevBeforeStream = this.getMemberDocsRevision(memberId);
+
+    const flushDelta = (force = false) => {
+      if (
+        !pendingDeltaBuf
+        || this.isShutDown
+        || controller.signal.aborted
+        || this.getMemberDocsRevision(memberId) !== docsRevBeforeStream
+      ) {
+        return;
+      }
+      const now = Date.now();
+      if (!force && now - lastEmitAt < 50) return;
+      const chunk = pendingDeltaBuf;
+      pendingDeltaBuf = '';
+      lastEmitAt = now;
+      emittedToUiText += chunk;
+      this.onEvent?.('chatStreamEvent', {
+        memberId,
+        threadId,
+        messageId: assistantMessageId,
+        phase: 'delta',
+        deltaText: chunk
+      });
+    };
+
+    const DEFAULT_CHAT_SAFETY_NOTICE =
+      '已自动过滤涉及具体诊断结论、处方调药或中药偏方的越界表达，仅供结合档案作就医沟通参考。';
+    const persistAndEmitTerminal = async (
+      status: 'completed' | 'aborted' | 'failed',
+      rawText: string,
+      errorMessage: string | null,
+      overrideModelId?: string,
+      forceMaskDocAbort = false
+    ) => {
+      const preStripped = (!forceMaskDocAbort && rawText.trim()) ? stripInvalidChatCitations(rawText, activeContextBundle) : '';
+      const sanitized = preStripped.trim() ? sanitizeChatAssistantReply(preStripped) : null;
+      const cleanText = forceMaskDocAbort ? '' : (sanitized ? sanitized.text.trim() : '');
+      const visibleCitations = cleanText ? extractChatCitations(cleanText, activeContextBundle) : [];
+      const provenanceCitations = (!forceMaskDocAbort && (cleanText || rawText.trim()))
+        ? extractChatDocumentProvenanceCitations(rawText, visibleCitations, activeContextBundle)
+        : [];
+      const citations = forceMaskDocAbort ? [] : [...visibleCitations, ...provenanceCitations];
+      const finalSafetyFlagged = Boolean(sanitized?.safetyFlagged || gate.hasSafetyFlagged());
+      const finalSafetyNotice = sanitized?.safetyNotice ?? (finalSafetyFlagged ? DEFAULT_CHAT_SAFETY_NOTICE : null);
+      const saved = this.store.chat.updateMessage(assistantMessageId, {
+        content: cleanText,
+        citations,
+        ...(overrideModelId ? { modelId: overrideModelId } : {}),
+        status,
+        errorMessage,
+        safetyFlagged: finalSafetyFlagged,
+        safetyNotice: finalSafetyNotice,
+        redFlagDetected
+      });
+      if (saved && !this.isShutDown) {
+        const liveEligibleDocIds = this.store?.documents ? this.getEligibleChatDocIds(memberId) : undefined;
+        const view = await this.mapChatMessageView(saved, false, liveEligibleDocIds);
+        const emittedView = forceMaskDocAbort && emittedToUiText.trim().length > 0
+          ? {
+            ...view,
+            content: '（此条历史回答曾引用现已失效或移出当前档案的资料，原内容已自动隐藏，请结合当前有效档案重新提问）',
+            contentMasked: true,
+            citations: []
+          }
+          : view;
+        this.onEvent?.('chatStreamEvent', {
+          memberId,
+          threadId,
+          messageId: assistantMessageId,
+          phase: status,
+          message: emittedView,
+          threadTitle
+        });
+      }
+    };
+
+    try {
+      const completedHistory = historyMessages
+        .filter((m) => (m.role === 'user' || m.status === 'completed') && (m.content.trim().length > 0 || m.attachments.length > 0));
+      const windowedMsgs = completedHistory.slice(-MAX_CHAT_HISTORY_MESSAGES);
+      const includeImages = !isKnownTextOnlyModel(modelLabel);
+      const budgetedAttIndexesByMsgIdx = new Map<number, Set<number>>();
+      if (includeImages) {
+        const userIndicesWithRawAtts: number[] = [];
+        for (let i = 0; i < windowedMsgs.length; i += 1) {
+          const msg = windowedMsgs[i]!;
+          if (msg.role === 'user' && msg.attachments.length > 0) {
+            userIndicesWithRawAtts.push(i);
+          }
+        }
+        // 严格只考察最后 MAX_CHAT_IMAGE_TURNS(2) 轮带附件的用户消息，不向更早轮次顺延回捞；
+        // 且从最新一轮起最多检查并分配 MAX_CHAT_TOTAL_IMAGES(10) 个现存有效路径，预算耗尽立刻停止检查
+        const candidateTurnIndices = userIndicesWithRawAtts.slice(-MAX_CHAT_IMAGE_TURNS);
+        let remainingImageBudget = MAX_CHAT_TOTAL_IMAGES;
+        for (let u = candidateTurnIndices.length - 1; u >= 0 && remainingImageBudget > 0; u -= 1) {
+          const msgIdx = candidateTurnIndices[u]!;
+          const msg = windowedMsgs[msgIdx]!;
+          const existingIndices: number[] = [];
+          for (let attIdx = 0; attIdx < msg.attachments.length && remainingImageBudget > 0; attIdx += 1) {
+            const att = msg.attachments[attIdx]!;
+            try {
+              const abs = this.store.vault.resolveSafePath(att.relPath);
+              if (existsSync(abs)) {
+                existingIndices.push(attIdx);
+                remainingImageBudget -= 1;
+              }
+            } catch {
+              // 忽略越界路径，避免传入后续图片预算分配
+            }
+          }
+          if (existingIndices.length > 0) {
+            budgetedAttIndexesByMsgIdx.set(msgIdx, new Set(existingIndices));
+          }
+        }
+      }
+
+      const historySources: ChatHistorySourceMessage[] = [];
+      for (let msgIdx = 0; msgIdx < windowedMsgs.length; msgIdx += 1) {
+        const msg = windowedMsgs[msgIdx]!;
+        const budgetedAttSet = budgetedAttIndexesByMsgIdx.get(msgIdx);
+        const imgs: ModelImageInput[] = [];
+
+        if (budgetedAttSet && budgetedAttSet.size > 0) {
+          let attachmentsMutated = false;
+          const cleanedAttachments = [...msg.attachments];
+          const newBlobsToRollback: string[] = [];
+          const oldBlobsToDelete: string[] = [];
+          const stagedPathsForImgs: Array<{ path: string; mimeType: ModelImageInput['mimeType'] } | null> = [];
+          const targetIndices = msg.attachments
+            .map((_, idx) => idx)
+            .filter((idx) => budgetedAttSet.has(idx));
+
+          // 严格只对将随本次请求发出的历史图片做惰性重编码脱敏，且限制并发不超过 2 张
+          for (let batchStart = 0; batchStart < targetIndices.length; batchStart += 2) {
+            if (this.isShutDown || controller.signal.aborted || configRevAtStart !== this.aiConfigRevision) {
+              break;
+            }
+            const batchIndices = targetIndices.slice(batchStart, batchStart + 2);
+            const batchResults = await Promise.all(
+              batchIndices.map(async (attIdx) => {
+                const att = msg.attachments[attIdx]!;
+                let effectiveAtt = att;
+                let canSendAttachment = true;
+                const perAttemptNewBlobs: string[] = [];
+                try {
+                  const abs = this.store.vault.resolveSafePath(att.relPath);
+                  if (!existsSync(abs)) {
+                    return { attIdx, effectiveAtt, staged: null as { path: string; mimeType: ModelImageInput['mimeType'] } | null, newBlobs: perAttemptNewBlobs, oldRel: null as string | null, mutated: false };
+                  }
+                  if (!att.thumbRelPath) {
+                    try {
+                      const rawBuf = await readFile(abs);
+                      const cleaned = await this.normalizeChatImageBytes(rawBuf, att.displayName);
+                      if (controller.signal.aborted || !this.store.chat.getThread(threadId, memberId)) {
+                        canSendAttachment = false;
+                      } else {
+                        const cleanRel = this.store.vault.storeChatAttachmentBuffer(threadId, cleaned.bytes, cleaned.ext);
+                        perAttemptNewBlobs.push(cleanRel);
+                        const thumbRel = this.store.vault.storeChatAttachmentBuffer(threadId, cleaned.thumbBytes, '.jpg');
+                        perAttemptNewBlobs.push(thumbRel);
+                        effectiveAtt = {
+                          ...att,
+                          mimeType: cleaned.mimeType,
+                          relPath: cleanRel,
+                          thumbRelPath: thumbRel
+                        };
+                        return {
+                          attIdx,
+                          effectiveAtt,
+                          staged: null as { path: string; mimeType: ModelImageInput['mimeType'] } | null,
+                          newBlobs: perAttemptNewBlobs,
+                          oldRel: att.relPath,
+                          mutated: true,
+                          resolveAfter: true
+                        };
+                      }
+                    } catch {
+                      for (const orphanRel of perAttemptNewBlobs) {
+                        this.store.vault.removeVaultBlob(orphanRel);
+                      }
+                      perAttemptNewBlobs.length = 0;
+                      canSendAttachment = false;
+                    }
+                  }
+                  if (!canSendAttachment) {
+                    return { attIdx, effectiveAtt, staged: null as { path: string; mimeType: ModelImageInput['mimeType'] } | null, newBlobs: perAttemptNewBlobs, oldRel: null as string | null, mutated: false };
+                  }
+                  const cleanAbs = this.store.vault.resolveSafePath(effectiveAtt.relPath);
+                  return {
+                    attIdx,
+                    effectiveAtt,
+                    staged: existsSync(cleanAbs) ? { path: cleanAbs, mimeType: effectiveAtt.mimeType } : null,
+                    newBlobs: perAttemptNewBlobs,
+                    oldRel: null as string | null,
+                    mutated: false
+                  };
+                } catch {
+                  return { attIdx, effectiveAtt, staged: null as { path: string; mimeType: ModelImageInput['mimeType'] } | null, newBlobs: perAttemptNewBlobs, oldRel: null as string | null, mutated: false };
+                }
+              })
+            );
+
+            for (const item of batchResults) {
+              cleanedAttachments[item.attIdx] = item.effectiveAtt;
+              if (item.newBlobs.length > 0) newBlobsToRollback.push(...item.newBlobs);
+              if (item.oldRel) oldBlobsToDelete.push(item.oldRel);
+              if (item.mutated) attachmentsMutated = true;
+              if ('resolveAfter' in item && item.resolveAfter) {
+                try {
+                  const cleanAbs = this.store.vault.resolveSafePath(item.effectiveAtt.relPath);
+                  stagedPathsForImgs.push(
+                    existsSync(cleanAbs) ? { path: cleanAbs, mimeType: item.effectiveAtt.mimeType } : null
+                  );
+                } catch {
+                  stagedPathsForImgs.push(null);
+                }
+              } else {
+                stagedPathsForImgs.push(item.staged);
+              }
+            }
+          }
+
+          if (attachmentsMutated) {
+            let updatedMsg: ChatMessageRecordV4 | null = null;
+            const threadStillExists = !controller.signal.aborted && Boolean(this.store.chat.getThread(threadId, memberId));
+            if (threadStillExists) {
+              try {
+                updatedMsg = this.store.chat.updateMessage(msg.id, { attachments: cleanedAttachments });
+              } catch {
+                updatedMsg = null;
+              }
+            }
+            if (updatedMsg) {
+              for (const oldRel of oldBlobsToDelete) {
+                this.store.vault.removeVaultBlob(oldRel);
+              }
+              for (const item of stagedPathsForImgs) {
+                if (item) imgs.push(item);
+              }
+            } else {
+              for (const newRel of newBlobsToRollback) {
+                this.store.vault.removeVaultBlob(newRel);
+              }
+              if (!this.store.chat.getThread(threadId, memberId)) {
+                this.store.vault.removeChatAttachmentThreadDir(threadId);
+              }
+            }
+          } else {
+            for (const item of stagedPathsForImgs) {
+              if (item) imgs.push(item);
+            }
+          }
+        }
+
+        const effectiveContent = !msg.content.trim() && msg.role === 'user' && msg.attachments.length > 0 && imgs.length === 0
+          ? '（此前附带的图片已省略）'
+          : msg.content;
+        historySources.push({
+          role: msg.role,
+          content: effectiveContent,
+          ...(msg.citations.length > 0 ? { citations: msg.citations } : {}),
+          ...(imgs.length > 0 ? { images: imgs } : {})
+        });
+      }
+
+      if (this.isShutDown) {
+        return;
+      }
+      if (controller.signal.aborted || configRevAtStart !== this.aiConfigRevision) {
+        await persistAndEmitTerminal('aborted', emittedToUiText, '已停止本次生成', modelLabel);
+        return;
+      }
+      if (this.store?.members && this.store?.documents) {
+        const freshMember = this.store.members.getMember(memberId);
+        if (!freshMember || freshMember.archivedAt) {
+          await persistAndEmitTerminal('aborted', emittedToUiText, '成员档案已变更或归档，本次回答已取消', modelLabel);
+          return;
+        }
+        if (!this.store.chat.getThread(threadId, memberId)) {
+          return;
+        }
+        const refreshedBundle = this.buildMemberChatContextBundle(memberId);
+        if (!refreshedBundle) {
+          await persistAndEmitTerminal('aborted', emittedToUiText, '成员档案不可用，本次回答已取消', modelLabel);
+          return;
+        }
+        activeContextBundle = refreshedBundle;
+        activeKnownNames = this.store.members
+          .listMembers({ includeArchived: true })
+          .flatMap((m) => [m.displayName, ...m.aliases]);
+      }
+
+      docsRevBeforeStream = this.getMemberDocsRevision(memberId);
+      const turns = selectChatHistoryWindow(historySources, activeKnownNames, {
+        includeImages,
+        citationRemap: {
+          docIdToRef: activeContextBundle.docIdToRef,
+          docPageCounts: activeContextBundle.docPageCounts,
+          noteIdToRef: activeContextBundle.noteIdToRef
+        }
+      });
+      let responseText = '';
+      let resolvedModelId = modelLabel;
+
+      this.activeChatModelStreams.set(threadId, { memberId, controller });
+      try {
+        if (typeof client.streamChat === 'function') {
+          const res = await client.streamChat({
+            systemPrompt: activeContextBundle.systemPrompt,
+            messages: turns,
+            signal: controller.signal,
+            onDelta: (delta) => {
+              if (
+                !delta
+                || controller.signal.aborted
+                || configRevAtStart !== this.aiConfigRevision
+                || this.getMemberDocsRevision(memberId) !== docsRevBeforeStream
+              ) {
+                return;
+              }
+              accumulated += delta;
+              const safeChunk = gate.push(delta);
+              if (safeChunk) {
+                pendingDeltaBuf += safeChunk;
+                flushDelta(false);
+              }
+            }
+          });
+          responseText = res.text || accumulated;
+          resolvedModelId = res.modelId || resolvedModelId;
+        } else {
+          throw new ModelError({
+            code: 'fatal',
+            retryable: false,
+            safeMessage: '当前模型客户端暂不支持自由文本对话模式'
+          });
+        }
+      } finally {
+        if (this.activeChatModelStreams.get(threadId)?.controller === controller) {
+          this.activeChatModelStreams.delete(threadId);
+        }
+      }
+
+      if (
+        this.isShutDown
+        || configRevAtStart !== this.aiConfigRevision
+        || this.getMemberDocsRevision(memberId) !== docsRevBeforeStream
+      ) {
+        if (this.getMemberDocsRevision(memberId) !== docsRevBeforeStream) {
+          this.docAbortedChatControllers.add(controller);
+        }
+        controller.abort();
+      }
+
+      if (!controller.signal.aborted) {
+        const flushed = gate.flush();
+        if (flushed.text) {
+          pendingDeltaBuf += flushed.text;
+        }
+        flushDelta(true);
+      }
+
+      if (controller.signal.aborted) {
+        const isDocAborted = this.docAbortedChatControllers.has(controller);
+        const abortReason = isDocAborted
+          ? '关联报告已移出当前档案，本次生成已自动停止'
+          : '已停止本次生成';
+        await persistAndEmitTerminal('aborted', isDocAborted ? '' : emittedToUiText, abortReason, resolvedModelId, isDocAborted);
+        return;
+      }
+
+      await persistAndEmitTerminal('completed', responseText, null, resolvedModelId);
+    } catch (error) {
+      if (this.isShutDown) return;
+
+      if (controller.signal.aborted) {
+        const isDocAborted = this.docAbortedChatControllers.has(controller);
+        const abortReason = isDocAborted
+          ? '关联报告已移出当前档案，本次生成已自动停止'
+          : '已停止本次生成';
+        await persistAndEmitTerminal('aborted', isDocAborted ? '' : emittedToUiText, abortReason, undefined, isDocAborted);
+        return;
+      }
+
+      const safeErr = error instanceof ModelError
+        ? error.safeMessage
+        : (error instanceof Error && error.message.trim() ? error.message.trim().slice(0, 120) : '模型响应异常，请稍后重试');
+      await persistAndEmitTerminal('failed', '', safeErr);
+    }
+  }
+
+  /** 调用大模型从整段健康对话中提炼该成员本人的健康状态、症状、自测数值与行为习惯，供确认后记入个人记录 */
+  async extractChatNotes(rawInput: unknown): Promise<V4Result<V4ChatExtractNotesResult>> {
+    if (this.isShutDown) {
+      return fail('APP_SHUTDOWN', '应用正在关闭，无法提炼个人记录');
+    }
+    const parsed = v4ChatExtractNotesInputSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      return fail('INVALID_INPUT', '提炼个人记录的请求参数无效');
+    }
+    const input = parsed.data;
+    const member = this.store.members.getMember(input.memberId);
+    if (!member) {
+      return fail('MEMBER_NOT_FOUND', '未找到指定家庭成员');
+    }
+    if (member.archivedAt) {
+      return fail('MEMBER_ARCHIVED', '该家庭成员已归档，请先恢复后再提炼个人记录');
+    }
+    const thread = this.store.chat.getThread(input.threadId, input.memberId);
+    if (!thread) {
+      return fail('THREAD_NOT_FOUND', '当前对话不属于所选成员或已被删除，无法提炼个人记录');
+    }
+    if (this.activeChatStreams.has(thread.id)) {
+      return fail('CHAT_STREAM_BUSY', '当前回复仍在生成中，请等回复完成后再提炼个人记录');
+    }
+
+    const rawMessages = this.store.chat
+      .listMessages(thread.id)
+      .filter((m) => m.status !== 'streaming' && (m.content.trim().length > 0 || m.attachments.length > 0));
+    const hasUserMessage = rawMessages.some((m) => m.role === 'user');
+    if (!hasUserMessage) {
+      return {
+        ok: true,
+        data: {
+          memberId: input.memberId,
+          threadId: input.threadId,
+          modelId: 'none',
+          items: [],
+          reasonIfEmpty: '当前对话还没有成员本人的情况描述，暂无需记入个人记录。',
+          truncatedOlderMessages: 0
+        }
+      };
+    }
+
+    const configRevAtStart = this.aiConfigRevision;
+    const authorized = await this.resolveAuthorizedChatModel('chat_extract', {
+      consentAcceptedRecipient: input.consentAcceptedRecipient,
+      consentAcceptedEndpointKey: input.consentAcceptedEndpointKey
+    });
+    if (this.isShutDown) {
+      return fail('APP_SHUTDOWN', '应用正在关闭，无法提炼个人记录');
+    }
+    if (!authorized.ok) {
+      return authorized;
+    }
+
+    if (configRevAtStart !== this.aiConfigRevision) {
+      return fail('CHAT_NOTE_EXTRACT_ABORTED', '模型配置已切换或会话已取消，请重新提炼个人记录');
+    }
+    const freshMemberBeforeSend = this.store.members.getMember(input.memberId);
+    if (!freshMemberBeforeSend) {
+      return fail('MEMBER_NOT_FOUND', '未找到指定家庭成员');
+    }
+    if (freshMemberBeforeSend.archivedAt) {
+      return fail('MEMBER_ARCHIVED', '该家庭成员已归档，请先恢复后再提炼个人记录');
+    }
+    const freshThreadBeforeSend = this.store.chat.getThread(input.threadId, input.memberId);
+    if (!freshThreadBeforeSend) {
+      return fail('THREAD_NOT_FOUND', '当前对话不属于所选成员或已被删除，无法提炼个人记录');
+    }
+    if (this.activeChatStreams.has(freshThreadBeforeSend.id)) {
+      return fail('CHAT_STREAM_BUSY', '当前回复仍在生成中，请等回复完成后再提炼个人记录');
+    }
+    const freshRawMessages = this.store.chat
+      .listMessages(freshThreadBeforeSend.id)
+      .filter((m) => (m.role === 'user' ? m.status !== 'streaming' : m.status === 'completed')
+        && (m.content.trim().length > 0 || m.attachments.length > 0));
+    if (!freshRawMessages.some((m) => m.role === 'user')) {
+      return {
+        ok: true,
+        data: {
+          memberId: input.memberId,
+          threadId: input.threadId,
+          modelId: 'none',
+          items: [],
+          reasonIfEmpty: '当前对话还没有成员本人的情况描述，暂无需记入个人记录。',
+          truncatedOlderMessages: 0
+        }
+      };
+    }
+
+    const existingNotes = this.store.members.listNotes(freshMemberBeforeSend.id);
+    const allMembers = this.store.members.listMembers({ includeArchived: true });
+    const knownNames = allMembers.flatMap((m) => [m.displayName, ...m.aliases]);
+    const eligibleDocIds = this.getEligibleChatDocIds(freshMemberBeforeSend.id);
+    const controller = new AbortController();
+    this.activeChatNoteExtractions.set(controller, { memberId: input.memberId, threadId: input.threadId });
+    try {
+      const res = await extractHealthNotesFromChat({
+        client: authorized.data.client,
+        todayDate: formatLocalDateIso(),
+        member: {
+          relation: freshMemberBeforeSend.relation,
+          birthYear: freshMemberBeforeSend.birthYear,
+          genderContext: freshMemberBeforeSend.genderContext,
+          ...(freshMemberBeforeSend.familyContextNote ? { familyContextNote: freshMemberBeforeSend.familyContextNote } : {})
+        },
+        messages: freshRawMessages.map((m) => {
+          const citesInvalidDoc = m.role === 'assistant' && assistantMessageCitesIneligibleDoc(m.content, m.citations, eligibleDocIds);
+          return {
+            role: m.role,
+            content: citesInvalidDoc
+              ? '（此条历史回答曾引用现已失效或移出当前档案的资料，原结论已自动隔离）'
+              : m.content,
+            createdAt: m.createdAt,
+            ...(m.attachments.length > 0 ? { attachmentCount: m.attachments.length } : {})
+          };
+        }),
+        existingNotes: existingNotes.map((n) => ({
+          kind: n.kind,
+          effectiveDate: n.effectiveDate,
+          content: n.content
+        })),
+        knownNames,
+        signal: controller.signal
+      });
+
+      if (this.isShutDown || controller.signal.aborted || configRevAtStart !== this.aiConfigRevision) {
+        return fail('CHAT_NOTE_EXTRACT_ABORTED', '模型配置已切换或会话已取消，请重新提炼个人记录');
+      }
+      const freshMember = this.store.members.getMember(input.memberId);
+      if (!freshMember || freshMember.archivedAt) {
+        return fail('MEMBER_ARCHIVED', '成员档案已归档，提炼结果已忽略');
+      }
+      if (!this.store.chat.getThread(input.threadId, input.memberId)) {
+        return fail('THREAD_NOT_FOUND', '原对话已删除，提炼结果已忽略');
+      }
+
+      return {
+        ok: true,
+        data: {
+          memberId: input.memberId,
+          threadId: input.threadId,
+          modelId: res.modelId,
+          items: res.items,
+          reasonIfEmpty: res.reasonIfEmpty,
+          truncatedOlderMessages: res.truncatedOlderMessages
+        }
+      };
+    } catch (error) {
+      if (this.isShutDown || controller.signal.aborted) {
+        return fail('CHAT_NOTE_EXTRACT_ABORTED', '已取消本次提炼');
+      }
+      if (error instanceof ModelError) {
+        return fail('CHAT_NOTE_EXTRACT_FAILED', error.safeMessage, error.retryable);
+      }
+      return fail(
+        'CHAT_NOTE_EXTRACT_FAILED',
+        error instanceof Error && error.message.trim() ? error.message.trim().slice(0, 120) : '提炼个人记录失败，请稍后重试',
+        true
+      );
+    } finally {
+      this.activeChatNoteExtractions.delete(controller);
+    }
+  }
+
   private forwardSchedulerEvent(ev: SchedulerEvent): void {
     if (ev.type === 'document_updated') {
       this.onEvent?.('documentUpdated', {
@@ -1857,6 +3439,22 @@ export class V4AppService {
     this.activeAbortController = null;
     this.semanticMergeAbortController?.abort();
     this.semanticMergeAbortController = null;
+    for (const entry of this.pendingChatControllers) {
+      entry.controller.abort();
+    }
+    this.pendingChatControllers.clear();
+    for (const entry of this.pendingChatControllers) {
+      entry.controller.abort();
+    }
+    this.pendingChatControllers.clear();
+    for (const controller of this.activeChatStreams.values()) {
+      controller.abort();
+    }
+    this.activeChatStreams.clear();
+    for (const controller of this.activeChatNoteExtractions.keys()) {
+      controller.abort();
+    }
+    this.activeChatNoteExtractions.clear();
     this.store.close();
   }
 }

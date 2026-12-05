@@ -330,8 +330,14 @@ export class FactsRepositoryV4 {
     });
   }
 
-  getNormalizedLabTrends(memberId: string, opts?: { applySemanticMerges?: boolean }): LabTrendSeries[] {
-    const labs = this.getRenormalizedLabResults(memberId);
+  getNormalizedLabTrends(
+    memberId: string,
+    opts?: { applySemanticMerges?: boolean; allowedDocumentIds?: ReadonlySet<string> }
+  ): LabTrendSeries[] {
+    const rawLabs = this.getRenormalizedLabResults(memberId);
+    const labs = opts?.allowedDocumentIds
+      ? rawLabs.filter((l) => opts.allowedDocumentIds!.has(l.documentId))
+      : rawLabs;
     const baseTrends = buildNormalizedLabTrends(labs);
     if (opts?.applySemanticMerges === false) {
       return baseTrends;

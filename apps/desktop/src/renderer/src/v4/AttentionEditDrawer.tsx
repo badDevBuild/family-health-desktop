@@ -25,6 +25,7 @@ export type AttentionEditTarget =
     documentId: string;
     title: string;
     pageNumber?: number;
+    expectedMemberId?: string;
     documentStatus?: V4DocumentStatus;
     suggestedMemberId?: string | null;
     reportedSubjectName?: string | null;
@@ -261,9 +262,11 @@ function AttentionEditDrawerInner({
     onBusyChange(isBusy);
   }, [onBusyChange, isBusy]);
 
+  const expectedMemberId = target.kind === 'document_only' ? target.expectedMemberId : undefined;
+
   useEffect(() => {
     let cancelled = false;
-    void bridge.getPagePreview(docId, pageNumber).then((res) => {
+    void bridge.getPagePreview(docId, pageNumber, ...(expectedMemberId ? [expectedMemberId] : [])).then((res) => {
       if (cancelled) return;
       if (res.ok) {
         setPreviewResult({ docId, pageNumber, data: res.data, error: null });
@@ -274,7 +277,7 @@ function AttentionEditDrawerInner({
     return () => {
       cancelled = true;
     };
-  }, [bridge, docId, pageNumber, previewRetryNonce]);
+  }, [bridge, docId, pageNumber, expectedMemberId, previewRetryNonce]);
 
   useEffect(() => {
     if (confirmDelete) {

@@ -11,7 +11,9 @@ import {
   SEVERITY_HINTS
 } from '@engine';
 
-/** V4 精简 13 张表清单（用于架构红线与完整性校验） */
+export const V4_SCHEMA_VERSION = 3;
+
+/** V4 精简 15 张表清单（用于架构红线与完整性校验） */
 export const V4_TABLE_NAMES = [
   'members',
   'documents',
@@ -25,7 +27,9 @@ export const V4_TABLE_NAMES = [
   'assessment_jobs',
   'assessment_snapshots',
   'action_items',
-  'app_settings'
+  'app_settings',
+  'chat_threads',
+  'chat_messages'
 ] as const;
 
 export type V4TableName = (typeof V4_TABLE_NAMES)[number];
@@ -315,6 +319,39 @@ CREATE TABLE IF NOT EXISTS app_settings (
   value_json TEXT NOT NULL,
   updated_at TEXT NOT NULL
 ) STRICT;
+
+CREATE TABLE IF NOT EXISTS chat_threads (
+  id TEXT PRIMARY KEY,
+  member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(id, member_id)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_chat_threads_member_updated
+  ON chat_threads(member_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL,
+  member_id TEXT NOT NULL,
+  role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+  content TEXT NOT NULL DEFAULT '',
+  attachments_json TEXT NOT NULL DEFAULT '[]',
+  citations_json TEXT NOT NULL DEFAULT '[]',
+  model_id TEXT,
+  status TEXT NOT NULL CHECK(status IN ('completed', 'streaming', 'aborted', 'failed')),
+  error_message TEXT,
+  safety_flagged INTEGER NOT NULL DEFAULT 0 CHECK(safety_flagged IN (0, 1)),
+  safety_notice TEXT,
+  red_flag_detected INTEGER NOT NULL DEFAULT 0 CHECK(red_flag_detected IN (0, 1)),
+  created_at TEXT NOT NULL,
+  FOREIGN KEY (thread_id, member_id) REFERENCES chat_threads(id, member_id) ON DELETE CASCADE
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_chat_messages_thread_created
+  ON chat_messages(thread_id, created_at ASC);
 `.trim();
 }
 
@@ -327,22 +364,173 @@ function tightenFilePermissions(path: string): void {
   }
 }
 
-/** 打开并初始化 V4 精简 13 表 SQLite 数据库（启用 FK + WAL + 0o600 私密权限） */
+function quarantineOrphanChatRows(db: Database.Database): {
+  orphanThreadIds: string[];
+  mismatchMessageIds: string[];
+} {
+  // 迁表或开库时检出所有孤儿线程（所属成员已不存在）以及与成员/线程不一致的历史消息，转存隔离审计区绝不静默丢弃
+  const orphanThreads = db
+    .prepare(
+      `SELECT t.*
+      FROM chat_threads t
+      LEFT JOIN members mem ON mem.id = t.member_id
+      WHERE mem.id IS NULL`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const mismatchRows = db
+    .prepare(
+      `SELECT m.*, t.member_id AS thread_member_id
+      FROM chat_messages m
+      LEFT JOIN chat_threads t ON t.id = m.thread_id
+      LEFT JOIN members mem ON mem.id = t.member_id
+      WHERE t.id IS NULL OR mem.id IS NULL OR t.member_id != m.member_id`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  if (orphanThreads.length > 0 || mismatchRows.length > 0) {
+    const existingRow = db
+      .prepare("SELECT value_json FROM app_settings WHERE key = 'v3_chat_migration_quarantine_v4'")
+      .get() as { value_json: string } | undefined;
+    let prevItems: unknown[] = [];
+    if (existingRow) {
+      try {
+        const parsed = JSON.parse(existingRow.value_json);
+        if (Array.isArray(parsed)) prevItems = parsed;
+      } catch {
+        prevItems = [];
+      }
+    }
+    const nextQuarantine = [
+      ...prevItems,
+      {
+        migratedAt: new Date().toISOString(),
+        reason: 'v2_to_v3_chat_fk_quarantine',
+        orphanThreads,
+        rows: mismatchRows
+      }
+    ];
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES (?, ?, ?)'
+    ).run('v3_chat_migration_quarantine_v4', JSON.stringify(nextQuarantine), new Date().toISOString());
+  }
+
+  return {
+    orphanThreadIds: orphanThreads
+      .filter((t): t is Record<string, unknown> & { id: string } => typeof t.id === 'string')
+      .map((t) => t.id),
+    mismatchMessageIds: mismatchRows
+      .filter((r): r is Record<string, unknown> & { id: string } => typeof r.id === 'string')
+      .map((r) => r.id)
+  };
+}
+
+function migrateChatTablesToCompositeForeignKey(db: Database.Database): void {
+  const fkInfo = db.prepare('PRAGMA foreign_key_list(chat_messages)').all() as Array<{ table: string; from: string }>;
+  const threadFkCols = fkInfo.filter((row) => row.table === 'chat_threads');
+  const hasCompositeThreadFk = threadFkCols.some((row) => row.from === 'member_id');
+  if (hasCompositeThreadFk) {
+    return;
+  }
+
+  quarantineOrphanChatRows(db);
+
+  db.exec(`
+    CREATE TABLE chat_threads_v3_new (
+      id TEXT PRIMARY KEY,
+      member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(id, member_id)
+    ) STRICT;
+
+    INSERT INTO chat_threads_v3_new (id, member_id, title, created_at, updated_at)
+    SELECT t.id, t.member_id, t.title, t.created_at, t.updated_at
+    FROM chat_threads t
+    INNER JOIN members mem ON mem.id = t.member_id;
+
+    CREATE TABLE chat_messages_v3_new (
+      id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL,
+      member_id TEXT NOT NULL,
+      role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+      content TEXT NOT NULL DEFAULT '',
+      attachments_json TEXT NOT NULL DEFAULT '[]',
+      citations_json TEXT NOT NULL DEFAULT '[]',
+      model_id TEXT,
+      status TEXT NOT NULL CHECK(status IN ('completed', 'streaming', 'aborted', 'failed')),
+      error_message TEXT,
+      safety_flagged INTEGER NOT NULL DEFAULT 0 CHECK(safety_flagged IN (0, 1)),
+      safety_notice TEXT,
+      red_flag_detected INTEGER NOT NULL DEFAULT 0 CHECK(red_flag_detected IN (0, 1)),
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (thread_id, member_id) REFERENCES chat_threads_v3_new(id, member_id) ON DELETE CASCADE
+    ) STRICT;
+
+    INSERT INTO chat_messages_v3_new (
+      id, thread_id, member_id, role, content, attachments_json, citations_json,
+      model_id, status, error_message, safety_flagged, safety_notice, red_flag_detected, created_at
+    )
+    SELECT
+      m.id, m.thread_id, t.member_id, m.role, m.content, m.attachments_json, m.citations_json,
+      m.model_id, m.status, m.error_message, m.safety_flagged, m.safety_notice, m.red_flag_detected, m.created_at
+    FROM chat_messages m
+    INNER JOIN chat_threads_v3_new t ON t.id = m.thread_id AND t.member_id = m.member_id;
+
+    DROP TABLE chat_messages;
+    DROP TABLE chat_threads;
+    ALTER TABLE chat_threads_v3_new RENAME TO chat_threads;
+    ALTER TABLE chat_messages_v3_new RENAME TO chat_messages;
+
+    CREATE INDEX IF NOT EXISTS idx_chat_threads_member_updated
+      ON chat_threads(member_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_chat_messages_thread_created
+      ON chat_messages(thread_id, created_at ASC);
+  `);
+}
+
+/** 打开并初始化 V4 精简 15 表 SQLite 数据库（启用 FK + WAL + 0o600 私密权限，严格守护版本迁移） */
 export function openV4Database(dbPath: string): Database.Database {
   mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
   const db = new Database(dbPath);
   tightenFilePermissions(dbPath);
 
-  db.pragma('foreign_keys = ON');
-  db.pragma('secure_delete = ON');
-  db.pragma('journal_mode = WAL');
-  db.pragma('synchronous = NORMAL');
-  db.pragma('busy_timeout = 5000');
+  try {
+    const existingVersion = Number(db.pragma('user_version', { simple: true }) ?? 0);
+    if (existingVersion > V4_SCHEMA_VERSION) {
+      throw new Error(`数据库结构版本（v${existingVersion}）高于当前应用支持范围（v${V4_SCHEMA_VERSION}），已拒绝写入以防降级损坏`);
+    }
 
-  const initTx = db.transaction(() => {
-    db.exec(buildV4SchemaSql());
-    db.pragma('user_version = 1');
-  });
-  initTx();
-  return db;
+    db.pragma('secure_delete = ON');
+    db.pragma('journal_mode = WAL');
+    db.pragma('synchronous = NORMAL');
+    db.pragma('busy_timeout = 5000');
+
+    // 表重建迁移期间暂关外键，提交后立即开启并全库校验
+    db.pragma('foreign_keys = OFF');
+    const initTx = db.transaction(() => {
+      db.exec(buildV4SchemaSql());
+      if (existingVersion > 0 && existingVersion < V4_SCHEMA_VERSION) {
+        migrateChatTablesToCompositeForeignKey(db);
+      } else if (existingVersion === V4_SCHEMA_VERSION) {
+        const cleaned = quarantineOrphanChatRows(db);
+        const delMsgStmt = db.prepare('DELETE FROM chat_messages WHERE id = ?');
+        for (const mid of cleaned.mismatchMessageIds) {
+          delMsgStmt.run(mid);
+        }
+        const delThreadStmt = db.prepare('DELETE FROM chat_threads WHERE id = ?');
+        for (const tid of cleaned.orphanThreadIds) {
+          delThreadStmt.run(tid);
+        }
+      }
+      db.pragma(`user_version = ${V4_SCHEMA_VERSION}`);
+    });
+    initTx();
+    db.pragma('foreign_keys = ON');
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }

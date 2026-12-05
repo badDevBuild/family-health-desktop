@@ -100,6 +100,7 @@ export type V4Result<T> =
       recipientLabel?: string;
       endpointUrl?: string;
       endpointKey?: string;
+      consentScope?: 'documents' | 'chat' | 'chat_extract';
     };
   };
 
@@ -241,6 +242,96 @@ export const v4AiSaveAndTestInputSchema = z
     }
   });
 export type V4AiSaveAndTestInput = z.infer<typeof v4AiSaveAndTestInputSchema>;
+
+/** 聊天发送接口仅接受前端编码/选图转换后的受限 data URL，禁止渲染层直传本机任意文件路径 */
+export const v4ChatAttachmentInputSchema = z.object({
+  kind: z.literal('data_url'),
+  dataUrl: z.string().trim().min(20).max(20_000_000),
+  displayName: z.string().trim().min(1).max(200).optional()
+});
+export type V4ChatAttachmentInput = z.infer<typeof v4ChatAttachmentInputSchema>;
+
+export const v4ChatThreadRefInputSchema = z.object({
+  memberId: z.string().min(1).max(120),
+  threadId: z.string().min(1).max(120)
+});
+export type V4ChatThreadRefInput = z.infer<typeof v4ChatThreadRefInputSchema>;
+
+export const v4ChatGetAttachmentInputSchema = z.object({
+  memberId: z.string().min(1).max(120),
+  threadId: z.string().min(1).max(120),
+  attachmentId: z.string().min(1).max(120)
+});
+export type V4ChatGetAttachmentInput = z.infer<typeof v4ChatGetAttachmentInputSchema>;
+
+export const v4ChatCreateThreadInputSchema = z.object({
+  memberId: z.string().min(1).max(120),
+  title: z.string().trim().min(1).max(120).optional()
+});
+export type V4ChatCreateThreadInput = z.infer<typeof v4ChatCreateThreadInputSchema>;
+
+export const MAX_CHAT_ATTACHMENTS = 10;
+
+export const v4ChatSendMessageInputSchema = z
+  .object({
+    memberId: z.string().min(1).max(120),
+    threadId: z.string().min(1).max(120).optional(),
+    text: z.string().trim().max(4_000).default(''),
+    attachments: z.array(v4ChatAttachmentInputSchema).max(MAX_CHAT_ATTACHMENTS).optional(),
+    consentAcceptedRecipient: z.string().trim().min(1).max(120).optional(),
+    consentAcceptedEndpointKey: z.string().trim().min(1).max(500).optional()
+  })
+  .superRefine((val, ctx) => {
+    if (!val.text.trim() && (!val.attachments || val.attachments.length === 0)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: '请输入问题或添加至少一张图片后再发送',
+        path: ['text']
+      });
+    }
+  });
+export type V4ChatSendMessageInput = z.infer<typeof v4ChatSendMessageInputSchema>;
+
+export const V4_EXTRACTED_NOTE_KINDS = [
+  '症状与习惯',
+  '居家自测',
+  '当前用药',
+  '既往史',
+  '过敏史'
+] as const;
+export const v4ExtractedNoteKindSchema = z.enum(V4_EXTRACTED_NOTE_KINDS);
+export type V4ExtractedNoteKind = z.infer<typeof v4ExtractedNoteKindSchema>;
+
+export const v4ChatExtractNotesInputSchema = z.object({
+  memberId: z.string().min(1).max(120),
+  threadId: z.string().min(1).max(120),
+  consentAcceptedRecipient: z.string().trim().min(1).max(120).optional(),
+  consentAcceptedEndpointKey: z.string().trim().min(1).max(500).optional()
+});
+export type V4ChatExtractNotesInput = z.infer<typeof v4ChatExtractNotesInputSchema>;
+
+export interface V4ChatExtractedNoteCandidate {
+  kind: V4ExtractedNoteKind;
+  effectiveDate: string;
+  content: string;
+  sourceMessageId?: string;
+  evidenceQuote?: string;
+}
+
+export interface V4ChatExtractNotesResult {
+  memberId: string;
+  threadId: string;
+  modelId: string;
+  items: V4ChatExtractedNoteCandidate[];
+  reasonIfEmpty: string | null;
+  truncatedOlderMessages?: number;
+}
+
+export interface V4ChatAttachmentPayload {
+  attachmentId: string;
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+  dataUrl: string;
+}
 
 export interface V4MemberSummary {
   id: string;
@@ -558,10 +649,84 @@ export interface V4BootstrapPayload {
   reduceMotion?: boolean;
 }
 
+export interface V4ChatAttachmentView {
+  id: string;
+  displayName: string;
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+  dataUrl?: string;
+}
+
+export interface V4ChatCitationView {
+  ref: string;
+  targetType: 'document_page' | 'note';
+  documentId?: string;
+  pageNumber?: number;
+  noteId?: string;
+  label: string;
+  provenanceOnly?: boolean;
+}
+
+export interface V4ChatMessageView {
+  id: string;
+  threadId: string;
+  memberId: string;
+  role: 'user' | 'assistant';
+  content: string;
+  contentMasked?: boolean;
+  attachments: V4ChatAttachmentView[];
+  citations: V4ChatCitationView[];
+  modelId: string | null;
+  status: 'completed' | 'streaming' | 'aborted' | 'failed';
+  errorMessage: string | null;
+  safetyFlagged: boolean;
+  safetyNotice: string | null;
+  redFlagDetected: boolean;
+  createdAt: string;
+}
+
+export interface V4ChatThreadSummary {
+  id: string;
+  memberId: string;
+  title: string;
+  messageCount: number;
+  lastPreview: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface V4ChatThreadDetail {
+  thread: V4ChatThreadSummary;
+  messages: V4ChatMessageView[];
+  isStreaming: boolean;
+}
+
+export interface V4ChatSendAck {
+  thread: V4ChatThreadSummary;
+  userMessage: V4ChatMessageView;
+  assistantMessage: V4ChatMessageView;
+}
+
+export interface V4PickedChatImage {
+  displayName: string;
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+  dataUrl: string;
+}
+
+export interface V4ChatStreamEventPayload {
+  memberId: string;
+  threadId: string;
+  messageId: string;
+  phase: 'delta' | 'completed' | 'aborted' | 'failed';
+  deltaText?: string;
+  message?: V4ChatMessageView;
+  threadTitle?: string;
+}
+
 export interface V4EventPayloadMap {
   documentUpdated: { documentId: string; memberId: string | null; status: V4DocumentStatus };
   jobUpdated: { kind: 'extract' | 'assess'; jobId: string; targetId: string; status: V4JobStatus; errorCode?: string };
   assessmentUpdated: { memberId: string; status: 'published' | 'failed'; version?: number; errorCode?: string };
+  chatStreamEvent: V4ChatStreamEventPayload;
 }
 
 export interface HealthDesktopV4Bridge {
@@ -579,13 +744,23 @@ export interface HealthDesktopV4Bridge {
   reassignDocument(input: V4DocumentsReassignInput): Promise<V4Result<{ reusedChunks: boolean; status: V4DocumentStatus }>>;
   setDocumentExcluded(documentId: string, excluded: boolean): Promise<V4Result<{ documentId: string; excluded: boolean }>>;
   deleteDocument(documentId: string): Promise<V4Result<{ deleted: boolean }>>;
-  getPagePreview(documentId: string, pageNumber?: number): Promise<V4Result<V4PagePreviewPayload>>;
+  getPagePreview(documentId: string, pageNumber?: number, expectedMemberId?: string): Promise<V4Result<V4PagePreviewPayload>>;
   updateFact(input: V4FactsUpdateInput): Promise<V4Result<{ updated: boolean }>>;
   updateAction(input: V4ActionUpdateInput): Promise<V4Result<V4ActionItemView>>;
   processAll(input?: V4QueueProcessAllInput): Promise<V4Result<V4ProcessAllResult>>;
   getAiSettings(): Promise<V4Result<V4AiSettingsView>>;
   saveAndTestAiSettings(input: V4AiSaveAndTestInput): Promise<V4Result<V4AiSettingsView>>;
+  listChatThreads(memberId: string): Promise<V4Result<V4ChatThreadSummary[]>>;
+  getChatThread(input: V4ChatThreadRefInput): Promise<V4Result<V4ChatThreadDetail>>;
+  createChatThread(input: V4ChatCreateThreadInput): Promise<V4Result<V4ChatThreadSummary>>;
+  deleteChatThread(input: V4ChatThreadRefInput): Promise<V4Result<{ deleted: boolean }>>;
+  sendChatMessage(input: V4ChatSendMessageInput): Promise<V4Result<V4ChatSendAck>>;
+  abortChatStream(input: V4ChatThreadRefInput): Promise<V4Result<{ aborted: boolean }>>;
+  pickChatImages(): Promise<V4Result<V4PickedChatImage[]>>;
+  getChatAttachment(input: V4ChatGetAttachmentInput): Promise<V4Result<V4ChatAttachmentPayload>>;
+  extractChatNotes(input: V4ChatExtractNotesInput): Promise<V4Result<V4ChatExtractNotesResult>>;
   onDocumentUpdated(listener: (payload: V4EventPayloadMap['documentUpdated']) => void): () => void;
   onJobUpdated(listener: (payload: V4EventPayloadMap['jobUpdated']) => void): () => void;
   onAssessmentUpdated(listener: (payload: V4EventPayloadMap['assessmentUpdated']) => void): () => void;
+  onChatStreamEvent(listener: (payload: V4EventPayloadMap['chatStreamEvent']) => void): () => void;
 }

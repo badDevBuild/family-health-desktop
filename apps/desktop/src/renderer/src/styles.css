@@ -56,6 +56,11 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 }
 
 .app-shell { display: grid; grid-template-columns: 244px minmax(0, 1fr); height: 100vh; background: var(--warm-50); }
+@media (min-width: 1120px) {
+  .app-shell.has-chat-open {
+    grid-template-columns: 244px minmax(0, 1fr) 416px;
+  }
+}
 .sidebar { height: 100vh; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; padding: 24px 16px 16px; border-right: 1px solid var(--warm-200); background: #fff; }
 .brand { height: 52px; display: flex; align-items: center; gap: 11px; padding: 0 10px; }
 .brand__mark { width: 40px; height: 40px; flex: 0 0 auto; display: grid; place-items: center; border-radius: 12px; color: var(--primary-dark); background: var(--primary-light); }

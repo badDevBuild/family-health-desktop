@@ -4,6 +4,11 @@ import type {
   HealthDesktopV4Bridge,
   V4ActionUpdateInput,
   V4AiSaveAndTestInput,
+  V4ChatCreateThreadInput,
+  V4ChatExtractNotesInput,
+  V4ChatGetAttachmentInput,
+  V4ChatSendMessageInput,
+  V4ChatThreadRefInput,
   V4DocumentsImportPathsInput,
   V4DocumentsReassignInput,
   V4EventPayloadMap,
@@ -58,16 +63,30 @@ export const desktopV4Bridge: HealthDesktopV4Bridge = {
   setDocumentExcluded: (documentId: string, excluded: boolean) =>
     ipcRenderer.invoke(V4_IPC_CHANNELS.documentsSetExcluded, { documentId, excluded }),
   deleteDocument: (documentId: string) => ipcRenderer.invoke(V4_IPC_CHANNELS.documentsDelete, documentId),
-  getPagePreview: (documentId: string, pageNumber?: number) =>
-    ipcRenderer.invoke(V4_IPC_CHANNELS.documentsPagePreview, { documentId, pageNumber }),
+  getPagePreview: (documentId: string, pageNumber?: number, expectedMemberId?: string) =>
+    ipcRenderer.invoke(V4_IPC_CHANNELS.documentsPagePreview, {
+      documentId,
+      pageNumber,
+      ...(expectedMemberId ? { expectedMemberId } : {})
+    }),
   updateFact: (input: V4FactsUpdateInput) => ipcRenderer.invoke(V4_IPC_CHANNELS.factsUpdate, input),
   updateAction: (input: V4ActionUpdateInput) => ipcRenderer.invoke(V4_IPC_CHANNELS.actionsUpdate, input),
   processAll: (input?: V4QueueProcessAllInput) => ipcRenderer.invoke(V4_IPC_CHANNELS.queueProcessAll, input ?? {}),
   getAiSettings: () => ipcRenderer.invoke(V4_IPC_CHANNELS.aiGetSettings),
   saveAndTestAiSettings: (input: V4AiSaveAndTestInput) => ipcRenderer.invoke(V4_IPC_CHANNELS.aiSaveAndTest, input),
+  listChatThreads: (memberId: string) => ipcRenderer.invoke(V4_IPC_CHANNELS.chatListThreads, memberId),
+  getChatThread: (input: V4ChatThreadRefInput) => ipcRenderer.invoke(V4_IPC_CHANNELS.chatGetThread, input),
+  createChatThread: (input: V4ChatCreateThreadInput) => ipcRenderer.invoke(V4_IPC_CHANNELS.chatCreateThread, input),
+  deleteChatThread: (input: V4ChatThreadRefInput) => ipcRenderer.invoke(V4_IPC_CHANNELS.chatDeleteThread, input),
+  sendChatMessage: (input: V4ChatSendMessageInput) => ipcRenderer.invoke(V4_IPC_CHANNELS.chatSendMessage, input),
+  abortChatStream: (input: V4ChatThreadRefInput) => ipcRenderer.invoke(V4_IPC_CHANNELS.chatAbortStream, input),
+  pickChatImages: () => ipcRenderer.invoke(V4_IPC_CHANNELS.chatPickImages),
+  getChatAttachment: (input: V4ChatGetAttachmentInput) => ipcRenderer.invoke(V4_IPC_CHANNELS.chatGetAttachment, input),
+  extractChatNotes: (input: V4ChatExtractNotesInput) => ipcRenderer.invoke(V4_IPC_CHANNELS.chatExtractNotes, input),
   onDocumentUpdated: (listener) => subscribeEvent<'documentUpdated'>(V4_EVENT_CHANNELS.documentUpdated, listener),
   onJobUpdated: (listener) => subscribeEvent<'jobUpdated'>(V4_EVENT_CHANNELS.jobUpdated, listener),
-  onAssessmentUpdated: (listener) => subscribeEvent<'assessmentUpdated'>(V4_EVENT_CHANNELS.assessmentUpdated, listener)
+  onAssessmentUpdated: (listener) => subscribeEvent<'assessmentUpdated'>(V4_EVENT_CHANNELS.assessmentUpdated, listener),
+  onChatStreamEvent: (listener) => subscribeEvent<'chatStreamEvent'>(V4_EVENT_CHANNELS.chatStreamEvent, listener)
 };
 
 contextBridge.exposeInMainWorld('healthDesktopV4', desktopV4Bridge);

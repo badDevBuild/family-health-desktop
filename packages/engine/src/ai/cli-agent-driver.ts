@@ -15,6 +15,8 @@ import { z } from 'zod';
 import { parseStructuredJson } from '../contracts.js';
 import {
   ModelError,
+  type ChatStreamRequest,
+  type ChatStreamResponse,
   type ConnectionCheckResult,
   type ModelClient,
   type ModelErrorCode,
@@ -1342,6 +1344,13 @@ function buildCombinedPrompt(
   return parts.join('\n\n');
 }
 
+const UNSAFE_ARGV_PROMPT_CLIS = new Set<V4CliProviderId>(['kimi', 'iflow', 'codebuddy']);
+
+/** 判断本机 CLI 是否支持通过 stdin/受保护路径传递健康对话（避免健康隐私进入命令行参数 argv） */
+export function isCliChatInputSafe(cliId: V4CliProviderId): boolean {
+  return !UNSAFE_ARGV_PROMPT_CLIS.has(cliId);
+}
+
 /** 为 9 款 CLI 精确构造命令参数、stdin 文本与独立输出文件路径 */
 export function buildCliCommandSpec(params: {
   cliId: V4CliProviderId;
@@ -1948,9 +1957,33 @@ export function unwrapCliOutput(params: {
     }
 
     case 'opencode': {
+      const OPENCODE_TEXT_EVENT_TYPES = new Set([
+        'text',
+        'message',
+        'assistant',
+        'text_delta',
+        'output_text'
+      ]);
+      const OPENCODE_NON_TEXT_EVENT_TYPES = new Set([
+        'step_start',
+        'step_finish',
+        'reasoning',
+        'thinking',
+        'reasoning_delta',
+        'thinking_delta',
+        'thought',
+        'tool_use',
+        'tool_call',
+        'tool_result',
+        'status',
+        'done',
+        'system',
+        'metadata'
+      ]);
       const lines = cleanStdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
       const textChunks: string[] = [];
       let parsedNdjsonLineCount = 0;
+      let sawNdjsonEvent = false;
 
       for (const line of lines) {
         if (!line.startsWith('{')) continue;
@@ -1964,7 +1997,25 @@ export function unwrapCliOutput(params: {
           continue;
         }
 
-        if (obj.type === 'error' || obj.error) {
+        const topType = typeof obj.type === 'string' ? obj.type.toLowerCase() : '';
+        const hasEnvelopeErrorValue = (typeof obj.error === 'string' && obj.error.trim().length > 0)
+          || (obj.error !== null && typeof obj.error === 'object' && !Array.isArray(obj.error));
+        const OPENCODE_ERROR_ENVELOPE_KEYS = new Set([
+          'error',
+          'message',
+          'code',
+          'status',
+          'details',
+          'timestamp',
+          'sessionID',
+          'session_id',
+          'data'
+        ]);
+        const isErrorEnvelope = topType === 'error'
+          || obj.is_error === true
+          || ((OPENCODE_TEXT_EVENT_TYPES.has(topType) || OPENCODE_NON_TEXT_EVENT_TYPES.has(topType)) && hasEnvelopeErrorValue)
+          || (!topType && hasEnvelopeErrorValue && Object.keys(obj).every((k) => OPENCODE_ERROR_ENVELOPE_KEYS.has(k)));
+        if (isErrorEnvelope) {
           const errDetail = coerceEnvelopeFieldToText(obj.error ?? obj.message) ?? line;
           throw classifyCliFailure({
             preset,
@@ -1974,9 +2025,25 @@ export function unwrapCliOutput(params: {
           });
         }
 
+        if (OPENCODE_NON_TEXT_EVENT_TYPES.has(topType)) {
+          sawNdjsonEvent = true;
+          continue;
+        }
+        if (OPENCODE_TEXT_EVENT_TYPES.has(topType)) {
+          sawNdjsonEvent = true;
+        } else {
+          continue;
+        }
+
         const part = obj.part;
-        if (part && typeof part === 'object' && typeof (part as Record<string, unknown>).text === 'string') {
-          textChunks.push((part as Record<string, unknown>).text as string);
+        if (part && typeof part === 'object') {
+          const partObj = part as Record<string, unknown>;
+          const partType = typeof partObj.type === 'string' ? partObj.type.toLowerCase() : '';
+          if (partType === 'text' && typeof partObj.text === 'string') {
+            textChunks.push(partObj.text);
+          } else if (!partType && typeof partObj.text === 'string') {
+            textChunks.push(partObj.text);
+          }
         } else if (typeof obj.text === 'string') {
           textChunks.push(obj.text);
         } else if (typeof obj.delta === 'string') {
@@ -1990,7 +2057,7 @@ export function unwrapCliOutput(params: {
         }
       }
 
-      if (parsedNdjsonLineCount > 0 && textChunks.length > 0) {
+      if (parsedNdjsonLineCount > 0 && (textChunks.length > 0 || sawNdjsonEvent)) {
         return { text: textChunks.join(''), inputTokens: null, outputTokens: null };
       }
       return { text: cleanStdout, inputTokens: null, outputTokens: null };
@@ -2265,6 +2332,14 @@ export class CliAgentModelClient implements ModelClient {
     let httpCallsMade = 0;
 
     req.beforeSend?.();
+    if (req.purpose === 'chat_note' && !isCliChatInputSafe(this.preset.id)) {
+      throw new ModelError({
+        code: 'fatal',
+        retryable: false,
+        safeMessage: `${this.preset.label} 暂仅支持命令行参数传参，为避免健康对话暴露于进程参数已禁止用于对话提炼，请切换 Codex / Claude / Gemini / Antigravity 或 HTTP API`,
+        httpCallsMade
+      });
+    }
     if (req.signal?.aborted) {
       throw new ModelError({
         code: 'fatal',
@@ -2386,6 +2461,149 @@ export class CliAgentModelClient implements ModelClient {
           });
         }
       }
+    } finally {
+      await rm(tempWorkDir, { recursive: true, force: true });
+    }
+  }
+
+  async streamChat(req: ChatStreamRequest): Promise<ChatStreamResponse> {
+    const startAt = Date.now();
+    const effectiveModel = req.modelOverride?.trim() || this.configuredModel;
+    const displayModelId = effectiveModel || 'default';
+    let httpCallsMade = 0;
+
+    if (!isCliChatInputSafe(this.preset.id)) {
+      throw new ModelError({
+        code: 'fatal',
+        retryable: false,
+        safeMessage: `${this.preset.label} 暂仅支持命令行参数传入提问，为避免健康档案暴露于本机进程列表已关闭健康对话入口；请切换 Codex / Claude / Gemini / Antigravity / Qwen CLI 或 HTTP API`,
+        httpCallsMade
+      });
+    }
+    if (req.signal?.aborted) {
+      throw new ModelError({
+        code: 'fatal',
+        retryable: false,
+        safeMessage: '对话生成已停止',
+        httpCallsMade
+      });
+    }
+
+    const resolved = await this.resolveExecutableOrThrow(httpCallsMade);
+    const totalBudgetMs = req.timeouts?.totalMs ?? this.config.defaultTimeouts?.totalMs ?? DEFAULT_CLI_TOTAL_MS;
+    const augmentedEnv = buildAugmentedCliEnv(
+      this.config.env ?? this.config.resolveOptions?.env ?? process.env,
+      {
+        cliId: this.preset.id,
+        ...(this.config.resolveOptions?.platform ? { platform: this.config.resolveOptions.platform } : {}),
+        ...(this.config.resolveOptions?.homeDir ? { homeDir: this.config.resolveOptions.homeDir } : {}),
+        ...(this.config.resolveOptions?.readdirSyncImpl
+          ? { readdirSyncImpl: this.config.resolveOptions.readdirSyncImpl }
+          : {})
+      }
+    );
+
+    // 优先为最新带图轮次分配上限 10 张额度，再严格按时间从旧到新分配稳定 [附图 N] 序号与暂存路径顺序
+    const userImgIndices: number[] = [];
+    for (let i = 0; i < req.messages.length; i += 1) {
+      const turn = req.messages[i];
+      if (turn?.role === 'user' && turn.images && turn.images.length > 0) {
+        userImgIndices.push(i);
+      }
+    }
+    const keptImagesByTurn = new Map<number, ModelImageInput[]>();
+    let budget = 10;
+    for (let k = userImgIndices.length - 1; k >= 0 && budget > 0; k -= 1) {
+      const idx = userImgIndices[k]!;
+      const imgs = req.messages[idx]!.images ?? [];
+      const take = Math.min(imgs.length, budget);
+      if (take > 0) {
+        keptImagesByTurn.set(idx, imgs.slice(0, take));
+        budget -= take;
+      }
+    }
+
+    const allImages: ModelImageInput[] = [];
+    const turnImgLabels = new Map<number, string[]>();
+    for (let i = 0; i < req.messages.length; i += 1) {
+      const imgs = keptImagesByTurn.get(i);
+      if (!imgs || imgs.length === 0) continue;
+      const labels: string[] = [];
+      for (const img of imgs) {
+        allImages.push(img);
+        labels.push(`附图 ${allImages.length}`);
+      }
+      turnImgLabels.set(i, labels);
+    }
+
+    const transcriptLines: string[] = [];
+    for (let i = 0; i < req.messages.length; i += 1) {
+      const turn = req.messages[i]!;
+      const isLastUser = i === req.messages.length - 1 && turn.role === 'user';
+      const label = turn.role === 'assistant' ? '[健康助手]' : (isLastUser ? '[用户当前提问]' : '[用户历史提问]');
+      const baseBody = turn.content.trim();
+      const attachedLabels = turnImgLabels.get(i);
+      const imgSuffix = attachedLabels && attachedLabels.length > 0
+        ? `（附带图片：${attachedLabels.join('、')}）`
+        : '';
+      const body = baseBody ? `${baseBody}${imgSuffix}` : imgSuffix;
+      if (body) {
+        transcriptLines.push(`${label}\n${body}`);
+      }
+    }
+    const userPrompt = transcriptLines.join('\n\n') || '[用户当前提问]\n请结合我的健康档案解答。';
+
+    const tempWorkDir = await mkdtemp(join(tmpdir(), 'fh-cli-chat-'));
+    try {
+      try {
+        await chmod(tempWorkDir, 0o700);
+      } catch {
+        // 非 POSIX 环境忽略 chmod
+      }
+
+      const stagedPaths = await stageImagesIntoIsolatedDir(tempWorkDir, allImages);
+      httpCallsMade += 1;
+
+      const outFile = this.preset.id === 'codex'
+        ? join(tempWorkDir, 'codex-chat-out.txt')
+        : undefined;
+      const spec = buildCliCommandSpec({
+        cliId: this.preset.id,
+        model: effectiveModel,
+        systemPrompt: req.systemPrompt,
+        userPrompt,
+        tempWorkDir,
+        stagedPaths,
+        totalMs: totalBudgetMs,
+        ...(outFile ? { outFile } : {})
+      });
+
+      const result = await this.spawnCliOnce({
+        execPath: resolved.executablePath,
+        spec,
+        tempWorkDir,
+        augmentedEnv,
+        totalMs: totalBudgetMs,
+        startAt,
+        ...(req.signal ? { signal: req.signal } : {}),
+        ...(req.onProgress ? { onProgress: req.onProgress } : {}),
+        httpCallsMade
+      });
+
+      const cleanText = result.text.trim();
+      if (cleanText) {
+        req.onDelta?.(cleanText);
+      }
+      return {
+        text: cleanText,
+        modelId: displayModelId,
+        latencyMs: Date.now() - startAt,
+        httpCallsMade,
+        usage: {
+          inputTokens: result.inputTokens,
+          outputTokens: result.outputTokens
+        }
+      };
     } finally {
       await rm(tempWorkDir, { recursive: true, force: true });
     }

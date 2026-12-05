@@ -32,6 +32,7 @@ export interface SystemsDetailTabProps {
   onSelectSystem(systemId: string): void;
   onOpenEditDrawer(target: AttentionEditTarget): void;
   onTriggerAssessment(): void;
+  onAskAiAboutMetric?(metricName: string): void;
 }
 
 interface SystemSlot {
@@ -62,7 +63,8 @@ export function SystemsDetailTab({
   onDidFocusHeading,
   onSelectSystem,
   onOpenEditDrawer,
-  onTriggerAssessment
+  onTriggerAssessment,
+  onAskAiAboutMetric
 }: SystemsDetailTabProps) {
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const detailHeadingRef = useRef<HTMLHeadingElement | null>(null);
@@ -334,18 +336,30 @@ export function SystemsDetailTab({
                 const latestLab = findSourceLabForPoint(last, series);
                 return (
                   <article key={series.seriesKey} className="v4-chart-card">
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <strong style={{ fontSize: 16 }}>{series.displayName}</strong>
-                      {latestLab && (
-                        <button
-                          type="button"
-                          className="text-button"
-                          style={{ fontSize: 14 }}
-                          onClick={() => onOpenEditDrawer({ kind: 'lab_result', item: latestLab })}
-                        >
-                          {latestLab.needsAttention ? '核对原图' : '查看/修改'}
-                        </button>
-                      )}
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                        {onAskAiAboutMetric && (
+                          <button
+                            type="button"
+                            className="text-button"
+                            style={{ fontSize: 13.5 }}
+                            onClick={() => onAskAiAboutMetric(series.displayName)}
+                          >
+                            <Sparkles size={14} /> 问问 AI
+                          </button>
+                        )}
+                        {latestLab && (
+                          <button
+                            type="button"
+                            className="text-button"
+                            style={{ fontSize: 14 }}
+                            onClick={() => onOpenEditDrawer({ kind: 'lab_result', item: latestLab })}
+                          >
+                            {latestLab.needsAttention ? '核对原图' : '查看/修改'}
+                          </button>
+                        )}
+                      </div>
                     </div>
                     <ReferenceRangeGauge series={series} />
                     <TrendLineChart

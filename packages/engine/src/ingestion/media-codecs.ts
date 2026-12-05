@@ -212,7 +212,10 @@ export async function detectInput(displayName: string, bytes: Uint8Array): Promi
   };
 }
 
-function openValidatedHeic(bytes: Uint8Array): {
+function openValidatedHeic(
+  bytes: Uint8Array,
+  maxPixels?: number
+): {
   decoder: { decode(bytes: Uint8Array): HeifDecodedImage[] };
   images: HeifDecodedImage[];
   metadata: Array<{ imageIndex: number; width: number; height: number }>;
@@ -221,6 +224,9 @@ function openValidatedHeic(bytes: Uint8Array): {
   const decoder = new libheif.HeifDecoder();
   const images = decoder.decode(Uint8Array.from(bytes));
   if (images.length === 0) throw new Error('HEIC_DECODE_FAILED');
+  const effectiveMaxPixels = maxPixels !== undefined
+    ? Math.min(maxPixels, INGESTION_LIMITS.maxImagePixels)
+    : INGESTION_LIMITS.maxImagePixels;
   try {
     if (images.length > INGESTION_LIMITS.maxHeicImages) throw new Error('HEIC_IMAGE_COUNT_LIMIT_EXCEEDED');
     let totalPixels = 0;
@@ -229,7 +235,7 @@ function openValidatedHeic(bytes: Uint8Array): {
       const height = image.get_height();
       const pixels = width * height;
       if (!Number.isSafeInteger(pixels) || width <= 0 || height <= 0) throw new Error('IMAGE_DIMENSIONS_UNAVAILABLE');
-      if (pixels > INGESTION_LIMITS.maxImagePixels) throw new Error('IMAGE_PIXEL_LIMIT_EXCEEDED');
+      if (pixels > effectiveMaxPixels) throw new Error('IMAGE_PIXEL_LIMIT_EXCEEDED');
       totalPixels += pixels;
       if (totalPixels > INGESTION_LIMITS.maxHeicTotalPixels) throw new Error('HEIC_TOTAL_PIXEL_LIMIT_EXCEEDED');
       return { imageIndex: index + 1, width, height };
@@ -241,8 +247,8 @@ function openValidatedHeic(bytes: Uint8Array): {
   }
 }
 
-function inspectHeicImages(bytes: Uint8Array): Array<{ imageIndex: number; width: number; height: number }> {
-  const opened = openValidatedHeic(bytes);
+function inspectHeicImages(bytes: Uint8Array, maxPixels?: number): Array<{ imageIndex: number; width: number; height: number }> {
+  const opened = openValidatedHeic(bytes, maxPixels);
   try {
     return opened.metadata;
   } finally {
@@ -254,14 +260,15 @@ export async function renderHeicImagesToPngs(input: {
   bytes: Uint8Array;
   outputDirectory: string;
   imageIndexes?: number[];
+  maxPixels?: number;
 }): Promise<RenderedHeicImage[]> {
   mkdirSync(input.outputDirectory, { recursive: true, mode: 0o700 });
   const selected = input.imageIndexes ? new Set(input.imageIndexes) : null;
-  const metadata = inspectHeicImages(input.bytes);
+  const metadata = inspectHeicImages(input.bytes, input.maxPixels);
   if (selected && [...selected].some((index) => !Number.isInteger(index) || index < 1 || index > metadata.length)) {
     throw new Error('HEIC_IMAGE_INDEX_INVALID');
   }
-  const opened = openValidatedHeic(input.bytes);
+  const opened = openValidatedHeic(input.bytes, input.maxPixels);
   const rendered: RenderedHeicImage[] = [];
   try {
     for (const [index, image] of opened.images.entries()) {

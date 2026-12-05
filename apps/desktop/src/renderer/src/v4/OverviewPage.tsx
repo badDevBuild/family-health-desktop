@@ -79,7 +79,9 @@ export interface OverviewPageProps {
   onTriggerAssessment(): void;
   onOpenEditDrawer(target: AttentionEditTarget): void;
   onOpenDocuments(): void;
+  onAskAiAboutMetric?(metricName: string): void;
   onToast?(message: string): void;
+  focusNoteRequest?: { id: number; memberId: string; noteId: string } | null;
 }
 
 function selectHighlightTrends(trends: readonly V4LabTrendSeriesView[]): V4LabTrendSeriesView[] {
@@ -130,7 +132,9 @@ export function OverviewPage({
   onTriggerAssessment,
   onOpenEditDrawer,
   onOpenDocuments,
-  onToast
+  onAskAiAboutMetric,
+  onToast,
+  focusNoteRequest
 }: OverviewPageProps) {
   const snap = overview.publishedAssessment;
   const sortedSystems = mergeAssessmentSystems(snap?.systems ?? []).sort((a, b) => {
@@ -170,6 +174,34 @@ export function OverviewPage({
   const [savingNote, setSavingNote] = useState(false);
   const [pendingDeleteNote, setPendingDeleteNote] = useState<{ memberId: string; noteId: string } | null>(null);
   const [deletingNoteId, setDeletingNoteId] = useState<string | null>(null);
+  const [appliedFocusNoteReqId, setAppliedFocusNoteReqId] = useState<number | null>(null);
+  const [highlightedNote, setHighlightedNote] = useState<{ memberId: string; noteId: string } | null>(null);
+  const noteCardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+
+  if (focusNoteRequest && focusNoteRequest.memberId === overview.member.id && focusNoteRequest.id !== appliedFocusNoteReqId) {
+    setAppliedFocusNoteReqId(focusNoteRequest.id);
+    setFactTabChoice({ memberId: overview.member.id, tab: 'notes' });
+    setHighlightedNote({ memberId: overview.member.id, noteId: focusNoteRequest.noteId });
+  }
+
+  useEffect(() => {
+    if (!highlightedNote || highlightedNote.memberId !== overview.member.id) return undefined;
+    const targetId = highlightedNote.noteId;
+    const targetMemberId = highlightedNote.memberId;
+    const raf = window.requestAnimationFrame(() => {
+      const el = noteCardRefs.current.get(targetId);
+      if (el) {
+        scrollIntoViewSafe(el);
+      }
+    });
+    const timer = window.setTimeout(() => {
+      setHighlightedNote((cur) => (cur && cur.memberId === targetMemberId && cur.noteId === targetId ? null : cur));
+    }, 4200);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
+  }, [highlightedNote, overview.member.id, overview.notes]);
 
   useEffect(() => {
     const el = shellRef.current;
@@ -556,6 +588,7 @@ export function OverviewPage({
             onSelectSystem={(sid) => setSelectedSystem({ memberId: overview.member.id, systemId: sid })}
             onOpenEditDrawer={onOpenEditDrawer}
             onTriggerAssessment={onTriggerAssessment}
+            {...(onAskAiAboutMetric ? { onAskAiAboutMetric } : {})}
           />
         </div>
       )}
@@ -740,11 +773,23 @@ export function OverviewPage({
               <div className="v4-charts-2col">
                 {highlightTrends.map((series) => (
                   <article key={series.seriesKey} className="v4-chart-card">
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <strong style={{ fontSize: 16 }}>{series.displayName}</strong>
-                      <span style={{ fontSize: 13, color: 'var(--warm-600)' }}>
-                        {series.points.length} 次记录
-                      </span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <span style={{ fontSize: 13, color: 'var(--warm-600)' }}>
+                          {series.points.length} 次记录
+                        </span>
+                        {onAskAiAboutMetric && (
+                          <button
+                            type="button"
+                            className="text-button"
+                            style={{ fontSize: 13.5 }}
+                            onClick={() => onAskAiAboutMetric(series.displayName)}
+                          >
+                            <Sparkles size={14} /> 问问 AI
+                          </button>
+                        )}
+                      </div>
                     </div>
                     <ReferenceRangeGauge series={series} />
                     <TrendLineChart
@@ -1082,8 +1127,20 @@ export function OverviewPage({
                     {overview.notes.map((n) => {
                       const confirmOpen = pendingDeleteNoteId === n.id;
                       const isDeletingThis = deletingNoteId === n.id;
+                      const isHighlighted = highlightedNote?.memberId === overview.member.id && highlightedNote.noteId === n.id;
                       return (
-                        <div key={n.id} className="v4-soft-surface" style={{ display: 'grid', gap: 8 }}>
+                        <div
+                          key={n.id}
+                          ref={(node) => {
+                            if (node) {
+                              noteCardRefs.current.set(n.id, node);
+                            } else {
+                              noteCardRefs.current.delete(n.id);
+                            }
+                          }}
+                          className={`v4-soft-surface${isHighlighted ? ' v4-note-highlight' : ''}`}
+                          style={{ display: 'grid', gap: 8 }}
+                        >
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
                             <div className="button-row" style={{ alignItems: 'center' }}>
                               <span className="v4-pill v4-pill--info">{n.kind}</span>
