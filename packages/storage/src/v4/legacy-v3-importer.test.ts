@@ -1,8 +1,8 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { importLegacyV3Database, openV4HealthStore, type LegacyV3ImportReceipt } from './index.js';
 
 const tempDirs: string[] = [];
@@ -331,19 +331,21 @@ describe('V3 -> V4 零丢失升级迁入器（冷备份、零拷贝 Vault 与幂
         walStore.close();
       }
 
-      // 若源库含活跃 WAL 且 VACUUM INTO 失败（如冷备份目录只读），必须整批失败中止，绝不降级拼接 .db/-wal 写入部分迁入
+      // 若源库含活跃 WAL 且 VACUUM INTO 失败（如临时备份文件占位冲突），必须整批失败中止，绝不降级拼接 .db/-wal 写入部分迁入
       const failBackupDir = join(dir, 'ro-backup-dir');
       mkdirSync(failBackupDir, { recursive: true });
       const failWalStore = openV4HealthStore({ workspaceDir: join(dir, 'v4-ws-wal-fail') });
+      const isoSpy = vi.spyOn(Date.prototype, 'toISOString').mockReturnValueOnce('2026-06-01T00:00:00.000Z');
       try {
-        chmodSync(failBackupDir, 0o500);
+        const conflictTmpPath = join(failBackupDir, 'health-v3-backup-2026-06-01T00-00-00-000Z.db.tmp');
+        writeFileSync(conflictTmpPath, 'conflict-non-sqlite');
         expect(() =>
           importLegacyV3Database({ legacyDbPath: walLegacyPath, store: failWalStore, backupDir: failBackupDir })
         ).toThrow('VACUUM INTO');
         expect(failWalStore.jobs.getSetting('legacy_v3_import_receipt')).toBeNull();
         expect(failWalStore.members.listMembers()).toEqual([]);
       } finally {
-        chmodSync(failBackupDir, 0o700);
+        isoSpy.mockRestore();
         failWalStore.close();
         walWriter.close();
       }

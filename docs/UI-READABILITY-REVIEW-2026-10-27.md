@@ -29,10 +29,10 @@
 - 实际操作了成员栏目切换、身体系统选择、主题定位、设置分类定位、资料入口和长弹窗滚动。
 - 修复了大字号页面宽度计算与滚动偏移；原始依据侧栏底部与窗口底部正确对齐。
 
-截图均为虚构样本：
+截图均为虚构样本（本地验收产物，不随仓库提交）：
 
-- [成员健康总览](../artifacts/ui-review/member-overview-desktop.jpg)
-- [家庭总览](../artifacts/ui-review/home-desktop.jpg)
+- 成员健康总览：`artifacts/ui-review/member-overview-desktop.jpg`
+- 家庭总览：`artifacts/ui-review/home-desktop.jpg`
 
 ## 工程检查与边界
 

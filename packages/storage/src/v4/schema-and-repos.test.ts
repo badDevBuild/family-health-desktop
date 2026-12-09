@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
@@ -1389,17 +1389,31 @@ describe('V4 15表 SQLite Schema、Vault 保险箱、行内微调、行动项状
         expect(reopenedAgain.jobs.getSetting<unknown[]>('v3_chat_migration_quarantine_v4')).toHaveLength(2);
 
         const roRel = reopenedAgain.vault.storeChatAttachmentBuffer('th-ro', Buffer.from('ok-init'), '.jpg');
-        const roDir = join(reopenedAgain.vault.chatAttachmentsDir, 'th-ro');
         expect(existsSync(reopenedAgain.vault.resolveSafePath(roRel))).toBe(true);
-        chmodSync(roDir, 0o500);
+
+        const blockedThreadPath = join(reopenedAgain.vault.chatAttachmentsDir, 'th-blocked');
+        writeFileSync(blockedThreadPath, 'occupy-thread-dir');
         try {
           expect(() =>
-            reopenedAgain.vault.storeChatAttachmentBuffer('th-ro', Buffer.from('fail-write'), '.jpg')
+            reopenedAgain.vault.storeChatAttachmentBuffer('th-blocked', Buffer.from('fail-write'), '.jpg')
           ).toThrow();
+          expect(readdirSync(reopenedAgain.vault.chatAttachmentsDir).some((f) => f.includes('.tmp-'))).toBe(false);
         } finally {
-          chmodSync(roDir, 0o700);
+          rmSync(blockedThreadPath, { force: true });
         }
-        expect(readdirSync(roDir).some((f) => f.includes('.tmp-'))).toBe(false);
+
+        const atomicFailDir = join(reopenedAgain.vault.pagesDir, 'doc-atomic-fail');
+        const occupiedPageDir = join(atomicFailDir, 'page-001.jpg');
+        mkdirSync(occupiedPageDir, { recursive: true });
+        writeFileSync(join(occupiedPageDir, 'keep'), 'non-empty');
+        try {
+          expect(() =>
+            reopenedAgain.vault.storePagePreviewBuffer('doc-atomic-fail', 1, Buffer.from('fail-rename'))
+          ).toThrow();
+          expect(readdirSync(atomicFailDir).some((f) => f.includes('.tmp-'))).toBe(false);
+        } finally {
+          rmSync(atomicFailDir, { recursive: true, force: true });
+        }
 
         reopenedAgain.db.pragma('user_version = 999');
       } finally {

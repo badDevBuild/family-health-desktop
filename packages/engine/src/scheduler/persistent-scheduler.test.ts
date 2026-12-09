@@ -308,7 +308,9 @@ describe('PersistentV4Scheduler SQLite 队列：独立隔离、429 恢复、wait
     const dir = mkdtempSync(join(tmpdir(), 'v4-sched-tmpfail-'));
     tempDirs.push(dir);
     const store = openV4HealthStore({ workspaceDir: join(dir, 'ws') });
-    const origTmp = process.env.TMPDIR;
+    const origTmpDir = process.env.TMPDIR;
+    const origTemp = process.env.TEMP;
+    const origTmp = process.env.TMP;
     let renews = 0;
     try {
       const member = store.members.createMember({ displayName: '王五', relation: '本人' });
@@ -331,7 +333,10 @@ describe('PersistentV4Scheduler SQLite 队列：独立隔离、429 恢复、wait
         }
       };
 
-      process.env.TMPDIR = join(dir, 'nonexistent-parent-dir');
+      const missingTmpRoot = join(dir, 'nonexistent-parent-dir');
+      process.env.TMPDIR = missingTmpRoot;
+      process.env.TEMP = missingTmpRoot;
+      process.env.TMP = missingTmpRoot;
       const scheduler = new PersistentV4Scheduler({
         store: {
           ...baseAdapter,
@@ -352,8 +357,12 @@ describe('PersistentV4Scheduler SQLite 队列：独立隔离、429 恢复、wait
       expect(jobs[0]!.status).toBe('failed');
       expect(renews).toBe(0);
     } finally {
-      if (origTmp === undefined) delete process.env.TMPDIR;
-      else process.env.TMPDIR = origTmp;
+      if (origTmpDir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = origTmpDir;
+      if (origTemp === undefined) delete process.env.TEMP;
+      else process.env.TEMP = origTemp;
+      if (origTmp === undefined) delete process.env.TMP;
+      else process.env.TMP = origTmp;
       store.close();
     }
   });
